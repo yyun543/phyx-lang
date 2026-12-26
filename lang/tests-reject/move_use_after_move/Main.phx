@@ -1,0 +1,6 @@
+pub fn main() i32 {
+  var a: [*]i32 = []
+  vec.push(mut a, 1)
+  let b = move a
+  return len(a)
+}

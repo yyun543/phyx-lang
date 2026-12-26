@@ -1,0 +1,112 @@
+/*
+ * Bytes：字节序列的小端读写、LEB128 写出、十六进制文本。
+ *
+ *   let w = Bytes.read32(src, mut pos)      // 从 pos 起读 4 字节小端，pos 前进 4；越界时陷阱
+ *   Bytes.put32(mut out, w)                 // 追加 4 字节小端
+ *   Bytes.put16(mut out, v)                 // 追加 2 字节小端（v 取低 16 位）
+ *   Bytes.put64(mut out, v)                 // 追加 8 字节小端；v 按 u32 看，高 32 位补 0
+ *   Bytes.uleb(mut out, n)                  // 追加无符号 LEB128（n 按 u32 看）
+ *   Bytes.sleb(mut out, n)                  // 追加有符号 LEB128
+ *   Bytes.hex(v)                            // "1f"：v 按 u32 看，不带前缀，0 写成 "0"
+ *   Bytes.hex0x(v)                          // "0x1f"
+ */
+use Text = std/Text
+
+pub fn read32(src: []u8, mut pos: i32) i32 {
+  let p = pos
+  pos = p + 4
+  return i32(src[p]) | (i32(src[p + 1]) << 8) | (i32(src[p + 2]) << 16) | (i32(src[p + 3]) << 24)
+}
+
+pub fn put32(mut out: [*]u8, w: i32) {
+  let u = u32(w)
+  vec.push(mut out, u8(u & 0xff))
+  vec.push(mut out, u8((u >> 8) & 0xff))
+  vec.push(mut out, u8((u >> 16) & 0xff))
+  vec.push(mut out, u8(u >> 24))
+}
+
+pub fn put16(mut out: [*]u8, v: i32) {
+  let u = u32(v)
+  vec.push(mut out, u8(u & 0xff))
+  vec.push(mut out, u8((u >> 8) & 0xff))
+}
+
+pub fn put64(mut out: [*]u8, v: i32) {
+  put32(mut out, v)
+  put32(mut out, 0)
+}
+
+// 64 位的两半（低 32 位、高 32 位），小端
+pub fn put64x(mut out: [*]u8, lo: i32, hi: i32) {
+  put32(mut out, lo)
+  put32(mut out, hi)
+}
+
+// 大端（代码签名的结构是大端）
+pub fn put32be(mut out: [*]u8, v: i32) {
+  let u = u32(v)
+  vec.push(mut out, u8(u >> 24))
+  vec.push(mut out, u8((u >> 16) & 0xff))
+  vec.push(mut out, u8((u >> 8) & 0xff))
+  vec.push(mut out, u8(u & 0xff))
+}
+
+pub fn put64be(mut out: [*]u8, v: i32) {
+  put32be(mut out, 0)
+  put32be(mut out, v)
+}
+
+pub fn uleb(mut out: [*]u8, n: i32) {
+  var v = u32(n)
+  while true {
+    var b = v & 0x7f
+    v = v >> 7
+    if v != 0 { b = b | 0x80 }
+    vec.push(mut out, u8(b))
+    if v == 0 { break }
+  }
+}
+
+pub fn sleb(mut out: [*]u8, n: i32) {
+  var v = n
+  while true {
+    let b = v & 0x7f
+    v = v >> 7
+    let neg = (b & 0x40) != 0
+    if (v == 0 && !neg) || (v == -1 && neg) {
+      vec.push(mut out, u8(b))
+      break
+    }
+    vec.push(mut out, u8(b | 0x80))
+  }
+}
+
+pub fn hex(v: i32) [*]u8 {
+  var digits: [*]u8 = []
+  var u = u32(v)
+  if u == 0 { vec.push(mut digits, 48) }
+  while u != 0 {
+    let d = i32(u & 15)
+    if d < 10 {
+      vec.push(mut digits, u8(48 + d))
+    } else {
+      vec.push(mut digits, u8(87 + d))
+    }
+    u = u >> 4
+  }
+  var out: [*]u8 = []
+  var k = len(digits)
+  while k > 0 {
+    k -= 1
+    vec.push(mut out, digits[k])
+  }
+  return out
+}
+
+pub fn hex0x(v: i32) [*]u8 {
+  var out = vec.copy("0x")
+  let h = hex(v)
+  Text.append(mut out, h)
+  return out
+}

@@ -1,0 +1,54 @@
+{
+  "name": "phyx",
+  "displayName": "Phyx",
+  "description": "Phyx language support: syntax highlighting, brackets, and indentation for a language built for human clarity and AI synthesis",
+  "version": "0.1.0",
+  "publisher": "megtech",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "scripts": {
+    "test": "node test/grammar.test.mjs",
+    "package": "mkdir -p ../../out/vsix && vsce package --no-dependencies --out ../../out/vsix/phyx-0.1.0.vsix"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.0.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.2.0"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "phyx",
+        "aliases": [
+          "Phyx",
+          "phyx"
+        ],
+        "extensions": [
+          ".phx"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "phyx",
+        "scopeName": "source.phyx",
+        "path": "./syntaxes/phyx.tmLanguage.json"
+      }
+    ]
+  },
+  "homepage": "https://phyx-lang.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yyun543/phyx-lang.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/yyun543/phyx-lang/issues"
+  }
+}

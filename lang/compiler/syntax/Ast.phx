@@ -1,0 +1,178 @@
+/*
+ * Ast：语法树。
+ *
+ * Phyx 没有递归类型，所以树放在“池”里：每一类节点是一个 [*] 数组，节点之间用整数下标互相指。
+ *   - 名字、字符串字面量、路径的每一段都是 Strs 里的符号（i32），相同的字节符号相同。
+ *   - 一串子节点存成 (start, n)，分两种，**不能混**（2026-11-13 裁定）：
+ *       * 有专属池的结构体（args、inits、arms、params、fields、variants、useArgs、modParams）：这些元素连续存放在
+ *         它们自己的池里，start 是那个池的下标，pool[start..start+n] 就是这一串（例如 ast.args[astart + i]）。
+ *       * 只有下标的列表（语句块、表达式列表、路径段、类型列表、模式列表、items、aliases）：下标追加进 ast.lists，
+ *         start 是 lists 的下标，lists[start..start+n] 是各节点的下标。
+ *     每个字段的注释写明它属于哪一种；函数声明的 params 是 ast.params 的 (start, n)，不是 lists。
+ *   - “没有”写成 -1（可选的类型、可选的 else、可选的 hi）。
+ *   - line 是源码行号（从 1 开始），和 参考实现一样用于报错。
+ * 一个 Ast 装一次编译里全部文件的节点，各文件的 Module 记录各自的条目范围。节点下标在整个 Ast 里唯一。
+ *
+ * 规范化的字（tools/Words.phx 与测试用的 参考实现 序列化器共用的格式）按“先序、变体序号、字段按声明顺序”展开，
+ * 所以这里枚举变体的声明顺序、字段的声明顺序不能随意改：改了就要同时改 参考实现 序列化器。
+ */
+
+// 二元运算符；比较 == != < <= > >= 与算术 + - * / % & | ^ << >> 与逻辑 && ||。
+pub enum Op {
+  Add, Sub, Mul, Div, Rem, And, Or, Xor, Shl, Shr,
+  Eq, Ne, Lt, Le, Gt, Ge, AndAnd, OrOr,
+}
+
+// 一元运算符：- ! ^
+pub enum UnOp { Neg, Not, Xor }
+
+// 赋值运算符：Assign 是 =；其余是 += -= 之类，里面的 Op 是去掉 = 之后的运算符
+pub enum AssignOp { Assign, Compound(Op) }
+
+// ---- 类型表达式（TypeExpr）
+// Name：mod 是 -1（没有限定）或模块名符号；name 是类型名符号
+pub enum TypeExpr {
+  Name(i32, i32, i32),             // mod, name, line
+  Array(i32, i32, i32),            // n (Expr), elem (TypeExpr), line
+  Slice(i32, i32),                 // elem, line
+  Vec(i32, i32),                   // elem, line
+  Fn(i32, i32, i32, i32),          // params start, params n, ret (-1 = 没有), line
+}
+
+// ---- 模式（Pattern）
+pub enum Pattern {
+  Wild(i32),                       // line
+  Bind(i32, i32),                  // name, line
+  Lit(i32, i32),                   // value (Expr), line
+  Range(i32, i32, i32),            // lo (Expr), hi (Expr), line
+  Variant(i32, i32, i32, i32, i32), // path start, path n, args start, args n, line
+  Or(i32, i32, i32),               // alts start, alts n, line
+}
+
+// ---- 表达式（Expr）
+// Int：lo 是低 32 位，hi 是高 32 位，(hi, lo) 是字面量值的 64 位补码（字面量最多 64 位）。
+//      big 表示十进制数字超过 0xffffffff；radix：十六进制或二进制写的；
+//      ch：字符字面量；neg：前面有一个被折叠进来的一元减号。
+//      neg 必须单独存：只有 (hi, lo) 分不出 18446744073709551615 和 -1、9223372036854775808 和 -9223372036854775808，
+//      而 参考实现的 big 是有符号的 BigInt，参考实现的 lit64 按有符号值做范围检查。
+// Float：value 是舍入到 f32 的位模式；exact 是 binary64 的低、高 32 位。
+// Path：a、M.a、M.E.V、E.V 的各段。Call 的 callee 是 Expr。Struct 的 path 是类型名（1 或 2 段）。
+pub enum Expr {
+  Int(u32, u32, bool, bool, bool, bool, i32), // lo, hi, big, neg, radix, ch, line
+  Float(u32, u32, u32, i32),                     // value(f32 bits), exact lo, exact hi, line
+  Bool(bool, i32),                               // value, line
+  Str(i32, i32),                                 // value (符号), line
+  Path(i32, i32, i32),                           // start, n, line
+  Unary(UnOp, i32, i32),                         // op, arg, line
+  Binary(Op, i32, i32, i32),                     // op, l, r, line
+  Call(i32, i32, i32, i32),                      // callee, args start, args n, line （args 在 Ast.args）
+  Field(i32, i32, i32),                          // arg, name, line
+  Index(i32, i32, i32),                          // arg, index, line
+  Slice(i32, i32, i32, i32),                     // arg, lo (-1), hi (-1), line
+  Struct(i32, i32, i32, i32, i32),               // path start, path n, fields start, fields n, line
+  Array(i32, i32, i32),                          // elems start, elems n, line
+  Repeat(i32, i32, i32),                         // value, count, line
+  Par(i32, i32, i32, i32, i32),                  // name, lo, hi, body, line
+  Move(i32, i32),                                // name, line
+  Try(i32, i32),                                 // arg, line
+}
+
+// 实参：mut 标记 + 值
+pub struct Arg { isMut: bool, value: i32 }
+// 结构体字面量里的 name: value
+pub struct FieldInit { name: i32, value: i32 }
+
+// ---- 语句（Stmt）
+// 语句块 = (start, n)，lists 里放语句下标。else 是 -1（没有）或 (start, n) 两个整数，所以 If 带一个 hasElse。
+pub enum Stmt {
+  Let(i32, bool, i32, i32, i32),                 // name, mut, type (-1 = 没写), init, line
+  Assign(AssignOp, i32, i32, i32),               // op, target, value, line
+  Expr(i32, i32),                                // expr, line
+  If(i32, i32, i32, bool, i32, i32, i32),        // cond, then start, then n, hasElse, else start, else n, line
+  While(i32, i32, i32, i32),                     // cond, body start, body n, line
+  For(i32, i32, i32, i32, i32, i32),             // name, lo, hi (-1 = 遍历 lo), body start, body n, line
+  Match(i32, i32, i32, i32),                     // arg, arms start, arms n, line （arms 在 Ast.arms）
+  Return(i32, i32),                              // value (-1 = 没有), line
+  Break(i32),                                    // line
+  Continue(i32),                                 // line
+  Block(i32, i32, i32),                          // body start, body n, line
+}
+
+// match 的一个分支
+pub struct Arm { pat: i32, body: i32, n: i32, line: i32 }
+
+// ---- 顶层
+pub struct Param { name: i32, isMut: bool, ty: i32, line: i32 }
+pub struct FieldDecl { name: i32, ty: i32 }
+// 枚举变体：fields 是 TypeExpr 下标的 (start, n)
+pub struct VariantDecl { name: i32, fields: i32, n: i32 }
+
+// 函数声明。hasBody 为 false：extern fn（参考实现 里 body 是 null）；test 块：test 为 true，名字是 "test 名字"。
+pub struct FnDecl {
+  name: i32, isPub: bool, isPure: bool, isExtern: bool,
+  params: i32, nparams: i32, ret: i32,
+  hasBody: bool, body: i32, nbody: i32,
+  line: i32, isTest: bool,
+}
+
+// 顶层条目。Fn 带 FnDecl 下标；Struct 的 fields 是 FieldDecl 下标的 (start, n)；Enum 的 variants 是 VariantDecl 下标的 (start, n)。
+// Use 只出现在解析器的输出里（ParsedModule），module/Expand.phx 展开之后就没有了。
+pub enum Item {
+  Fn(i32),                                       // FnDecl 下标
+  Struct(i32, bool, i32, i32, i32),              // name, pub, fields start, fields n, line
+  Enum(i32, bool, i32, i32, i32),                // name, pub, variants start, variants n, line
+  Const(i32, bool, i32, i32, i32),               // name, pub, type, value, line
+  Var(i32, bool, i32, i32, i32),                 // name, pub, type, value, line
+  Use(i32, i32, i32, bool, i32, i32),            // name, template (路径符号), line, hasArgs, args start, args n
+}
+
+// use 的实参：type 或 expr（参考实现的 UseArg）
+pub enum UseArg { Type(i32), Expr(i32) }
+
+// 参数化模块的参数：kind 0 = type，1 = const
+pub struct ModParam { name: i32, kind: i32, line: i32 }
+
+// 一个文件解析出来的模块（参考实现的 ParsedModule）。name 是模块完整路径的符号，file 是文件名（带 .phx）的符号。
+// isTemplate：第一行是 module Name(...)，params 是它的参数。items 是 Item 下标的 (start, n)。
+pub struct Module {
+  name: i32, file: i32,
+  isTemplate: bool, params: i32, nparams: i32,
+  items: i32, nitems: i32,
+}
+
+// 展开之后的模块（参考实现的 ModuleAst）：没有 Use；aliases 是 (短名符号, 完整路径符号) 对的 (start, n)，每对占 lists 里两个位置。
+// hasOrigin：由 use 实例化出来的模块，origin* 指回触发实例化的地方。dir 是找同目录模块用的目录符号（-1 = 取 name 所在的目录）。
+pub struct Expanded {
+  name: i32, file: i32, dir: i32,
+  items: i32, nitems: i32,
+  aliases: i32, naliases: i32,
+  hasOrigin: bool, originTemplate: i32, originFile: i32, originLine: i32,
+}
+
+pub struct Ast {
+  types: [*]TypeExpr,
+  pats: [*]Pattern,
+  exprs: [*]Expr,
+  stmts: [*]Stmt,
+  items: [*]Item,
+  args: [*]Arg,
+  inits: [*]FieldInit,
+  arms: [*]Arm,
+  params: [*]Param,
+  fields: [*]FieldDecl,
+  variants: [*]VariantDecl,
+  fns: [*]FnDecl,
+  useArgs: [*]UseArg,
+  modParams: [*]ModParam,
+  lists: [*]i32,
+  modules: [*]Module,
+  expanded: [*]Expanded,
+}
+
+pub fn new() Ast {
+  return Ast{
+    types: [], pats: [], exprs: [], stmts: [], items: [], args: [], inits: [], arms: [],
+    params: [], fields: [], variants: [], fns: [], useArgs: [], modParams: [], lists: [],
+    modules: [], expanded: [],
+  }
+}

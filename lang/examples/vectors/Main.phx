@@ -1,0 +1,18 @@
+// Arrays, slices, and owned dynamic arrays.
+pub pure fn sum(xs: []i32) i32 {
+  var s = 0
+  for x in xs { s += x }
+  return s
+}
+
+pub fn main() i32 {
+  var v: [*]i32 = []
+  for i in 1..6 { vec.push(mut v, i) }
+  return sum(v) * 2
+}
+
+test "dynamic array sum" {
+  var v: [*]i32 = []
+  for i in 1..6 { vec.push(mut v, i) }
+  assert(sum(v) == 15)
+}

@@ -1,0 +1,30 @@
+/*
+ * phx prof [目录] [--entry 名字] [整数参数…]：在 RV32 上数每个函数、每一行执行了多少条指令。
+ * 第一行 `total=N 函数=次数 …`，后面是最热的几行 `位置 次数`。
+ */
+use Sys = sys/Sys
+use Args = cli/Args
+use Project = cli/Project
+use Report = cli/Report
+use Common = cli/Common
+use Exec = cli/Exec
+
+pub fn run(mut a: Args.Args) i32 {
+  var p = Common.open(mut a, true)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  let e = Common.entryOf(mut p, mut a)
+  if len(e.err) > 0 { return Report.usage(e.err) }
+  var b = Common.compile(mut a, mut p, false, true)
+  if !b.ok { return Report.PROBLEM }
+  let bad = Common.checkEntry(mut b.st, e.name)
+  if len(bad) > 0 { return Report.usage(bad) }
+  let fl = Exec.floatEntry(mut b.st, e.name)
+  if len(fl) > 0 { return Report.usage(fl) }
+  let r = Exec.profile(b.wasm, e.name, e.args, 100000000)
+  if len(r.err) > 0 {
+    Sys.errLine(r.err)
+    return Report.PROBLEM
+  }
+  Sys.line(r.text)
+  return Report.OK
+}

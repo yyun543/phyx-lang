@@ -1,0 +1,19 @@
+/*
+ * CodeArea：镜像里代码区的大小规则，所有处理器后端共用。
+ *
+ * 固定布局的代码区是 STACK_LIMIT（512 KiB），栈、宿主页、入口参数、线性内存紧跟在它后面（各目标的 Abi 给出具体偏移）。
+ * 程序比它大时，代码区取到 64 KiB 的整数倍（limit），后面的区域整体后移 shift（1 MiB 的整数倍，所以对齐自然成立）。
+ * codeBytes 不超过固定代码区时 shift 为 0、limit 不变，产物与固定布局完全一样。
+ */
+
+pub const STACK_LIMIT: i32 = 0x80000
+
+pub fn limit(codeBytes: i32) i32 {
+  if codeBytes <= STACK_LIMIT { return STACK_LIMIT }
+  return ((codeBytes + 0xffff) / 0x10000) * 0x10000
+}
+
+pub fn shift(codeBytes: i32) i32 {
+  if codeBytes <= STACK_LIMIT { return 0 }
+  return (((limit(codeBytes) - STACK_LIMIT) + 0xfffff) / 0x100000) * 0x100000
+}

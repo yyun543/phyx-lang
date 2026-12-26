@@ -1,0 +1,514 @@
+/*
+ * ConstEval：编译期常量求值（对应 参考实现的 Checker.constValue、参考实现的 wrapValue/isScalarValue，
+ * 以及 参考实现的 numeric）。
+ *
+ * 与参考实现的对应：
+ *   - constValue 在 参考实现 里直接把 CVal 建成 number 或 CVal[]；这里 CVal 在 Tir.cvals 池里，
+ *     List(start, n) 的元素是 Tir.cvals 的下标，所以 constValue 返回的是“结果的 cvals 下标”，
+ *     struct/array/repeat/variant 会往池里加新节点（这一点和 参考实现的不可变值不同，语义相同）。
+ *   - numeric 的输入输出都是 i32 位模式（f32 也按位模式传），陷阱不抛异常，而是用 Num.trap 报告。
+ *   - 错误不拼文本、不报行号（那是检查器的事），只返回“哪种错 + 参数”，appendMessage 拼出与
+ *     参考实现 逐字相同的消息。
+ *
+ * numeric 逐条照抄 参考实现的 numeric：NaN 一律规范 NaN 0x7fc00000（只有 abs/neg/copysign
+ * 和重解释是按位操作，不规范化）；min/max 有 NaN 得 NaN、−0 < +0；nearest 是就近舍入、平局取偶；
+ * 整数除零、INT_MIN / −1、trunc 的 NaN/越界都算陷阱；trunc_sat 不陷阱（NaN 得 0，越界取端点）。
+ */
+use Tys = ir/Tys
+use Tir = ir/Tir
+use Ops = ir/Ops
+use OpNames = sema/OpNames
+use Text = std/Text
+
+// ---------------------------------------------------------------- wrapValue / isScalarValue
+
+/** 窄整数算术之后截回自己的宽度（参考实现的 wrapValue）。Wrap.None 原样返回。 */
+pub pure fn wrapValue(w: Tir.Wrap, r: i32) i32 {
+  match w {
+    Tir.Wrap.U8 => return r & 255
+    Tir.Wrap.I8 => return (r << 24) >> 24
+    Tir.Wrap.U16 => return r & 65535
+    Tir.Wrap.I16 => return (r << 16) >> 16
+    _ => return r
+  }
+}
+
+/** char 的合法值：0..0x10FFFF 里去掉代理区 0xD800..0xDFFF（参考实现的 isScalarValue）。 */
+pub pure fn isScalarValue(bits: i32) bool {
+  let u = u32(bits)
+  if u > 0x10ffff { return false }
+  if u >= 0xd800 && u <= 0xdfff { return false }
+  return true
+}
+
+// ---------------------------------------------------------------- 陷阱
+
+pub const TRAP_NONE: i32 = 0
+pub const TRAP_DIV_ZERO: i32 = 1
+pub const TRAP_OVERFLOW: i32 = 2
+pub const TRAP_INVALID: i32 = 3
+
+/** numeric 的结果：ok = false 时 trap 是陷阱种类（参考实现的 WasmTrap）。 */
+pub struct Num { ok: bool, value: i32, trap: i32 }
+
+pure fn good(v: i32) Num { return Num{ok: true, value: v, trap: TRAP_NONE} }
+pure fn bad(t: i32) Num { return Num{ok: false, value: 0, trap: t} }
+/** 陷阱的原文（参考实现的 WasmTrap message）；没有陷阱就什么也不加。 */
+
+// ---------------------------------------------------------------- f32 辅助（位模式 ↔ f32）
+
+pure fn fof(i: i32) f32 { return f32.from_bits(u32(i)) }
+pure fn fbits(x: f32) i32 { return i32(f32.bits(x)) }
+/** NaN 一律规范 NaN（参考实现的 bitsOf）。 */
+pure fn canon(x: f32) f32 {
+  if x != x { return fof(0x7fc00000) }
+  return x
+}
+pure fn rbits(x: f32) i32 { return fbits(canon(x)) }
+
+pure fn clz(a0: i32) i32 {
+  var a = a0
+  if a == 0 { return 32 }
+  var n = 0
+  if a & 0xFFFF0000 == 0 { n += 16; a = a << 16 }
+  if a & 0xFF000000 == 0 { n += 8; a = a << 8 }
+  if a & 0xF0000000 == 0 { n += 4; a = a << 4 }
+  if a & 0xC0000000 == 0 { n += 2; a = a << 2 }
+  if a & 0x80000000 == 0 { n += 1 }
+  return n
+}
+
+pure fn ctz(a: i32) i32 {
+  if a == 0 { return 32 }
+  return 31 - clz(a & -a)
+}
+
+pure fn popcnt(a0: i32) i32 {
+  var a = a0
+  var n = 0
+  while a != 0 {
+    a = a & (a - 1)
+    n += 1
+  }
+  return n
+}
+
+/** nearest：就近舍入、平局取偶；±0 保留符号（参考实现的 nearest）。 */
+pure fn nearest(x: f32) f32 {
+  if x != x { return x }
+  if x == 0.0 { return x }
+  let f = f32.floor(x)
+  let d = x - f
+  var r = f
+  if d > 0.5 {
+    r = f + 1.0
+  } else if d == 0.5 {
+    if (i32(f) & 1) != 0 { r = f + 1.0 }
+  }
+  if r == 0.0 {
+    // 参考实现 是 x < 0 ? -0 : 0：任何负数（不只是 -0）都保留符号
+    if (f32.bits(x) & 0x80000000) != 0 { return fof(0x80000000) }
+    return fof(0)
+  }
+  return r
+}
+
+/** Wasm 的 min/max：有 NaN 得 NaN；−0 小于 +0。 */
+pure fn fmin2(a: f32, b: f32) f32 {
+  if a != a || b != b { return fof(0x7fc00000) }
+  if a < b { return a }
+  if b < a { return b }
+  if a == 0.0 { return fof(i32(u32(f32.bits(a)) | u32(f32.bits(b)))) }
+  return a
+}
+
+pure fn fmax2(a: f32, b: f32) f32 {
+  if a != a || b != b { return fof(0x7fc00000) }
+  if a > b { return a }
+  if b > a { return b }
+  if a == 0.0 { return fof(i32(u32(f32.bits(a)) & u32(f32.bits(b)))) }
+  return a
+}
+
+// truncS / truncU：NaN 和越界都陷阱（参考实现的 truncS/truncU）。
+// f32 的间距在 2^31、2^32 附近大于 1，所以边界比较写成 >= 2^31 / >= 2^32 与参考实现逐值等价。
+pure fn truncS(a: i32) Num {
+  let x = fof(a)
+  if x != x { return bad(TRAP_INVALID) }
+  if x < -2147483648.0 || x >= 2147483648.0 { return bad(TRAP_OVERFLOW) }
+  return good(i32(f32.trunc(x)))
+}
+
+pure fn truncU(a: i32) Num {
+  let x = fof(a)
+  if x != x { return bad(TRAP_INVALID) }
+  // 先截断再判断：(-1, 0) 里的负数截断是 -0，参考实现的 t < 0 对 -0 为假，所以不陷阱
+  let t = f32.trunc(x)
+  if t < 0.0 || t >= 4294967296.0 { return bad(TRAP_OVERFLOW) }
+  return good(i32(u32(t)))
+}
+
+// satS / satU：不陷阱，NaN 得 0，越界取端点。
+pure fn satS(a: i32) Num {
+  let x = fof(a)
+  if x != x { return good(0) }
+  if x >= 2147483648.0 { return good(2147483647) }
+  if x <= -2147483648.0 { return good(-2147483648) }
+  return good(i32(f32.trunc(x)))
+}
+
+pure fn satU(a: i32) Num {
+  let x = fof(a)
+  if x != x { return good(0) }
+  if x <= 0.0 { return good(0) }
+  if x >= 4294967296.0 { return good(-1) }
+  return good(i32(u32(f32.trunc(x))))
+}
+
+// ---------------------------------------------------------------- numeric
+
+// 比较运算的结果是 0/1
+// numeric 按类别（比较、整数、浮点、转换）问下一个函数；不属于这一类的操作码返回 trap == NOT_MINE
+pure fn flag(c: bool) Num {
+  if c { return good(1) }
+  return good(0)
+}
+
+// 这一类不认识这个操作码：numeric 接着问下一类（不能用 TRAP_INVALID，转换运算自己会报它）
+const NOT_MINE: i32 = -1
+
+pure fn compare(op: i32, a: i32, b: i32) Num {
+  if op == Ops.I32_EQZ { return flag(a == 0) }
+  if op == Ops.I32_EQ { return flag(a == b) }
+  if op == Ops.I32_NE { return flag(a != b) }
+  if op == Ops.I32_LT_S { return flag(a < b) }
+  if op == Ops.I32_LT_U { return flag(u32(a) < u32(b)) }
+  if op == Ops.I32_GT_S { return flag(a > b) }
+  if op == Ops.I32_GT_U { return flag(u32(a) > u32(b)) }
+  if op == Ops.I32_LE_S { return flag(a <= b) }
+  if op == Ops.I32_LE_U { return flag(u32(a) <= u32(b)) }
+  if op == Ops.I32_GE_S { return flag(a >= b) }
+  if op == Ops.I32_GE_U { return flag(u32(a) >= u32(b)) }
+  if op == Ops.F32_EQ { return flag(fof(a) == fof(b)) }
+  if op == Ops.F32_NE { return flag(fof(a) != fof(b)) }
+  if op == Ops.F32_LT { return flag(fof(a) < fof(b)) }
+  if op == Ops.F32_GT { return flag(fof(a) > fof(b)) }
+  if op == Ops.F32_LE { return flag(fof(a) <= fof(b)) }
+  if op == Ops.F32_GE { return flag(fof(a) >= fof(b)) }
+  return Num{ok: false, value: 0, trap: NOT_MINE}
+}
+
+pure fn intOp(op: i32, a: i32, b: i32) Num {
+  // 一元整数
+  if op == Ops.I32_CLZ { return good(clz(a)) }
+  if op == Ops.I32_CTZ { return good(ctz(a)) }
+  if op == Ops.I32_POPCNT { return good(popcnt(a)) }
+  // 二元整数
+  if op == Ops.I32_ADD { return good(a + b) }
+  if op == Ops.I32_SUB { return good(a - b) }
+  if op == Ops.I32_MUL { return good(a * b) }
+  if op == Ops.I32_DIV_S {
+    if b == 0 { return bad(TRAP_DIV_ZERO) }
+    if a == -2147483648 && b == -1 { return bad(TRAP_OVERFLOW) }
+    return good(a / b)
+  }
+  if op == Ops.I32_DIV_U {
+    if b == 0 { return bad(TRAP_DIV_ZERO) }
+    return good(i32(u32(a) / u32(b)))
+  }
+  if op == Ops.I32_REM_S {
+    if b == 0 { return bad(TRAP_DIV_ZERO) }
+    if a == -2147483648 && b == -1 { return good(0) }
+    return good(a % b)
+  }
+  if op == Ops.I32_REM_U {
+    if b == 0 { return bad(TRAP_DIV_ZERO) }
+    return good(i32(u32(a) % u32(b)))
+  }
+  if op == Ops.I32_AND { return good(a & b) }
+  if op == Ops.I32_OR { return good(a | b) }
+  if op == Ops.I32_XOR { return good(a ^ b) }
+  if op == Ops.I32_SHL { return good(a << b) }
+  if op == Ops.I32_SHR_S { return good(a >> b) }
+  if op == Ops.I32_SHR_U { return good(i32(u32(a) >> b)) }
+  if op == Ops.I32_ROTL {
+    let s = b & 31
+    let u = u32(a)
+    return good(i32((u << s) | (u >> (32 - s))))
+  }
+  if op == Ops.I32_ROTR {
+    let s = b & 31
+    let u = u32(a)
+    return good(i32((u >> s) | (u << (32 - s))))
+  }
+  return Num{ok: false, value: 0, trap: NOT_MINE}
+}
+
+pure fn floatOp(op: i32, a: i32, b: i32) Num {
+  // f32 一元
+  if op == Ops.F32_ABS { return good(a & 0x7fffffff) }
+  if op == Ops.F32_NEG { return good(a ^ 0x80000000) }
+  if op == Ops.F32_CEIL { return good(rbits(f32.ceil(fof(a)))) }
+  if op == Ops.F32_FLOOR { return good(rbits(f32.floor(fof(a)))) }
+  if op == Ops.F32_TRUNC { return good(rbits(f32.trunc(fof(a)))) }
+  if op == Ops.F32_NEAREST { return good(rbits(nearest(fof(a)))) }
+  if op == Ops.F32_SQRT { return good(rbits(f32.sqrt(fof(a)))) }
+  // f32 二元
+  if op == Ops.F32_ADD { return good(rbits(fof(a) + fof(b))) }
+  if op == Ops.F32_SUB { return good(rbits(fof(a) - fof(b))) }
+  if op == Ops.F32_MUL { return good(rbits(fof(a) * fof(b))) }
+  if op == Ops.F32_DIV { return good(rbits(fof(a) / fof(b))) }
+  if op == Ops.F32_MIN { return good(rbits(fmin2(fof(a), fof(b)))) }
+  if op == Ops.F32_MAX { return good(rbits(fmax2(fof(a), fof(b)))) }
+  if op == Ops.F32_COPYSIGN { return good((a & 0x7fffffff) | (b & 0x80000000)) }
+  return Num{ok: false, value: 0, trap: NOT_MINE}
+}
+
+pure fn convert(op: i32, a: i32) Num {
+  // 转换
+  if op == Ops.I32_TRUNC_F32_S { return truncS(a) }
+  if op == Ops.I32_TRUNC_F32_U { return truncU(a) }
+  if op == Ops.I32_TRUNC_SAT_F32_S { return satS(a) }
+  if op == Ops.I32_TRUNC_SAT_F32_U { return satU(a) }
+  if op == Ops.F32_CONVERT_I32_S { return good(fbits(f32(a))) }
+  if op == Ops.F32_CONVERT_I32_U { return good(fbits(f32(u32(a)))) }
+  if op == Ops.I32_REINTERPRET_F32 { return good(a) }
+  if op == Ops.F32_REINTERPRET_I32 { return good(a) }
+  if op == Ops.I32_EXTEND8_S { return good((a << 24) >> 24) }
+  if op == Ops.I32_EXTEND16_S { return good((a << 16) >> 16) }
+  return Num{ok: false, value: 0, trap: NOT_MINE}
+}
+
+/** 一元/二元数值运算的精确语义，与参考实现的 numeric 一一对应。 */
+pub pure fn numeric(op: i32, a: i32, b: i32) Num {
+  let c = compare(op, a, b)
+  if c.trap != NOT_MINE { return c }
+  let i = intOp(op, a, b)
+  if i.trap != NOT_MINE { return i }
+  let f = floatOp(op, a, b)
+  if f.trap != NOT_MINE { return f }
+  let v = convert(op, a)
+  if v.trap != NOT_MINE { return v }
+  // 未知操作码：参考实现的 switch 会落到 undefined；这里按陷阱报告，方便检查器报错。
+  return bad(TRAP_INVALID)
+}
+
+// ---------------------------------------------------------------- constValue
+
+// constValue 的错误种类（appendMessage 拼出与参考实现相同的文本）
+pub const CE_OK: i32 = 0
+pub const CE_FAIL: i32 = 1      // this must be a constant expression
+pub const CE_INDEX: i32 = 2     // index N out of range 0..LEN
+pub const CE_TRAP: i32 = 3      // constant expression traps (OP)
+
+/** constValue 的结果：ok 时 value 是 Tir.cvals 的下标；出错时看 kind。 */
+pub struct CE { ok: bool, kind: i32, value: i32, op: i32, index: i32, len: i32 }
+
+pure fn ceOk(v: i32) CE { return CE{ok: true, kind: CE_OK, value: v, op: 0, index: 0, len: 0} }
+pure fn ceFail() CE { return CE{ok: false, kind: CE_FAIL, value: 0, op: 0, index: 0, len: 0} }
+pure fn ceIndex(i: i32, n: i32) CE {
+  return CE{ok: false, kind: CE_INDEX, value: 0, op: 0, index: i, len: n}
+}
+pure fn ceTrap(op: i32) CE { return CE{ok: false, kind: CE_TRAP, value: 0, op: op, index: 0, len: 0} }
+
+/** 拼出 参考实现的错误消息（不含行号；行号由检查器加）。 */
+pub fn appendMessage(ce: CE, mut out: [*]u8) {
+  if ce.kind == CE_FAIL {
+    appendText(mut out, "this must be a constant expression")
+    return
+  }
+  if ce.kind == CE_INDEX {
+    appendText(mut out, "index ")
+    let i = Text.fromInt(ce.index)
+    appendText(mut out, i)
+    appendText(mut out, " out of range 0..")
+    let n = Text.fromInt(ce.len)
+    appendText(mut out, n)
+    return
+  }
+  if ce.kind == CE_TRAP {
+    appendText(mut out, "constant expression traps (")
+    OpNames.name(ce.op, mut out)
+    appendText(mut out, ")")
+  }
+}
+
+fn appendText(mut out: [*]u8, s: []u8) { Text.append(mut out, s) }
+
+/** 枚举是不是“简单枚举”（所有变体都没有载荷）。 */
+pub fn isSimpleEnum(mut tys: Tys.Tys, ty: i32) bool {
+  if Tys.kind(mut tys, ty) != Tys.K_ENUM { return false }
+  let n = Tys.variantCount(mut tys, ty)
+  for i in 0..n {
+    if Tys.variantFieldCount(mut tys, ty, i) != 0 { return false }
+  }
+  return true
+}
+
+/** cvals 里的数（不是 List 时按 0 处理；调用者负责类型正确）。 */
+fn cnum(mut t: Tir.Tir, id: i32) i32 {
+  match t.cvals[id] {
+    Tir.CVal.Num(v) => return v
+    _ => return 0
+  }
+}
+
+/** 一个表达式的常量值（Check.ts 的 Checker.constValue）：结果是 Tir.cvals 的下标。
+ *  ro 与 Tir.globals 对齐：true 表示该模块变量是只读的（常量），只有它能出现在常量表达式里。 */
+// 把 ids 指向的 CVal 复制成 cvals 里连续的一段，再放一个 List 指向它（Layout.encode 按 cvals[start + i] 取子节点；
+// 子节点自己先入池、父节点后入池，本来不连续，所以复制一份排好——和 Layout.closeList 一样）。
+// 和 参考实现的区别只在表示：参考实现的 CVal 是嵌套数组，这里是池里的一个 List。
+fn closeList(mut t: Tir.Tir, ids: []i32) i32 {
+  let start = len(t.cvals)
+  for i in 0..len(ids) {
+    match t.cvals[ids[i]] {
+      Tir.CVal.Num(b) => { vec.push(mut t.cvals, Tir.CVal.Num(b)) }
+      Tir.CVal.List(s, n) => { vec.push(mut t.cvals, Tir.CVal.List(s, n)) }
+    }
+  }
+  vec.push(mut t.cvals, Tir.CVal.List(start, len(ids)))
+  return len(t.cvals) - 1
+}
+
+pub fn constValue(mut t: Tir.Tir, mut tys: Tys.Tys, mut ro: [*]bool, e: i32) CE {
+  match t.exprs[e] {
+    Tir.Expr.Const(_, bits) => {
+      vec.push(mut t.cvals, Tir.CVal.Num(bits))
+      return ceOk(len(t.cvals) - 1)
+    }
+    Tir.Expr.Global(_, id) => {
+      if !ro[id] { return ceFail() }
+      return ceOk(t.globals[id].init)
+    }
+    Tir.Expr.Field(_, base, index) => {
+      let r = constValue(mut t, mut tys, mut ro, base)
+      if !r.ok { return r }
+      let b = t.cvals[r.value]
+      match b {
+        Tir.CVal.List(start, n) => {
+          if index < 0 || index >= n { return ceIndex(index, n) }
+          return ceOk(start + index)
+        }
+        _ => return ceFail()
+      }
+    }
+    Tir.Expr.Index(_, base, index) => {
+      let rb = constValue(mut t, mut tys, mut ro, base)
+      if !rb.ok { return rb }
+      let ri = constValue(mut t, mut tys, mut ro, index)
+      if !ri.ok { return ri }
+      let i = cnum(mut t, ri.value)
+      let b = t.cvals[rb.value]
+      match b {
+        Tir.CVal.List(start, n) => {
+          if i < 0 || i >= n { return ceIndex(i, n) }
+          return ceOk(start + i)
+        }
+        _ => return ceFail()
+      }
+    }
+    Tir.Expr.Op(_, op, start, n, wrap) => {
+      let ea = t.lists[start]
+      let ra = constValue(mut t, mut tys, mut ro, ea)
+      if !ra.ok { return ra }
+      let a = cnum(mut t, ra.value)
+      var b = 0
+      if n >= 2 {
+        let eb = t.lists[start + 1]
+        let rb = constValue(mut t, mut tys, mut ro, eb)
+        if !rb.ok { return rb }
+        b = cnum(mut t, rb.value)
+      }
+      let r = numeric(op, a, b)
+      if !r.ok { return ceTrap(op) }
+      var v = r.value
+      match wrap {
+        Tir.Wrap.None => {}
+        _ => { v = wrapValue(wrap, v) }
+      }
+      vec.push(mut t.cvals, Tir.CVal.Num(v))
+      return ceOk(len(t.cvals) - 1)
+    }
+    Tir.Expr.Same(_, arg) => {
+      return constValue(mut t, mut tys, mut ro, arg)
+    }
+    Tir.Expr.Not(_, arg) => {
+      let r = constValue(mut t, mut tys, mut ro, arg)
+      if !r.ok { return r }
+      let bits = cnum(mut t, r.value)
+      var v = 1
+      if bits != 0 { v = 0 }
+      vec.push(mut t.cvals, Tir.CVal.Num(v))
+      return ceOk(len(t.cvals) - 1)
+    }
+    Tir.Expr.And(_, x, y) => {
+      let ra = constValue(mut t, mut tys, mut ro, x)
+      if !ra.ok { return ra }
+      let rb = constValue(mut t, mut tys, mut ro, y)
+      if !rb.ok { return rb }
+      let a = cnum(mut t, ra.value)
+      let b = cnum(mut t, rb.value)
+      var v = 0
+      if a != 0 && b != 0 { v = 1 }
+      vec.push(mut t.cvals, Tir.CVal.Num(v))
+      return ceOk(len(t.cvals) - 1)
+    }
+    Tir.Expr.Or(_, x, y) => {
+      let ra = constValue(mut t, mut tys, mut ro, x)
+      if !ra.ok { return ra }
+      let rb = constValue(mut t, mut tys, mut ro, y)
+      if !rb.ok { return rb }
+      let a = cnum(mut t, ra.value)
+      let b = cnum(mut t, rb.value)
+      var v = 0
+      if a != 0 || b != 0 { v = 1 }
+      vec.push(mut t.cvals, Tir.CVal.Num(v))
+      return ceOk(len(t.cvals) - 1)
+    }
+    Tir.Expr.Struct(_, start, n) => {
+      var ids: [*]i32 = []
+      for i in 0..n {
+        let c = t.lists[start + i]
+        let r = constValue(mut t, mut tys, mut ro, c)
+        if !r.ok { return r }
+        vec.push(mut ids, r.value)
+      }
+      return ceOk(closeList(mut t, ids))
+    }
+    Tir.Expr.Array(_, start, n) => {
+      var ids: [*]i32 = []
+      for i in 0..n {
+        let c = t.lists[start + i]
+        let r = constValue(mut t, mut tys, mut ro, c)
+        if !r.ok { return r }
+        vec.push(mut ids, r.value)
+      }
+      return ceOk(closeList(mut t, ids))
+    }
+    Tir.Expr.Repeat(_, value, n) => {
+      let r = constValue(mut t, mut tys, mut ro, value)
+      if !r.ok { return r }
+      var ids: [*]i32 = []
+      for i in 0..n { vec.push(mut ids, r.value) }
+      return ceOk(closeList(mut t, ids))
+    }
+    Tir.Expr.Variant(ty, tag, start, n) => {
+      if isSimpleEnum(mut tys, ty) {
+        vec.push(mut t.cvals, Tir.CVal.Num(tag))
+        return ceOk(len(t.cvals) - 1)
+      }
+      // 带数据的枚举：[tag, ...args]，tag 也是一个 CVal
+      vec.push(mut t.cvals, Tir.CVal.Num(tag))
+      var ids: [*]i32 = []
+      vec.push(mut ids, len(t.cvals) - 1)
+      for i in 0..n {
+        let c = t.lists[start + i]
+        let r = constValue(mut t, mut tys, mut ro, c)
+        if !r.ok { return r }
+        vec.push(mut ids, r.value)
+      }
+      return ceOk(closeList(mut t, ids))
+    }
+    _ => return ceFail()
+  }
+}

@@ -1,0 +1,28 @@
+/*
+ * Trap：Wasm 陷阱的种类码和名字，只放在这里。
+ * 解释器（wasm/Interp）、RV32 翻译器（backend/）、RV32 仿真器（rv32/Run）、参考解释器（ref/）都用同一套：
+ * 陷阱码 1..8 就是 RV32 公共陷阱桩写进邮箱的值，也是 semihosting 退出码里 128 之后的部分。
+ * 名字与参考实现WasmTrap 的 kind 相同（相关测试 对拍）。
+ */
+
+pub const UNREACHABLE: i32 = 1
+pub const DIV_ZERO: i32 = 2
+pub const OVERFLOW: i32 = 3
+pub const OOB: i32 = 4
+pub const CONVERSION: i32 = 5
+pub const UNDEF_ELEM: i32 = 6
+pub const INDIRECT_TYPE: i32 = 7
+pub const STACK: i32 = 8
+
+// 陷阱种类的名字；0 或不认识的码是 "no trap"
+pub fn name(k: i32) [*]u8 {
+  if k == UNREACHABLE { return vec.copy("unreachable") }
+  if k == DIV_ZERO { return vec.copy("divide by zero") }
+  if k == OVERFLOW { return vec.copy("integer overflow") }
+  if k == OOB { return vec.copy("out of bounds memory access") }
+  if k == CONVERSION { return vec.copy("invalid conversion to integer") }
+  if k == UNDEF_ELEM { return vec.copy("undefined element") }
+  if k == INDIRECT_TYPE { return vec.copy("indirect call type mismatch") }
+  if k == STACK { return vec.copy("call stack exhausted") }
+  return vec.copy("no trap")
+}

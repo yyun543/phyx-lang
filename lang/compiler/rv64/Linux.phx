@@ -1,0 +1,226 @@
+/*
+ * Linux：RISC-V 64 位 Linux 用户态的运行环境（静态 ELF，不依赖任何库，直接 `ecall`）。
+ * 和 a64/Linux 回答同一组问题（分派在 rv64/Os）：
+ *   prologue   内核已经建好页表、开了浮点单元，所以只做一件事：记下内核给的初始 sp（argc/argv 在那里，Sys.call 取命令行要用）
+ *   exit       exit_group(退出码)；退出码只剩低 8 位，陷阱仍是 128 + 陷阱码
+ *   call       Sys.call 的函数体：把 sys/Sys 用的 semihosting 操作翻成 Linux 系统调用（见下）
+ *
+ * 系统调用约定：号码放 a7，参数 a0..a5，结果在 a0，内核不破坏别的寄存器。riscv64 用“通用”系统调用表（base/Linux，和 arm64 同一张）。
+ * Sys.call 的块里指针是绝对地址（Sys.ptr 给的线性内存基址 + 缓冲区），镜像装在 4 GiB 以下，块里的 32 位字零扩展后就是地址。
+ * 操作对应：
+ *   OPEN         ":tt" 的两个模式（标准输出、标准错误）直接是文件号 1、2；rb 只读，wb 写、创建、截断；失败返回负数
+ *   CLOSE        close
+ *   WRITE/READ   write/read，返回“没传完的字节数”（出错当作一个字节也没传）
+ *   FLEN         lseek(fd, 0, SEEK_END) 取长度，再 lseek 回 0
+ *   GET_CMDLINE  把 argv[1..] 用空格连起来写进缓冲区，块的第二个字改成实际长度
+ *   READ_DIR     getdents64：读目录记录进缓冲区，返回字节数（0 读完，负数失败）
+ * 函数体位置无关、以 ret 结束；用到 a0..a7、t0..t2（都是调用者保存的）。
+ */
+use Emit = rv32/Emit
+use Buf = codegen/Buf
+use Isa = rv32/Isa
+use Cg = codegen/State
+use Nr = base/Linux
+use Semihost = base/Semihost
+use State = rv64/State
+use Abi = rv64/Abi
+
+const T0: i32 = Isa.T0
+const T1: i32 = Isa.T1
+const T2: i32 = Isa.T2
+const A0: i32 = Isa.A0
+const A1: i32 = Isa.A1
+const A2: i32 = Isa.A2
+const A3: i32 = Isa.A3
+const A4: i32 = Isa.A4
+const A5: i32 = Isa.A5
+const A7: i32 = Isa.A7
+// 块的绝对地址
+const BLK: i32 = Isa.A6
+
+pub fn prologue(mut g: Cg.G, base: i32, sh: i32) {
+  State.laAbs(mut g, T0, base, Abi.HOST_PAGE + sh)
+  Buf.ins(mut g.e, Isa.sd(Isa.SP, 0, T0))
+}
+
+pub fn exit(mut g: Cg.G, code: i32, extra: i32) {
+  if extra != 0 { Buf.ins(mut g.e, Isa.addiw(code, code, extra)) }
+  if code != A0 { Buf.ins(mut g.e, Isa.mv(A0, code)) }
+  Buf.li(mut g.e, A7, Nr.SYS_EXIT_GROUP)
+  Buf.ins(mut g.e, Isa.ecall())
+  Buf.ins(mut g.e, Isa.halt())
+}
+
+fn syscall(mut e: Buf.E, nr: i32) {
+  Buf.li(mut e, A7, nr)
+  Buf.ins(mut e, Isa.ecall())
+}
+
+// 块的第 idx 个字：整数（符号扩展）放进 reg
+fn field(mut e: Buf.E, reg: i32, idx: i32) {
+  Buf.ins(mut e, Isa.lw(reg, 4 * idx, BLK))
+}
+
+// 块里的指针字：零扩展成地址
+fn ptrField(mut e: Buf.E, reg: i32, idx: i32) {
+  Buf.ins(mut e, Isa.lwu(reg, 4 * idx, BLK))
+}
+
+fn onOp(mut e: Buf.E, op: i32, target: i32) {
+  Buf.li(mut e, T0, op)
+  Emit.beq(mut e, A0, T0, target)
+}
+
+fn openOp(mut e: Buf.E, done: i32) {
+  let go = Buf.newLabel(mut e)
+  ptrField(mut e, A1, 0)
+  field(mut e, T1, 1)
+  Buf.li(mut e, A0, 1)
+  Buf.li(mut e, T0, Semihost.MODE_STDOUT)
+  Emit.beq(mut e, T1, T0, done)
+  Buf.li(mut e, A0, 2)
+  Buf.li(mut e, T0, Semihost.MODE_STDERR)
+  Emit.beq(mut e, T1, T0, done)
+  Buf.li(mut e, A2, 0)
+  Buf.li(mut e, T0, Semihost.MODE_RB)
+  Emit.beq(mut e, T1, T0, go)
+  Buf.li(mut e, A2, Nr.O_WRONLY_CREAT_TRUNC)
+  Buf.li(mut e, T0, Semihost.MODE_WB)
+  Emit.beq(mut e, T1, T0, go)
+  Buf.li(mut e, A0, -1)
+  Emit.j(mut e, done)
+  Buf.place(mut e, go)
+  // openat(AT_FDCWD, path, flags, mode)
+  Buf.li(mut e, A0, Nr.AT_FDCWD)
+  Buf.li(mut e, A3, Nr.FILE_MODE)
+  syscall(mut e, Nr.SYS_OPENAT)
+  Emit.j(mut e, done)
+}
+
+// write / read：返回没传完的字节数，出错当作全没传
+fn transferOp(mut e: Buf.E, nr: i32, done: i32) {
+  let failed = Buf.newLabel(mut e)
+  field(mut e, A0, 0)
+  ptrField(mut e, A1, 1)
+  field(mut e, A2, 2)
+  Buf.ins(mut e, Isa.mv(T2, A2))
+  syscall(mut e, nr)
+  Emit.bltz(mut e, A0, failed)
+  Buf.ins(mut e, Isa.subw(A0, T2, A0))
+  Emit.j(mut e, done)
+  Buf.place(mut e, failed)
+  Buf.ins(mut e, Isa.mv(A0, T2))
+  Emit.j(mut e, done)
+}
+
+fn dirOp(mut e: Buf.E, done: i32) {
+  field(mut e, A0, 0)
+  ptrField(mut e, A1, 1)
+  field(mut e, A2, 2)
+  syscall(mut e, Nr.SYS_GETDENTS64)
+  Emit.j(mut e, done)
+}
+
+fn lengthOp(mut e: Buf.E, done: i32) {
+  field(mut e, T1, 0)
+  Buf.ins(mut e, Isa.mv(A0, T1))
+  Buf.li(mut e, A1, 0)
+  Buf.li(mut e, A2, Nr.SEEK_END)
+  syscall(mut e, Nr.SYS_LSEEK)
+  Buf.ins(mut e, Isa.mv(T2, A0))
+  Buf.ins(mut e, Isa.mv(A0, T1))
+  Buf.li(mut e, A1, 0)
+  Buf.li(mut e, A2, Nr.SEEK_SET)
+  syscall(mut e, Nr.SYS_LSEEK)
+  Buf.ins(mut e, Isa.mv(A0, T2))
+  Emit.j(mut e, done)
+}
+
+// 命令行：a1 = 缓冲区，a2 = 容量，a3 = 下一个 argv 指针，a4 = 还剩几个参数，a5 = 已写的长度
+fn cmdlineOp(mut e: Buf.E, done: i32) {
+  let loop = Buf.newLabel(mut e)
+  let noSep = Buf.newLabel(mut e)
+  let chars = Buf.newLabel(mut e)
+  let next = Buf.newLabel(mut e)
+  let end = Buf.newLabel(mut e)
+  ptrField(mut e, A1, 0)
+  field(mut e, A2, 1)
+  // 初始 sp 存在宿主页：线性内存基址 s11 往回数 HOST_BELOW_MEM
+  Buf.li(mut e, T0, Abi.HOST_BELOW_MEM)
+  Buf.ins(mut e, Isa.sub(T0, Isa.S11, T0))
+  Buf.ins(mut e, Isa.ld(T0, 0, T0))
+  Buf.ins(mut e, Isa.ld(A4, 0, T0))
+  Buf.ins(mut e, Isa.addi(A3, T0, 16))
+  Buf.ins(mut e, Isa.addi(A4, A4, -1))
+  Buf.ins(mut e, Isa.mv(A5, Isa.ZERO))
+  Buf.place(mut e, loop)
+  Emit.bge(mut e, Isa.ZERO, A4, end)
+  Emit.beqz(mut e, A5, noSep)
+  Emit.bgeu(mut e, A5, A2, end)
+  Buf.li(mut e, T0, 32)
+  Buf.ins(mut e, Isa.add(T1, A1, A5))
+  Buf.ins(mut e, Isa.sb(T0, 0, T1))
+  Buf.ins(mut e, Isa.addi(A5, A5, 1))
+  Buf.place(mut e, noSep)
+  Buf.ins(mut e, Isa.ld(T0, 0, A3))
+  Buf.ins(mut e, Isa.addi(A3, A3, 8))
+  Buf.place(mut e, chars)
+  Buf.ins(mut e, Isa.lbu(T1, 0, T0))
+  Buf.ins(mut e, Isa.addi(T0, T0, 1))
+  Emit.beqz(mut e, T1, next)
+  Emit.bgeu(mut e, A5, A2, end)
+  Buf.ins(mut e, Isa.add(T2, A1, A5))
+  Buf.ins(mut e, Isa.sb(T1, 0, T2))
+  Buf.ins(mut e, Isa.addi(A5, A5, 1))
+  Emit.j(mut e, chars)
+  Buf.place(mut e, next)
+  Buf.ins(mut e, Isa.addi(A4, A4, -1))
+  Emit.j(mut e, loop)
+  Buf.place(mut e, end)
+  Buf.ins(mut e, Isa.sw(A5, 4, BLK))
+  Buf.li(mut e, A0, 0)
+  Emit.j(mut e, done)
+}
+
+// Sys.call 的函数体：a0 = 操作号，a1 = 块在线性内存里的偏移，a2 = 块的字节数（用不到）
+pub fn call() [*]i32 {
+  var e = Buf.new()
+  let open = Buf.newLabel(mut e)
+  let close = Buf.newLabel(mut e)
+  let write = Buf.newLabel(mut e)
+  let read = Buf.newLabel(mut e)
+  let flen = Buf.newLabel(mut e)
+  let cmd = Buf.newLabel(mut e)
+  let dir = Buf.newLabel(mut e)
+  let done = Buf.newLabel(mut e)
+  Buf.ins(mut e, Isa.addUw(BLK, A1, Isa.S11))
+  onOp(mut e, Semihost.OPEN, open)
+  onOp(mut e, Semihost.CLOSE, close)
+  onOp(mut e, Semihost.WRITE, write)
+  onOp(mut e, Semihost.READ, read)
+  onOp(mut e, Semihost.FLEN, flen)
+  onOp(mut e, Semihost.GET_CMDLINE, cmd)
+  onOp(mut e, Semihost.READ_DIR, dir)
+  Buf.li(mut e, A0, -1)
+  Emit.j(mut e, done)
+  Buf.place(mut e, open)
+  openOp(mut e, done)
+  Buf.place(mut e, close)
+  field(mut e, A0, 0)
+  syscall(mut e, Nr.SYS_CLOSE)
+  Buf.li(mut e, A0, 0)
+  Emit.j(mut e, done)
+  Buf.place(mut e, write)
+  transferOp(mut e, Nr.SYS_WRITE, done)
+  Buf.place(mut e, read)
+  transferOp(mut e, Nr.SYS_READ, done)
+  Buf.place(mut e, flen)
+  lengthOp(mut e, done)
+  Buf.place(mut e, cmd)
+  cmdlineOp(mut e, done)
+  Buf.place(mut e, dir)
+  dirOp(mut e, done)
+  Buf.place(mut e, done)
+  Buf.ins(mut e, Isa.ret())
+  return Emit.code64(mut e)
+}

@@ -1,0 +1,23 @@
+/*
+ * Sysimp：RV64 目标上 sys/Sys 三个 extern fn 中和运行环境无关的函数体（call 随环境不同，在 rv64/Bare 和 rv64/Linux）。
+ *
+ *   ptr(buf, len)        a0 = buf 的绝对地址 = 零扩展的 a0 + s11（add.uw），再符号扩展（sext.w）：Wasm 的 i32 在寄存器里一直是符号扩展的，
+ *                        绝对地址在 2 GiB 以上时低 32 位当 i32 是负数，块里存的就是这 32 位
+ *   dirent()             目录记录里类型字节的偏移，见 SysFns.direntType；裸机列不了目录，返回 -1
+ *
+ * 函数体位置无关、以 ret 结束；只破坏 a0（栈槽寄存器，调用者已经保存了活的那些）。
+ */
+use Isa = rv32/Isa
+use SysFns = base/SysFns
+
+pub fn body(k: i32, os: i32) [*]i32 {
+  var w: [*]i32 = []
+  if k == SysFns.PTR {
+    vec.push(mut w, Isa.addUw(Isa.A0, Isa.A0, Isa.S11))
+    vec.push(mut w, Isa.sextW(Isa.A0, Isa.A0))
+  } else {
+    vec.push(mut w, Isa.addi(Isa.A0, Isa.ZERO, SysFns.direntType(os)))
+  }
+  vec.push(mut w, Isa.ret())
+  return w
+}

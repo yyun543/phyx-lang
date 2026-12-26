@@ -1,0 +1,106 @@
+/*
+ * IntMap：以 i32 为键的哈希表（设计方案第 16.12 节，自举用）。用法和 StrMap 一样：
+ *
+ *   use Names = IntMap(i32)
+ *   var m = Names.new(-1)                 // 缺省值（找不到时返回它）
+ *   Names.put(mut m, 42, 7)
+ *   let f = Names.get(mut m, 42)          // Found{ok, value}
+ *   Names.remove(mut m, 42)
+ *
+ * 线性探测，容量是 2 的幂，装填（含墓碑）超过一半就扩容。哈希是乘法哈希加一次异或移位，结果完全确定，
+ * 不抗恶意构造的键；键来自不可信输入时应当先在外面混入随机数。
+ * 值类型 V 必须是可复制的类型。拥有 [*]T 的参数必须是 mut，所以读操作也要写 mut m。
+ */
+module IntMap(V: type)
+
+pub struct Slot { state: i32, key: i32, val: V }
+pub struct Map { slots: [*]Slot, count: i32, used: i32, zero: V }
+pub struct Found { ok: bool, value: V }
+
+pub pure fn hash(key: i32) u32 {
+  var h = u32(key) * 2654435761
+  h = h ^ (h >> 15)
+  return h
+}
+
+pub fn new(zero: V) Map {
+  var slots: [*]Slot = []
+  for i in 0..8 { vec.push(mut slots, Slot{state: 0, key: 0, val: zero}) }
+  return Map{slots: move slots, count: 0, used: 0, zero: zero}
+}
+
+// key 所在的槽；没有返回 -1
+fn findSlot(mut m: Map, key: i32) i32 {
+  let mask = u32(len(m.slots)) - 1
+  var i = hash(key) & mask
+  var n = 0
+  while n < len(m.slots) {
+    let st = m.slots[i32(i)].state
+    if st == 0 { return -1 }
+    if st == 1 && m.slots[i32(i)].key == key { return i32(i) }
+    i = (i + 1) & mask
+    n += 1
+  }
+  return -1
+}
+
+// 扩容（或只是清掉墓碑）：把旧槽弹出来，放进新的槽数组里
+fn grow(mut m: Map) {
+  var cap = len(m.slots)
+  if (m.count + 1) * 2 > cap { cap = cap * 2 }
+  var fresh: [*]Slot = []
+  for i in 0..cap { vec.push(mut fresh, Slot{state: 0, key: 0, val: m.zero}) }
+  let mask = u32(cap) - 1
+  while len(m.slots) > 0 {
+    let s = vec.pop(mut m.slots)
+    if s.state == 1 {
+      var i = hash(s.key) & mask
+      while fresh[i32(i)].state != 0 { i = (i + 1) & mask }
+      fresh[i32(i)] = s
+    }
+  }
+  m.slots = move fresh
+  m.used = m.count
+}
+
+pub fn put(mut m: Map, key: i32, val: V) {
+  if (m.used + 1) * 2 > len(m.slots) { grow(mut m) }
+  let at = findSlot(mut m, key)
+  if at >= 0 {
+    m.slots[at].val = val
+    return
+  }
+  let mask = u32(len(m.slots)) - 1
+  var i = hash(key) & mask
+  while m.slots[i32(i)].state == 1 { i = (i + 1) & mask }
+  if m.slots[i32(i)].state == 0 { m.used += 1 }
+  m.count += 1
+  m.slots[i32(i)] = Slot{state: 1, key: key, val: val}
+}
+
+pub fn get(mut m: Map, key: i32) Found {
+  let at = findSlot(mut m, key)
+  if at < 0 { return Found{ok: false, value: m.zero} }
+  return Found{ok: true, value: m.slots[at].val}
+}
+
+pub fn has(mut m: Map, key: i32) bool {
+  return findSlot(mut m, key) >= 0
+}
+
+// 删掉 key；原来有返回 true。槽变成墓碑。
+pub fn remove(mut m: Map, key: i32) bool {
+  let at = findSlot(mut m, key)
+  if at < 0 { return false }
+  m.slots[at] = Slot{state: 2, key: 0, val: m.zero}
+  m.count -= 1
+  return true
+}
+
+pub fn size(mut m: Map) i32 { return m.count }
+
+// 遍历：槽的个数，第 i 个槽是不是有值，以及它的键和值
+pub fn slotCount(mut m: Map) i32 { return len(m.slots) }
+pub fn isLive(mut m: Map, i: i32) bool { return m.slots[i].state == 1 }
+pub fn keyAt(mut m: Map, i: i32) i32 { return m.slots[i].key }
+pub fn valueAt(mut m: Map, i: i32) V { return m.slots[i].val }

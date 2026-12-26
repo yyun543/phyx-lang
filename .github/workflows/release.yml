@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-misc
+
+      - name: Build native binaries, seed, and checksums from the seed
+        run: scripts/release.sh "${GITHUB_REF_NAME#v}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+
+      - name: Package the VS Code extension
+        run: |
+          cd editors/vscode
+          npm ci
+          npm run package
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" \
+            dist/v$version/phyx-x86_64-macos.tar.gz \
+            dist/v$version/phyx-aarch64-macos.tar.gz \
+            dist/v$version/phyx-x86_64-linux.tar.gz \
+            dist/v$version/phyx-aarch64-linux.tar.gz \
+            dist/v$version/phx-seed-rv32.bin \
+            dist/v$version/SHA256SUMS \
+            dist/v$version/install.sh \
+            out/vsix/phyx-$version.vsix \
+            --title "Phyx $version" \
+            --generate-notes

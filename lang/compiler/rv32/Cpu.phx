@@ -1,0 +1,579 @@
+/*
+ * Cpu：RV32 指令级仿真器。
+ *
+ * 实现 RV32I 基本指令集、M 扩展、可选的 Zfinx 子集、Zicsr 的 6 条 CSR 指令、ECALL/EBREAK/MRET，
+ * 以及机器模式的最小陷阱（mtvec/mepc/mcause/mtval/mstatus）。不做：特权级、分页、A 扩展、中断（没有设备）。
+ * 约定与参考实现一致：程序以“跳到自己”的死循环结束（`j .`，0x0000006f），看到它就停机，这条指令不计数。
+ *
+ *   var c = Cpu.new(4194304, false)          // 4 MiB 内存，没有 Zfinx
+ *   Bus.loadBytes(c.mem, 0, image)
+ *   Cpu.run(mut c, 100000000)                // 返回这次执行的指令数；之后看 c.status
+ *
+ * 状态 c.status：RUNNING 还能走；SEMIHOST 执行了 semihosting 序列，等宿主服务（a0 是操作号，a1 是参数块的绝对地址，
+ * 结果写 a0，再调 resume）；HALTED 看到 j . 停机；ECALL 执行了 ecall 且 mtvec 为 0，等宿主服务
+ * （读 a7 和 a0..a5，写 a0，再调 resume）；ERROR 出了不能继续的错，说明在 c.err（访问不存在的地址、
+ * 没有 mtvec 的陷阱）。ECALL 是 Phyx 版加的，参考实现里 mtvec 为 0 的 ecall 是错误。
+ *
+ * 可观测性：c.instret 是已执行的指令数；recentBranches 是最近 8 次控制转移（找陷阱前最后一跳）；
+ * causeName 把 mcause 读成名字。见 lang/docs/en/observability.md。
+ */
+use Bus = rv32/Bus
+use Alu = rv32/Alu
+use Text = std/Text
+use Bytes = std/Bytes
+use Isa = rv32/Isa
+
+pub const RUNNING: i32 = 0
+pub const HALTED: i32 = 1
+pub const ECALL: i32 = 2
+pub const ERROR: i32 = 3
+// 执行了 semihosting 序列（slli x0,x0,0x1f; ebreak; srai x0,x0,7）：操作号在 a0，参数块地址在 a1，等宿主服务
+pub const SEMIHOST: i32 = 4
+
+pub const HALT_WORD: i32 = 0x6f
+pub const BRANCH_HISTORY: i32 = 8
+
+// 机器模式 CSR 的存储槽
+const S_MSTATUS: i32 = 0
+const S_MIE: i32 = 1
+const S_MTVEC: i32 = 2
+const S_MSCRATCH: i32 = 3
+const S_MEPC: i32 = 4
+const S_MCAUSE: i32 = 5
+const S_MTVAL: i32 = 6
+const S_MIP: i32 = 7
+const N_CSR: i32 = 12
+
+pub const CSR_MSTATUS: i32 = 0x300
+pub const CSR_MIE: i32 = 0x304
+pub const CSR_MTVEC: i32 = 0x305
+pub const CSR_MSCRATCH: i32 = 0x340
+pub const CSR_MEPC: i32 = 0x341
+pub const CSR_MCAUSE: i32 = 0x342
+pub const CSR_MTVAL: i32 = 0x343
+pub const CSR_MIP: i32 = 0x344
+pub const CSR_CYCLE: i32 = 0xc00
+pub const CSR_INSTRET: i32 = 0xc02
+pub const CSR_CYCLEH: i32 = 0xc80
+pub const CSR_INSTRETH: i32 = 0xc82
+
+const MSTATUS_MIE: i32 = 8
+const MSTATUS_MPIE: i32 = 128
+
+pub const CAUSE_MISALIGNED: i32 = 0
+pub const CAUSE_ILLEGAL: i32 = 2
+pub const CAUSE_BREAKPOINT: i32 = 3
+pub const CAUSE_ECALL_M: i32 = 11
+
+pub struct Cpu {
+  x: [*]i32,
+  pc: i32,
+  instret: i32,
+  instretHi: i32,
+  status: i32,
+  err: [*]u8,
+  mem: [*]u8,
+  // 内存第 0 字节的地址（QEMU virt 的 RAM 从 0x80000000 开始）；pc 和访存地址都是绝对地址
+  origin: i32,
+  zfinx: bool,
+  csr: [*]i32,
+  branches: [*]i32,
+  branchAt: i32,
+}
+
+pub fn new(ramBytes: i32, zfinx: bool) Cpu {
+  var x: [*]i32 = []
+  for i in 0..32 { vec.push(mut x, 0) }
+  var csr: [*]i32 = []
+  for i in 0..N_CSR { vec.push(mut csr, 0) }
+  var br: [*]i32 = []
+  for i in 0..2 * BRANCH_HISTORY { vec.push(mut br, 0) }
+  return Cpu{
+    x: move x, pc: 0, instret: 0, instretHi: 0, status: RUNNING, err: [],
+    mem: Bus.zeros(ramBytes), origin: 0, zfinx: zfinx, csr: move csr, branches: move br, branchAt: 0,
+  }
+}
+
+// 把 pc 和寄存器清零、重新开始（内存不动）
+pub fn reset(mut c: Cpu, pc: i32) {
+  for i in 0..32 { c.x[i] = 0 }
+  for i in 0..N_CSR { c.csr[i] = 0 }
+  for i in 0..2 * BRANCH_HISTORY { c.branches[i] = 0 }
+  c.pc = pc
+  c.instret = 0
+  c.instretHi = 0
+  c.status = RUNNING
+  c.err = []
+  c.branchAt = 0
+}
+
+// ---------------------------------------------------------------- 出错和文字
+
+fn setError(mut c: Cpu, prefix: []u8, v: i32, suffix: []u8) {
+  if c.status == ERROR { return }
+  var t = vec.copy(prefix)
+  let h = Bytes.hex0x(v)
+  Text.append(mut t, h)
+  Text.append(mut t, suffix)
+  c.err = move t
+  c.status = ERROR
+}
+
+// mcause 的名字；不认识的写十六进制
+pub fn causeName(cause: i32) [*]u8 {
+  if cause == 0 { return vec.copy("instructionMisaligned") }
+  if cause == 1 { return vec.copy("instructionAccessFault") }
+  if cause == 2 { return vec.copy("illegalInstruction") }
+  if cause == 3 { return vec.copy("breakpoint") }
+  if cause == 4 { return vec.copy("loadMisaligned") }
+  if cause == 5 { return vec.copy("loadAccessFault") }
+  if cause == 6 { return vec.copy("storeMisaligned") }
+  if cause == 7 { return vec.copy("storeAccessFault") }
+  if cause == 8 { return vec.copy("ecallU") }
+  if cause == 9 { return vec.copy("ecallS") }
+  if cause == 11 { return vec.copy("ecallM") }
+  if cause == 12 { return vec.copy("instructionPageFault") }
+  if cause == 13 { return vec.copy("loadPageFault") }
+  if cause == 15 { return vec.copy("storePageFault") }
+  if cause == -2147483645 { return vec.copy("softwareInterrupt") }
+  if cause == -2147483641 { return vec.copy("timerInterrupt") }
+  if cause == -2147483637 { return vec.copy("externalInterrupt") }
+  return Bytes.hex0x(cause)
+}
+
+// ---------------------------------------------------------------- CSR
+
+// CSR 编号 → 存储槽；-1 = 没实现，-2 = 由 instret 给出的只读计数器
+fn csrSlot(n: i32) i32 {
+  if n == CSR_MSTATUS { return S_MSTATUS }
+  if n == CSR_MIE { return S_MIE }
+  if n == CSR_MTVEC { return S_MTVEC }
+  if n == CSR_MSCRATCH { return S_MSCRATCH }
+  if n == CSR_MEPC { return S_MEPC }
+  if n == CSR_MCAUSE { return S_MCAUSE }
+  if n == CSR_MTVAL { return S_MTVAL }
+  if n == CSR_MIP { return S_MIP }
+  if n >= 0xcc0 && n <= 0xcc3 { return 8 + n - 0xcc0 }
+  if n == CSR_CYCLE || n == CSR_INSTRET || n == CSR_CYCLEH || n == CSR_INSTRETH { return -2 }
+  return -1
+}
+
+fn readCsr(mut c: Cpu, n: i32) i32 {
+  if n == CSR_CYCLE || n == CSR_INSTRET { return c.instret }
+  if n == CSR_CYCLEH || n == CSR_INSTRETH { return c.instretHi }
+  return c.csr[csrSlot(n)]
+}
+
+fn writeCsr(mut c: Cpu, n: i32, v: i32) {
+  c.csr[csrSlot(n)] = v
+}
+
+// ---------------------------------------------------------------- 陷阱
+
+// 进入陷阱：保存 pc 和原因，关中断，跳到 mtvec。mtvec 为 0 时 ecall 交给宿主，其余是错误。
+fn raise(mut c: Cpu, cause: i32, tval: i32) {
+  let mtvec = c.csr[S_MTVEC]
+  if mtvec == 0 {
+    if cause == CAUSE_ECALL_M {
+      c.status = ECALL
+      return
+    }
+    var t = vec.copy("trap cause=")
+    let n = Text.fromInt(cause)
+    Text.append(mut t, n)
+    let a = vec.copy(" at pc=")
+    Text.append(mut t, a)
+    let p = Bytes.hex0x(c.pc)
+    Text.append(mut t, p)
+    let b = vec.copy(" but mtvec is 0")
+    Text.append(mut t, b)
+    c.err = move t
+    c.status = ERROR
+    return
+  }
+  c.csr[S_MEPC] = c.pc
+  c.csr[S_MCAUSE] = cause
+  c.csr[S_MTVAL] = tval
+  let s = c.csr[S_MSTATUS]
+  var mpie = 0
+  if (s & MSTATUS_MIE) != 0 { mpie = MSTATUS_MPIE }
+  c.csr[S_MSTATUS] = (s & (-1 ^ (MSTATUS_MIE | MSTATUS_MPIE))) | mpie
+  c.pc = mtvec & -4
+}
+
+// 宿主服务完 ecall 后继续：跳过 ecall 指令
+pub fn resume(mut c: Cpu) {
+  if c.status == SEMIHOST {
+    // 跳过 ebreak 和后面的 srai
+    c.pc += 8
+    c.status = RUNNING
+    return
+  }
+  if c.status != ECALL { return }
+  c.pc += 4
+  c.status = RUNNING
+}
+
+// ---------------------------------------------------------------- 控制转移记录
+
+fn noteBranch(mut c: Cpu, to: i32) {
+  let i = 2 * (c.branchAt & (BRANCH_HISTORY - 1))
+  c.branches[i] = c.pc
+  c.branches[i + 1] = to
+  c.branchAt += 1
+}
+
+// 最近的控制转移，最新的在最后：(from, to) 成对，返回 2n 个字
+pub fn recentBranches(mut c: Cpu) [*]i32 {
+  var out: [*]i32 = []
+  var n = c.branchAt
+  if n > BRANCH_HISTORY { n = BRANCH_HISTORY }
+  for k in 0..n {
+    let i = 2 * ((c.branchAt - n + k) & (BRANCH_HISTORY - 1))
+    vec.push(mut out, c.branches[i])
+    vec.push(mut out, c.branches[i + 1])
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- 访存
+
+fn noMemory(mut c: Cpu, addr: i32) {
+  setError(mut c, "no memory or device at ", addr, "")
+}
+
+fn ld(mut c: Cpu, addr: i32, size: i32) i32 {
+  let a = addr - c.origin
+  if !Bus.inRange(len(c.mem), a, size) {
+    noMemory(mut c, addr)
+    return 0
+  }
+  return Bus.load(c.mem, a, size)
+}
+
+fn st(mut c: Cpu, addr: i32, size: i32, value: i32) {
+  let a = addr - c.origin
+  if !Bus.inRange(len(c.mem), a, size) {
+    noMemory(mut c, addr)
+    return
+  }
+  Bus.store(mut c.mem, a, size, value)
+}
+
+fn sext8(v: i32) i32 { return (v << 24) >> 24 }
+fn sext16(v: i32) i32 { return (v << 16) >> 16 }
+
+// ---------------------------------------------------------------- 执行
+
+fn illegal(mut c: Cpu, ins: i32) {
+  raise(mut c, CAUSE_ILLEGAL, ins)
+}
+
+// 立即数运算（OP-IMM）。成功返回 true，非法返回 false
+fn opImm(mut c: Cpu, ins: i32, rd: i32, a: i32) bool {
+  let f3 = (ins >> 12) & 7
+  let immI = ins >> 20
+  let sh = (ins >> 20) & 31
+  let f7 = i32(u32(ins) >> 25)
+  var r = 0
+  if f3 == 0 {
+    r = a + immI
+  } else if f3 == 2 {
+    if a < immI { r = 1 }
+  } else if f3 == 3 {
+    if u32(a) < u32(immI) { r = 1 }
+  } else if f3 == 4 {
+    r = a ^ immI
+  } else if f3 == 6 {
+    r = a | immI
+  } else if f3 == 7 {
+    r = a & immI
+  } else if f3 == 1 {
+    if f7 != 0 { return false }
+    r = a << sh
+  } else {
+    if f7 == 0 {
+      r = i32(u32(a) >> sh)
+    } else if f7 == 0x20 {
+      r = a >> sh
+    } else {
+      return false
+    }
+  }
+  c.x[rd] = r
+  return true
+}
+
+// 寄存器运算（OP，含 M 扩展）
+fn opReg(mut c: Cpu, ins: i32, rd: i32, a: i32, b: i32) bool {
+  let f3 = (ins >> 12) & 7
+  let f7 = i32(u32(ins) >> 25)
+  if f7 == 1 {
+    c.x[rd] = Alu.mulDiv(f3, a, b)
+    return true
+  }
+  if f7 != 0 && f7 != 0x20 { return false }
+  let alt = f7 == 0x20
+  if alt && f3 != 0 && f3 != 5 { return false }
+  var r = 0
+  if f3 == 0 {
+    if alt {
+      r = a - b
+    } else {
+      r = a + b
+    }
+  } else if f3 == 1 {
+    r = a << (b & 31)
+  } else if f3 == 2 {
+    if a < b { r = 1 }
+  } else if f3 == 3 {
+    if u32(a) < u32(b) { r = 1 }
+  } else if f3 == 4 {
+    r = a ^ b
+  } else if f3 == 5 {
+    if alt {
+      r = a >> (b & 31)
+    } else {
+      r = i32(u32(a) >> (b & 31))
+    }
+  } else if f3 == 6 {
+    r = a | b
+  } else {
+    r = a & b
+  }
+  c.x[rd] = r
+  return true
+}
+
+// 条件分支是否成立；非法的 funct3 返回 -1
+fn takenOf(f3: i32, a: i32, b: i32) i32 {
+  var t = false
+  if f3 == 0 {
+    t = a == b
+  } else if f3 == 1 {
+    t = a != b
+  } else if f3 == 4 {
+    t = a < b
+  } else if f3 == 5 {
+    t = a >= b
+  } else if f3 == 6 {
+    t = u32(a) < u32(b)
+  } else if f3 == 7 {
+    t = u32(a) >= u32(b)
+  } else {
+    return -1
+  }
+  if t { return 1 }
+  return 0
+}
+
+// ebreak 前一条是 slli x0,x0,0x1f、后一条是 srai x0,x0,7：RISC-V 的 semihosting 序列（见 Isa.semihost）
+fn isSemihost(mut c: Cpu) bool {
+  let before = c.pc - 4 - c.origin
+  let after = c.pc + 4 - c.origin
+  if !Bus.inRange(len(c.mem), before, 4) || !Bus.inRange(len(c.mem), after, 4) { return false }
+  return Bus.load(c.mem, before, 4) == Isa.slli(0, 0, 31) && Bus.load(c.mem, after, 4) == Isa.srai(0, 0, 7)
+}
+
+// SYSTEM：ecall/ebreak/mret/wfi 和 CSR 指令。返回下一条的 pc；陷阱或错误时返回 pc 自己并设好状态
+fn system(mut c: Cpu, ins: i32, rd: i32, rs1: i32, a: i32, next: i32) i32 {
+  let f3 = (ins >> 12) & 7
+  if f3 == 0 {
+    if ins == 0x00000073 {
+      raise(mut c, CAUSE_ECALL_M, 0)
+      return c.pc
+    }
+    if ins == Isa.ebreak() {
+      if isSemihost(mut c) {
+        c.status = SEMIHOST
+        return c.pc
+      }
+      raise(mut c, CAUSE_BREAKPOINT, 0)
+      return c.pc
+    }
+    if ins == 0x30200073 {
+      // MRET：MIE ← MPIE，MPIE ← 1，pc ← mepc
+      let s = c.csr[S_MSTATUS]
+      var mie = 0
+      if (s & MSTATUS_MPIE) != 0 { mie = MSTATUS_MIE }
+      c.csr[S_MSTATUS] = (s & (-1 ^ MSTATUS_MIE)) | mie | MSTATUS_MPIE
+      return c.csr[S_MEPC]
+    }
+    if ins == 0x10500073 { return next }
+    illegal(mut c, ins)
+    return c.pc
+  }
+  let n = i32(u32(ins) >> 20)
+  var src = a
+  if (f3 & 4) != 0 { src = rs1 }
+  let kind = f3 & 3
+  if kind == 0 || csrSlot(n) == -1 {
+    illegal(mut c, ins)
+    return c.pc
+  }
+  // 编号的第 11、10 位都是 1 的 CSR 只读；写它们是非法指令
+  let readOnly = i32(u32(n) >> 10) == 3
+  if readOnly && (kind == 1 || rs1 != 0) {
+    illegal(mut c, ins)
+    return c.pc
+  }
+  let old = readCsr(mut c, n)
+  if kind == 1 {
+    writeCsr(mut c, n, src)
+  } else if rs1 != 0 {
+    if kind == 2 {
+      writeCsr(mut c, n, old | src)
+    } else {
+      writeCsr(mut c, n, old & (-1 ^ src))
+    }
+  }
+  c.x[rd] = old
+  return next
+}
+
+fn execute(mut c: Cpu, ins: i32) {
+  let op = ins & 0x7f
+  let rd = (ins >> 7) & 31
+  let f3 = (ins >> 12) & 7
+  let rs1 = (ins >> 15) & 31
+  let rs2 = (ins >> 20) & 31
+  let a = c.x[rs1]
+  let b = c.x[rs2]
+  let immI = ins >> 20
+  var next = c.pc + 4
+  if op == 0x37 {
+    c.x[rd] = ins & -4096
+  } else if op == 0x17 {
+    c.x[rd] = c.pc + (ins & -4096)
+  } else if op == 0x6f {
+    let imm = ((ins >> 31) << 20) | (((ins >> 12) & 0xff) << 12) | (((ins >> 20) & 1) << 11) | (((ins >> 21) & 0x3ff) << 1)
+    if (imm & 3) != 0 {
+      raise(mut c, CAUSE_MISALIGNED, c.pc + imm)
+      return
+    }
+    c.x[rd] = next
+    next = c.pc + imm
+    noteBranch(mut c, next)
+  } else if op == 0x67 {
+    if f3 != 0 {
+      illegal(mut c, ins)
+      return
+    }
+    // 没有 C 扩展：目标地址必须 4 字节对齐，否则是取指不对齐异常（先检查，不写 rd）
+    let target = a + immI
+    if (target & 2) != 0 {
+      raise(mut c, CAUSE_MISALIGNED, target & -2)
+      return
+    }
+    c.x[rd] = next
+    next = target & -2
+    noteBranch(mut c, next)
+  } else if op == 0x63 {
+    let imm = ((ins >> 31) << 12) | (((ins >> 7) & 1) << 11) | (((ins >> 25) & 0x3f) << 5) | (((ins >> 8) & 0xf) << 1)
+    let t = takenOf(f3, a, b)
+    if t < 0 {
+      illegal(mut c, ins)
+      return
+    }
+    if t == 1 {
+      if (imm & 3) != 0 {
+        raise(mut c, CAUSE_MISALIGNED, c.pc + imm)
+        return
+      }
+      next = c.pc + imm
+      noteBranch(mut c, next)
+    }
+  } else if op == 0x03 {
+    let addr = a + immI
+    if f3 == 3 || f3 > 5 {
+      illegal(mut c, ins)
+      return
+    }
+    var size = 4
+    if f3 == 0 || f3 == 4 { size = 1 }
+    if f3 == 1 || f3 == 5 { size = 2 }
+    let v = ld(mut c, addr, size)
+    // 访问出错时 rd 保持原值（参考实现在写 rd 之前就抛出了）
+    if c.status == ERROR { return }
+    if f3 == 0 {
+      c.x[rd] = sext8(v)
+    } else if f3 == 1 {
+      c.x[rd] = sext16(v)
+    } else {
+      c.x[rd] = v
+    }
+  } else if op == 0x23 {
+    if f3 > 2 {
+      illegal(mut c, ins)
+      return
+    }
+    let addr = a + (((ins >> 25) << 5) | ((ins >> 7) & 31))
+    var size = 1
+    if f3 == 1 { size = 2 }
+    if f3 == 2 { size = 4 }
+    st(mut c, addr, size, b)
+  } else if op == 0x13 {
+    if !opImm(mut c, ins, rd, a) {
+      illegal(mut c, ins)
+      return
+    }
+  } else if op == 0x33 {
+    if !opReg(mut c, ins, rd, a, b) {
+      illegal(mut c, ins)
+      return
+    }
+  } else if op == 0x53 {
+    let f7 = i32(u32(ins) >> 25)
+    if !c.zfinx || (f7 != 0x50 && f7 != 0x10 && f3 != 0 && f3 != 7) {
+      illegal(mut c, ins)
+      return
+    }
+    let r = Alu.fpOp(f7, f3, rs2, a, b)
+    if !r.ok {
+      illegal(mut c, ins)
+      return
+    }
+    c.x[rd] = r.value
+  } else if op == 0x0f {
+    // FENCE：访存按程序顺序完成（顺序一致），当作空操作
+    c.x[0] = 0
+  } else if op == 0x73 {
+    next = system(mut c, ins, rd, rs1, a, next)
+    if c.status != RUNNING { return }
+  } else {
+    illegal(mut c, ins)
+    return
+  }
+  if c.status == ERROR { return }
+  c.pc = next
+}
+
+// 走一步
+pub fn step(mut c: Cpu) {
+  if c.status != RUNNING { return }
+  let at = c.pc - c.origin
+  if !Bus.inRange(len(c.mem), at, 4) {
+    noMemory(mut c, c.pc)
+    return
+  }
+  let ins = Bus.load(c.mem, at, 4)
+  if ins == HALT_WORD {
+    c.status = HALTED
+    return
+  }
+  c.instret += 1
+  if c.instret == 0 { c.instretHi += 1 }
+  execute(mut c, ins)
+  c.x[0] = 0
+}
+
+// 执行到停机、等宿主、出错或走满 maxSteps 步；返回这次执行的指令数
+pub fn run(mut c: Cpu, maxSteps: i32) i32 {
+  var n = 0
+  while c.status == RUNNING && n < maxSteps {
+    step(mut c)
+    n += 1
+  }
+  if n > 0 && c.status == HALTED { n -= 1 }
+  return n
+}

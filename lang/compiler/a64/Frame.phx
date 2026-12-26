@@ -1,0 +1,42 @@
+/*
+ * Frame：Wasm → AArch64 翻译的寄存器与栈帧约定（和 backend/Frame 同一套想法，寄存器换成 A64 的）。
+ *
+ * 验证过的 Wasm 在每条指令处的操作数栈高度都是静态已知的，所以栈槽 i 固定映射到一个位置：
+ *   栈槽 0..11  → x0..x7, x9..x12（调用者保存）
+ *   栈槽 12..   → 当前栈帧里的溢出区 SPILL + 4*i(sp)
+ *   局部变量 0..8 → x19..x23, x28, x29, x8, x18（被调用者保存），9.. → 栈帧里
+ *   固定寄存器：x27 = 线性内存基址，x26 = 当前内存字节数，x25 = 栈下限，x24 = 全局变量区基址；
+ *   x13..x17 是翻译器的临时寄存器（T0..T4）；x30 = 返回地址。
+ * 调用约定：第 j 个实参放在“被调用者的栈槽 j”，第 12 个以后放在调用者栈帧底部 4*(j-12)(sp)；结果在 x0。
+ * Wasm 的 i32 一律用 W 形式读写（写 W 会把高 32 位清零），地址才用 X 形式。
+ */
+
+pub const N_SLOT_REGS: i32 = 12
+pub const N_LOCAL_REGS: i32 = 9
+
+pub const T0: i32 = 13
+pub const T1: i32 = 14
+pub const T2: i32 = 15
+pub const T3: i32 = 16
+pub const T4: i32 = 17
+pub const GLOBALS: i32 = 24
+pub const GP: i32 = 25
+pub const MEMSIZE: i32 = 26
+pub const MEMBASE: i32 = 27
+pub const A0: i32 = 0
+pub const A1: i32 = 1
+
+// 栈槽 i（0..11）的寄存器
+pub fn slotReg(i: i32) i32 {
+  if i < 8 { return i }
+  return 9 + i - 8
+}
+
+// 局部变量 j（0..8）的寄存器
+pub fn localReg(j: i32) i32 {
+  if j < 5 { return 19 + j }
+  if j == 5 { return 28 }
+  if j == 6 { return 29 }
+  if j == 7 { return 8 }
+  return 18
+}

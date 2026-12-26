@@ -1,0 +1,82 @@
+// Core language: operators, control flow, structs, enums, match, functions.
+use Math = util/Math
+
+struct Pair { a: i32, b: i32 }
+
+enum Op {
+  Add(i32),
+  Neg,
+  Zero
+}
+
+pure fn apply(op: Op, x: i32) i32 {
+  match op {
+    Op.Add(n) => return x + n
+    Op.Neg => return -x
+    Op.Zero => return 0
+  }
+}
+
+pure fn sumTo(n: i32) i32 {
+  var s = 0
+  for i in 0..n { s += i }
+  return s
+}
+
+pure fn fib(n: i32) i32 {
+  if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+
+test "integer operators and precedence" {
+  assert(1 + 2 * 3 == 7)
+  assert((1 + 2) * 3 == 9)
+  assert(1 << 3 == 8)
+  assert(8 >> 2 == 2)
+  assert(5 & 3 == 1)
+  assert(5 | 2 == 7)
+  assert(5 ^ 3 == 6)
+  assert(-7 / 2 == -3)
+}
+
+test "control flow" {
+  var x = 0
+  while x < 5 { x += 1 }
+  assert(x == 5)
+  let a = sumTo(10)
+  assert(a == 45)
+  assert(fib(10) == 55)
+}
+
+test "struct and enum values" {
+  let p = Pair{a: 3, b: 4}
+  assert(p.a + p.b == 7)
+  assert(apply(Op.Add(5), 10) == 15)
+  assert(apply(Op.Neg, 7) == -7)
+  assert(apply(Op.Zero, 7) == 0)
+}
+
+test "match patterns" {
+  var hit = 0
+  for n in 0..6 {
+    match n {
+      0 => hit += 1
+      2 | 3 => hit += 10
+      4..=5 => hit += 100
+      _ => hit += 0
+    }
+  }
+  assert(hit == 221)
+}
+
+test "modules and pure functions" {
+  assert(Math.twice(21) == 42)
+  assert(Math.clamp(9, 0, 5) == 5)
+  assert(Math.clamp(-1, 0, 5) == 0)
+}
+
+test "arithmetic wrap" {
+  var x: u8 = 250
+  x += 10
+  assert(i32(x) == 4)
+}

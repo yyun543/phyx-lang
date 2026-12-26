@@ -1,0 +1,203 @@
+/*
+ * Translate：Wasm 模块 → AArch64 镜像（和 backend/Translate 同一套结构；只做半主机退出这一种结束方式）。
+ *
+ *   let out = Translate.translate(mut m, opts, impWords, impStart)
+ *   if len(out.err) > 0 { ... }         // 出错说明；成功时 out.bytes 是镜像，装在 opts.base
+ *
+ * 镜像布局：_start（运行环境的准备工作 Os.prologue、设固定寄存器、复制数据段、跑 start、调入口、Os.exit 退出）、
+ * 公共陷阱桩、每个函数的代码，然后是只被引用的数据：全局变量区、函数表、跳转表、数据段、导入函数体。
+ * 导入函数体是调用者给的机器字（impWords，第 i 个导入从 impStart[i] 到 impStart[i+1]），必须与位置无关、以 ret 结束。
+ *
+ * 和操作系统有关的部分（准备机器、退出、Sys.call）都在 a64/Os 分派的环境模块里（裸机 a64/Bare，Linux a64/Linux）。
+ *
+ * 调用者先 Validate。f32 运算直接用硬件指令，不需要 Lower。栈帧超过限制、全局变量和函数表太多、代码区放不下，
+ * 都返回带数字的错误说明。
+ */
+use Emit = a64/Emit
+use Buf = codegen/Buf
+use St = a64/State
+use Cg = codegen/State
+use Func = a64/Func
+use Wasm = wasm/Model
+use Isa = a64/Isa
+use Text = std/Text
+use CodeArea = base/CodeArea
+use Mod = codegen/Module
+use Abi = a64/Abi
+use Frame = a64/Frame
+use Semihost = base/Semihost
+use Os = a64/Os
+use Env = base/Env
+
+const T0: i32 = Frame.T0
+const T1: i32 = Frame.T1
+const T2: i32 = Frame.T2
+const T3: i32 = Frame.T3
+
+// 全局变量和函数表（每项 8 字节）放在 x24 之后，访存立即数的上限（4 字节对齐，scaled 12 位）
+const TABLE_LIMIT: i32 = 16380
+
+pub struct Opts {
+  entry: i32,
+  checks: bool,
+  ramBytes: i32,
+  base: i32,
+  // 代码区大小，0 表示固定布局（见 Abi.limit）
+  codeBytes: i32,
+  // 运行环境（Os.BARE 或 Os.LINUX），决定 _start 的准备工作和怎么退出
+  os: i32,
+}
+
+pub struct Out {
+  err: [*]u8,
+  bytes: [*]u8,
+  frames: [*]i32,
+  funcAddr: [*]i32,
+  lineAddr: [*]i32,
+  lineVal: [*]i32,
+  entryParams: i32,
+  entryResults: i32,
+  // 全局变量区的地址（函数代码到此为止），符号器用它判断地址还在不在函数里
+  globalsAddr: i32,
+}
+
+pub fn defaults(entry: i32, os: i32) Opts {
+  return Opts{entry: entry, checks: true, ramBytes: 4194304, base: Os.base(os), codeBytes: 0, os: os}
+}
+
+fn fail(msg: []u8) Out {
+  return Out{err: vec.copy(msg), bytes: [], frames: [], funcAddr: [], lineAddr: [], lineVal: [], entryParams: 0, entryResults: 0, globalsAddr: 0}
+}
+
+// 位置无关时全局变量区和函数表在可写的段里：_start 把只读的初值复制过去（字拷贝）
+fn copyGlobals(mut g: Cg.G) {
+  let words = (g.tableOffset + 8 * g.tableLen) / 4
+  if words == 0 { return }
+  let loop = Buf.newLabel(mut g.e)
+  Buf.la(mut g.e, T0, g.globalsLab)
+  Buf.ins(mut g.e, Isa.addiX(T1, Frame.GLOBALS, 0))
+  Buf.li(mut g.e, T2, words)
+  Buf.place(mut g.e, loop)
+  Buf.ins(mut g.e, Isa.ldrwPost4(T3, T0))
+  Buf.ins(mut g.e, Isa.strwPost4(T3, T1))
+  Buf.ins(mut g.e, Isa.subi(T2, T2, 1))
+  Emit.cbnz(mut g.e, T2, loop)
+}
+
+// _start：开机器、设好固定寄存器、复制数据段、运行 start 函数，从 ARGS 读参数调用入口，用半主机退出
+fn start(mut g: Cg.G, mut m: Wasm.Module, o: Opts) {
+  let minPages = g.minPages
+  let base = o.base
+  let n = g.typeNP[g.funcTy[o.entry]]
+  let sh = CodeArea.shift(o.codeBytes)
+  Os.prologue(mut g, o.os, base, sh)
+  if g.pic {
+    // 位置无关（macOS）：镜像会被 dyld 整体平移，所有地址都用 adrp 取，可写区在另外的段里（见 Abi）
+    Buf.laAt(mut g.e, T0, Os.stackTop(o.os) + sh, base)
+    Buf.ins(mut g.e, Isa.addiX(Isa.SP, T0, 0))
+    Buf.laAt(mut g.e, Frame.GP, CodeArea.limit(o.codeBytes), base)
+    Buf.laAt(mut g.e, Frame.GLOBALS, Abi.MAC_GLOBALS + sh, base)
+    Buf.laAt(mut g.e, Frame.MEMBASE, Abi.MEM_BASE + sh, base)
+    copyGlobals(mut g)
+  } else {
+    Buf.li(mut g.e, T0, base + Abi.STACK_TOP + sh)
+    Buf.ins(mut g.e, Isa.addiX(Isa.SP, T0, 0))
+    Buf.li(mut g.e, Frame.GP, base + CodeArea.limit(o.codeBytes))
+    Buf.la(mut g.e, Frame.GLOBALS, g.globalsLab)
+    Buf.li(mut g.e, Frame.MEMBASE, base + Abi.MEM_BASE + sh)
+  }
+  Buf.li(mut g.e, Frame.MEMSIZE, minPages * Abi.PAGE)
+  for k in 0..len(m.data) {
+    if len(m.data[k].bytes) > 0 {
+      let loop = Buf.newLabel(mut g.e)
+      Buf.la(mut g.e, T0, g.dataLab[k])
+      if g.pic {
+        Buf.li(mut g.e, T1, m.data[k].offset)
+        Buf.ins(mut g.e, Isa.addX(T1, Frame.MEMBASE, T1))
+      } else {
+        Buf.li(mut g.e, T1, base + Abi.MEM_BASE + sh + m.data[k].offset)
+      }
+      Buf.li(mut g.e, T2, len(m.data[k].bytes))
+      Buf.place(mut g.e, loop)
+      Buf.ins(mut g.e, Isa.ldrbPost1(T3, T0))
+      Buf.ins(mut g.e, Isa.strbPost1(T3, T1))
+      Buf.ins(mut g.e, Isa.subi(T2, T2, 1))
+      Emit.cbnz(mut g.e, T2, loop)
+    }
+  }
+  if m.hasStart { Emit.call(mut g.e, g.funcLab[m.start]) }
+  var spillArgs = n - Frame.N_SLOT_REGS
+  if spillArgs < 0 { spillArgs = 0 }
+  let outBytes = 4 * spillArgs
+  if outBytes > 0 { Buf.ins(mut g.e, Isa.subiX(Isa.SP, Isa.SP, (outBytes + 15) & -16)) }
+  if g.pic {
+    Buf.laAt(mut g.e, T0, Os.args(o.os) + sh, base)
+  } else {
+    Buf.li(mut g.e, T0, base + Abi.ARGS + sh)
+  }
+  for j in 0..n {
+    if j < Frame.N_SLOT_REGS {
+      Buf.ins(mut g.e, Isa.ldrw(Frame.slotReg(j), 4 * j, T0))
+    } else {
+      Buf.ins(mut g.e, Isa.ldrw(T1, 4 * j, T0))
+      Buf.ins(mut g.e, Isa.strw(T1, 4 * (j - Frame.N_SLOT_REGS), Isa.SP))
+    }
+  }
+  Emit.call(mut g.e, g.funcLab[o.entry])
+  Os.exit(mut g, o.os, Frame.A0, 0)
+  let common = Buf.newLabel(mut g.e)
+  Buf.place(mut g.e, common)
+  // 陷阱：退出码 EXIT_TRAP_BASE + 陷阱码（x13）
+  Os.exit(mut g, o.os, T0, Semihost.EXIT_TRAP_BASE)
+  for code in 1..9 {
+    Buf.place(mut g.e, g.trapLab[code])
+    Buf.li(mut g.e, T0, code)
+    Emit.b(mut g.e, common)
+  }
+}
+
+pub fn translate(mut m: Wasm.Module, o: Opts, impWords: []i32, impStart: []i32) Out {
+  var g = Cg.new()
+  let p = Mod.Params{
+    entry: o.entry, ramBytes: o.ramBytes, codeBytes: o.codeBytes, checks: o.checks, zfinx: false,
+    memBase: Abi.MEM_BASE, pageBytes: Abi.PAGE, tableLimit: TABLE_LIMIT,
+  }
+  let why = Mod.setup(mut g, mut m, p, "AArch64")
+  g.nLocalRegs = Frame.N_LOCAL_REGS
+  g.pic = o.os == Env.MACOS
+  if g.pic {
+    // x18 是 macOS 保留的平台寄存器，不能当局部变量寄存器
+    g.nLocalRegs = Frame.N_LOCAL_REGS - 1
+    g.baseLab = Buf.newLabel(mut g.e)
+    Buf.placeAt(mut g.e, g.baseLab, 0 - o.base)
+  }
+  if len(why) > 0 { return fail(why) }
+  let nImp = g.nImports
+  if len(impStart) != nImp + 1 { return fail("missing AArch64 implementation for an import") }
+  Mod.dataLabels(mut g, mut m)
+
+  start(mut g, mut m, o)
+  var frames: [*]i32 = []
+  for i in 0..nImp { vec.push(mut frames, -1) }
+  for i in 0..len(m.funcs) {
+    let fr = Func.emitFunc(mut g, nImp + i, m.funcs[i].body, m.funcs[i].lines, len(m.funcs[i].locals))
+    vec.push(mut frames, fr)
+    if len(g.err) > 0 { return fail(g.err) }
+  }
+  Mod.tail(mut g, mut m)
+  Mod.imports(mut g, impWords, impStart)
+  var img = Emit.render(mut g.e, o.base)
+  if len(img.err) > 0 { return fail("generated AArch64 code does not assemble: ") }
+  var used = len(img.bytes)
+  if g.pic { used += Abi.MAC_HEADER }
+  let big = Mod.fits(used, o.codeBytes, "AArch64")
+  if len(big) > 0 { return fail(big) }
+  var addrs: [*]i32 = []
+  for i in 0..nImp + len(m.funcs) { vec.push(mut addrs, img.labelAddr[g.funcLab[i]]) }
+  return Out{
+    err: [], bytes: vec.copy(img.bytes), frames: move frames, funcAddr: move addrs,
+    lineAddr: vec.copy(img.lineAddr), lineVal: vec.copy(img.lineVal),
+    entryParams: g.typeNP[g.funcTy[o.entry]], entryResults: g.typeNR[g.funcTy[o.entry]],
+    globalsAddr: img.labelAddr[g.globalsLab],
+  }
+}

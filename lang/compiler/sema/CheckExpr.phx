@@ -1,0 +1,1106 @@
+/*
+ * CheckExpr：表达式、字面量、二元运算、结构体/数组字面量、coerce、位置与可变性
+ * （对应 参考实现的 expr、intLit、strLit、index、field、structLit、localNames、coerce、binary、
+ * isPlace、isMutPlace、rootName、describe、seq、ownedSource、fnValue，以及文件末尾的 isLiteral）。
+ *
+ * 约定（与 sema 其它模块一致）：第一个参数是 mut st: State.State，会出错的返回 R.R（Ok 里是 Tir
+ * 表达式号），want 是期望类型号（-1 = 没有，只用来给字面量定类型）。报错文本与参考实现逐字相同。
+ *
+ * 移植时的三处“本地副本”（原文在别处是私有方法，这里必须自己有一份，语义逐条相同）：
+ *   cond        参考实现的 Checker.cond（CheckStmt 里也有一份，binary 的 && 和 || 要用）
+ *   newLocal    参考实现的 Checker.newLocal（par 体引入的循环变量）
+ *   cvalNum     Tir.cvals 里的数（par 范围、repeat 长度）
+ */
+use R = base/R
+use Diag = base/Diag
+use Strs = base/Strs
+use Text = std/Text
+use Lits = sema/Lits
+use Ast = syntax/Ast
+use Tys = ir/Tys
+use Tir = ir/Tir
+use Ops = ir/Ops
+use Layout = ir/Layout
+use Show = sema/Show
+use State = sema/State
+use Flow = sema/Flow
+use Num = sema/Numeric
+use CC = sema/CheckCall
+use ConstEval = sema/ConstEval
+use Decls = sema/Decls
+
+// ---------------------------------------------------------------- 报错信息的片段
+
+fn sym(mut st: State.State, mut out: [*]u8, s: i32) { Strs.append(mut st.strs, s, mut out) }
+
+fn num(mut out: [*]u8, n: i32) {
+  let t = Text.fromInt(n)
+  Text.append(mut out, t)
+}
+
+fn tyText(mut st: State.State, mut out: [*]u8, ty: i32) {
+  Show.showTy(mut st.tys, mut st.strs, ty, mut out)
+}
+
+// 路径 a.b.c 的源码写法
+fn pathText(mut st: State.State, mut out: [*]u8, start: i32, n: i32) {
+  var i = 0
+  while i < n {
+    if i > 0 { Text.append(mut out, ".") }
+    Strs.append(mut st.strs, st.ast.lists[start + i], mut out)
+    i += 1
+  }
+}
+
+fn intern(mut st: State.State, s: []u8) i32 { return Strs.intern(mut st.strs, s) }
+
+// ---------------------------------------------------------------- 小工具
+
+// 字面量（整数字面量或浮点字面量）：want 只给它们定类型
+pub fn isLiteral(mut st: State.State, e: i32) bool {
+  var r = false
+  match st.ast.exprs[e] {
+    Ast.Expr.Int(_, _, _, _, _, _, _) => { r = true }
+    Ast.Expr.Float(_, _, _, _) => { r = true }
+    _ => {}
+  }
+  return r
+}
+
+// 常量表达式求值（参考实现的 Checker.constValue）：ConstEval 只返回“哪种错 + 参数”，这里拼消息并定位
+fn constVal(mut st: State.State, c: i32, e: i32, line: i32) R.R {
+  let ce = ConstEval.constValue(mut st.tir, mut st.tys, mut st.globalReadonly, e)
+  if !ce.ok {
+    var m: [*]u8 = []
+    ConstEval.appendMessage(ce, mut m)
+    return State.err(mut st, c, line, m)
+  }
+  return R.R.Ok(ce.value)
+}
+
+// 常量值的位模式（CVal 不是 Num 时按 0——类型检查已经保证只有整数类能走到这里）
+fn cvalNum(mut st: State.State, cv: i32) i32 {
+  match st.tir.cvals[cv] {
+    Tir.CVal.Num(b) => { return b }
+    _ => { return 0 }
+  }
+}
+
+// 一个 Tir 节点（类型、操作码、子节点、截断）
+fn mkOp(mut st: State.State, ty: i32, op: i32, xs: []i32, wrap: Tir.Wrap) i32 {
+  return Num.mkOp(mut st, ty, op, xs, wrap)
+}
+
+fn mkSame(mut st: State.State, ty: i32, arg: i32) i32 {
+  return Num.mkSame(mut st, ty, arg)
+}
+
+// 参考实现的 cond：条件是 bool（没有真值判断）
+fn cond(mut st: State.State, c: i32, e: i32, line: i32) R.R {
+  let t = try expr(mut st, c, e, Tys.BOOL)
+  let ty = State.tyOf(mut st, t)
+  if Tys.kind(mut st.tys, ty) != Tys.K_BOOL {
+    var msg: [*]u8 = vec.copy("condition must be bool, not ")
+    tyText(mut st, mut msg, ty)
+    if Tys.isInt(mut st.tys, ty) {
+      Text.append(mut msg, " (there is no truthiness: compare explicitly, for example x != 0)")
+    }
+    return State.err(mut st, c, line, msg)
+  }
+  return R.R.Ok(t)
+}
+
+// 参考实现的 newLocal：在当前作用域里登记一个局部变量（重名报错）
+fn newLocal(
+  mut st: State.State,
+  c: i32,
+  name: i32,
+  ty: i32,
+  assignable: bool,
+  line: i32,
+) R.R {
+  if State.inCurrentScope(mut st, c, name) {
+    var msg: [*]u8 = []
+    sym(mut st, mut msg, name)
+    Text.append(mut msg, " is already defined in this block")
+    return State.err(mut st, c, line, msg)
+  }
+  let slot = State.addLocal(mut st, c, name, ty, assignable)
+  return R.R.Ok(slot)
+}
+
+fn isCompare(op: Ast.Op) bool {
+  match op {
+    Ast.Op.Eq => { return true }
+    Ast.Op.Ne => { return true }
+    Ast.Op.Lt => { return true }
+    Ast.Op.Le => { return true }
+    Ast.Op.Gt => { return true }
+    Ast.Op.Ge => { return true }
+    _ => {}
+  }
+  return false
+}
+
+fn isShift(op: Ast.Op) bool {
+  match op {
+    Ast.Op.Shl => { return true }
+    Ast.Op.Shr => { return true }
+    _ => {}
+  }
+  return false
+}
+
+// ---------------------------------------------------------------- expr
+
+// 整数和字符字面量；want 决定它是 i32、别的整数、f32、i64/u64/f64 还是 char
+fn intExpr(mut st: State.State, c: i32, e: i32, want: i32, lo: u32, hi: u32, neg: bool, radix: bool, ch: bool, line: i32) R.R {
+  if want >= 0 && Num.is64(mut st, want) {
+    return Num.lit64(mut st, c, e, want)
+  }
+  if want >= 0 && Num.isF64(mut st, want) {
+    return Num.intAsF64(mut st, c, e)
+  }
+  // 字符字面量 'a'：期望类型是整数就当整数，否则（没有期望，或期望 char）是 char
+  if ch && (want < 0 || Tys.kind(mut st.tys, want) == Tys.K_CHAR) {
+    return Diag.ok(State.cst(mut st, Tys.CHAR, i32(lo)))
+  }
+  var ty = Tys.I32
+  if want >= 0 {
+    if Tys.isInt(mut st.tys, want) || Tys.kind(mut st.tys, want) == Tys.K_F32 { ty = want }
+  }
+  return intLit(mut st, c, lo, hi, neg, radix, ty, line)
+}
+
+// 路径：变量、常量、函数值、无载荷的枚举变体
+fn pathExpr(mut st: State.State, c: i32, start: i32, n: i32, line: i32) R.R {
+  let ri = try CC.resolvePath(mut st, c, start, n, line)
+  match st.resolved[ri] {
+    State.Resolved.Value(v) => { return Diag.ok(v) }
+    State.Resolved.Fn(id) => { return fnValue(mut st, c, id, line) }
+    State.Resolved.Variant(en, tag) => {
+      let fc = Tys.variantFieldCount(mut st.tys, en, tag)
+      if fc > 0 {
+        var m: [*]u8 = []
+        pathText(mut st, mut m, start, n)
+        Text.append(mut m, " needs ")
+        num(mut m, fc)
+        Text.append(mut m, " value(s)")
+        return State.err(mut st, c, line, m)
+      }
+      if Layout.simpleEnum(mut st.tys, en) {
+        return Diag.ok(State.cst(mut st, en, tag))
+      }
+      var none: [*]i32 = []
+      let s0 = State.pushList(mut st, none)
+      return Diag.ok(State.mk(mut st, Tir.Expr.Variant(en, tag, s0, 0)))
+    }
+    State.Resolved.Builtin(_) => {
+      var m: [*]u8 = []
+      pathText(mut st, mut m, start, n)
+      Text.append(mut m, " must be called")
+      return State.err(mut st, c, line, m)
+    }
+  }
+  return Diag.ok(0)
+}
+
+fn indexExpr(mut st: State.State, c: i32, argE: i32, idxE: i32, line: i32) R.R {
+  let base0 = try expr(mut st, c, argE, -1)
+  let index = try index(mut st, c, idxE, line)
+  var base = base0
+  if Tys.kind(mut st.tys, State.tyOf(mut st, base0)) == Tys.K_VEC {
+    var others: [*]i32 = []
+    vec.push(mut others, index)
+    base = try seq(mut st, c, base0, line, others)
+  }
+  let bty = State.tyOf(mut st, base)
+  let bk = Tys.kind(mut st.tys, bty)
+  if bk == Tys.K_STR {
+    return Diag.ok(State.mk(mut st, Tir.Expr.Index(Tys.U8, base, index)))
+  }
+  if bk != Tys.K_ARRAY && bk != Tys.K_SLICE {
+    var m: [*]u8 = vec.copy("cannot index ")
+    tyText(mut st, mut m, bty)
+    return State.err(mut st, c, line, m)
+  }
+  if bk == Tys.K_ARRAY && Layout.hasVec(mut st.tys, bty) && !isPlace(mut st, base) {
+    var m: [*]u8 = vec.copy("a ")
+    tyText(mut st, mut m, bty)
+    Text.append(mut m, " that owns a [*]T must be bound to a variable first (let a = ...)")
+    return State.err(mut st, c, line, m)
+  }
+  return Diag.ok(State.mk(mut st, Tir.Expr.Index(Tys.elem(mut st.tys, bty), base, index)))
+}
+
+fn sliceExpr(mut st: State.State, c: i32, argE: i32, loE: i32, hiE: i32, line: i32) R.R {
+  let base0 = try expr(mut st, c, argE, -1)
+  var vlo = -1
+  if loE >= 0 { vlo = try index(mut st, c, loE, line) }
+  var vhi = -1
+  if hiE >= 0 { vhi = try index(mut st, c, hiE, line) }
+  var base = base0
+  if Tys.kind(mut st.tys, State.tyOf(mut st, base0)) == Tys.K_VEC {
+    var others: [*]i32 = []
+    vec.push(mut others, vlo)
+    vec.push(mut others, vhi)
+    base = try seq(mut st, c, base0, line, others)
+  }
+  let bty = State.tyOf(mut st, base)
+  let bk = Tys.kind(mut st.tys, bty)
+  if bk == Tys.K_STR {
+    return Diag.ok(State.mk(mut st, Tir.Expr.Slice(Tys.STR, base, vlo, vhi)))
+  }
+  if bk != Tys.K_ARRAY && bk != Tys.K_SLICE {
+    var m: [*]u8 = vec.copy("cannot slice ")
+    tyText(mut st, mut m, bty)
+    return State.err(mut st, c, line, m)
+  }
+  let sty = Tys.slice(mut st.tys, Tys.elem(mut st.tys, bty))
+  return Diag.ok(State.mk(mut st, Tir.Expr.Slice(sty, base, vlo, vhi)))
+}
+
+// [a, b, c]；want 是数组或 [*]T 时按它定元素类型
+fn arrayLit(mut st: State.State, c: i32, want: i32, start: i32, n: i32, line: i32) R.R {
+  if want >= 0 && Tys.kind(mut st.tys, want) == Tys.K_VEC {
+    if n > 0 {
+      return State.err(
+        mut st, c, line,
+        "a [*]T starts empty: write [] and push, or vec.copy(an array)",
+      )
+    }
+    return Diag.ok(State.mk(mut st, Tir.Expr.VecNew(want)))
+  }
+  var elemWant = -1
+  if want >= 0 && Tys.kind(mut st.tys, want) == Tys.K_ARRAY {
+    elemWant = Tys.elem(mut st.tys, want)
+  }
+  if n == 0 {
+    if elemWant < 0 {
+      return State.err(mut st, c, line, "cannot infer the element type of []")
+    }
+    let aty = Tys.array(mut st.tys, elemWant, 0)
+    var none: [*]i32 = []
+    let s0 = State.pushList(mut st, none)
+    return Diag.ok(State.mk(mut st, Tir.Expr.Array(aty, s0, 0)))
+  }
+  let first0 = try expr(mut st, c, st.ast.lists[start], elemWant)
+  var elem = elemWant
+  if elem < 0 { elem = State.tyOf(mut st, first0) }
+  if Tys.isView(mut st.tys, elem) {
+    var m: [*]u8 = vec.copy("an array cannot hold ")
+    tyText(mut st, mut m, elem)
+    return State.err(mut st, c, line, m)
+  }
+  var elems: [*]i32 = []
+  let f0 = try coerce(mut st, c, first0, elem, line)
+  vec.push(mut elems, f0)
+  var i = 1
+  while i < n {
+    let x0 = try expr(mut st, c, st.ast.lists[start + i], elem)
+    let x = try coerce(mut st, c, x0, elem, line)
+    vec.push(mut elems, x)
+    i += 1
+  }
+  if Layout.hasVec(mut st.tys, elem) {
+    for x in elems {
+      let okv = try ownedSource(mut st, c, x, line)
+    }
+  }
+  let s0 = State.pushList(mut st, elems)
+  return Diag.ok(State.mk(mut st, Tir.Expr.Array(Tys.array(mut st.tys, elem, n), s0, n)))
+}
+
+// [值; 个数]
+fn repeatLit(mut st: State.State, c: i32, want: i32, valueE: i32, countE: i32, line: i32) R.R {
+  var elemWant = -1
+  if want >= 0 && Tys.kind(mut st.tys, want) == Tys.K_ARRAY {
+    elemWant = Tys.elem(mut st.tys, want)
+  }
+  let value = try expr(mut st, c, valueE, elemWant)
+  var v = value
+  if elemWant >= 0 { v = try coerce(mut st, c, value, elemWant, line) }
+  let vty = State.tyOf(mut st, v)
+  var badRep = Tys.isView(mut st.tys, vty)
+  if Tys.kind(mut st.tys, vty) == Tys.K_UNIT { badRep = true }
+  if Layout.hasVec(mut st.tys, vty) { badRep = true }
+  if badRep {
+    var m: [*]u8 = vec.copy("an array cannot hold ")
+    tyText(mut st, mut m, vty)
+    Text.append(mut m, " (a repeat literal would copy it)")
+    return State.err(mut st, c, line, m)
+  }
+  let count0 = try expr(mut st, c, countE, Tys.I32)
+  let count1 = try coerce(mut st, c, count0, Tys.I32, line)
+  let cv = try constVal(mut st, c, count1, line)
+  let nn = cvalNum(mut st, cv)
+  if nn < 0 {
+    return State.err(mut st, c, line, "negative array length")
+  }
+  let aty = Tys.array(mut st.tys, vty, nn)
+  return Diag.ok(State.mk(mut st, Tir.Expr.Repeat(aty, v, nn)))
+}
+
+// want：期望的类型，只用来给字面量定类型；结果的类型由调用者用 coerce 检查。
+pub fn expr(mut st: State.State, c: i32, e: i32, want: i32) R.R {
+  match st.ast.exprs[e] {
+    Ast.Expr.Int(lo, hi, _, neg, radix, ch, line) => {
+      return intExpr(mut st, c, e, want, lo, hi, neg, radix, ch, line)
+    }
+    Ast.Expr.Float(bits, elo, ehi, line) => {
+      if want >= 0 && Num.isF64(mut st, want) {
+        return Num.lit64f(mut st, c, elo, ehi, line)
+      }
+      return Diag.ok(State.cst(mut st, Tys.F32, i32(bits)))
+    }
+    Ast.Expr.Bool(v, _) => {
+      var bits = 0
+      if v { bits = 1 }
+      return Diag.ok(State.cst(mut st, Tys.BOOL, bits))
+    }
+    Ast.Expr.Str(s, _) => {
+      return strLit(mut st, s)
+    }
+    Ast.Expr.Path(start, n, line) => { return pathExpr(mut st, c, start, n, line) }
+    Ast.Expr.Unary(op, argE, line) => {
+      return unary(mut st, c, op, argE, want, line)
+    }
+    Ast.Expr.Binary(_, _, _, _) => {
+      return binary(mut st, c, e, want)
+    }
+    Ast.Expr.Call(_, _, _, _) => {
+      return CC.call(mut st, c, e, want)
+    }
+    Ast.Expr.Field(argE, name, line) => {
+      let base = try expr(mut st, c, argE, -1)
+      return field(mut st, c, base, name, line)
+    }
+    Ast.Expr.Index(argE, idxE, line) => { return indexExpr(mut st, c, argE, idxE, line) }
+    Ast.Expr.Slice(argE, loE, hiE, line) => { return sliceExpr(mut st, c, argE, loE, hiE, line) }
+    Ast.Expr.Struct(_, _, _, _, _) => {
+      return structLit(mut st, c, e)
+    }
+    Ast.Expr.Array(start, n, line) => { return arrayLit(mut st, c, want, start, n, line) }
+    Ast.Expr.Repeat(valueE, countE, line) => { return repeatLit(mut st, c, want, valueE, countE, line) }
+    Ast.Expr.Par(name, loE, hiE, bodyE, line) => {
+      return par(mut st, c, name, loE, hiE, bodyE, want, line)
+    }
+    Ast.Expr.Move(name, line) => {
+      return moveExpr(mut st, c, name, line)
+    }
+    Ast.Expr.Try(argE, line) => {
+      return State.err(
+        mut st, c, line,
+        "try can only be the whole right side of let or =, or a statement on its own (let x = try f(), x = try f(), try f())",
+      )
+    }
+  }
+  return Diag.ok(0)
+}
+
+// 整数字面量：范围检查（十六进制和二进制的 i32 字面量可以写成 32 位的位模式），f32 要求能精确表示。
+// 值是 neg ? -(hi,lo) : (hi,lo)（见 syntax/Ast.phx 的 Expr.Int）。
+pub fn intLit(
+  mut st: State.State,
+  c: i32,
+  lo: u32,
+  hi: u32,
+  neg: bool,
+  radix: bool,
+  ty: i32,
+  line: i32,
+) R.R {
+  // 范围检查用绝对值（Ast 的 (hi, lo) 是值的补码，负数上分不开）
+  let mg = Num.magnitude(lo, hi, neg)
+  var ok = true
+  if Tys.isInt(mut st.tys, ty) {
+    let signed = Tys.isSigned(mut st.tys, ty)
+    let tl = Tys.intLo(mut st.tys, ty)
+    let th = Tys.intHi(mut st.tys, ty)
+    if neg {
+      // 值是 -M：要求 -M >= 类型的最小值
+      if signed {
+        let lim = u32(0) - u32(tl)
+        ok = mg.hi == 0 && mg.lo <= lim
+      } else {
+        ok = mg.hi == 0 && mg.lo == 0
+      }
+    } else {
+      // 值是 M：要求 M <= 类型的最大值（u32 的上界是 -1 的位模式，全部 64 位的值都放不下，只有 32 位内的能放）
+      if !signed && th == -1 {
+        ok = mg.hi == 0
+      } else {
+        ok = mg.hi == 0 && mg.lo <= u32(th)
+      }
+    }
+    // 十六进制和二进制写的字面量可以是 i32 的位模式（0xFFFFFFFF）
+    if !ok && Tys.kind(mut st.tys, ty) == Tys.K_I32 && radix && !neg {
+      if mg.hi == 0 { ok = true }
+    }
+  }
+  if !ok {
+    var m: [*]u8 = []
+    Show.appendInt64Value(mut m, hi, lo, neg)
+    Text.append(mut m, " does not fit in ")
+    tyText(mut st, mut m, ty)
+    return State.err(mut st, c, line, m)
+  }
+  if Tys.kind(mut st.tys, ty) == Tys.K_F32 {
+    let f = Num.f32FromInt(mg.hi, mg.lo, neg)
+    if !f.ok {
+      var m: [*]u8 = []
+      Show.appendInt64Value(mut m, hi, lo, neg)
+      Text.append(mut m, " is not exactly representable as f32; write ")
+      Show.appendInt64Value(mut m, hi, lo, neg)
+      Text.append(mut m, ".0")
+      return State.err(mut st, c, line, m)
+    }
+    return Diag.ok(State.cst(mut st, Tys.F32, i32(f.bits)))
+  }
+  // 位模式是值的最低 32 位（就是 Ast 的 lo；参考实现的 bits | 0）
+  return Diag.ok(State.cst(mut st, ty, i32(lo)))
+}
+
+// 字符串字面量：UTF-8 字节放进字符串区，按内容去重；offset 相对 Tir.strBase
+fn strLit(mut st: State.State, s: i32) R.R {
+  let n = Strs.length(mut st.strs, s)
+  let f = Lits.get(mut st.strIndex, st.strs.texts[s])
+  var offset = f.value
+  if !f.ok {
+    offset = len(st.tir.strings)
+    var i = 0
+    while i < n {
+      let b = Strs.byteAt(mut st.strs, s, i)
+      vec.push(mut st.tir.strings, b)
+      i += 1
+    }
+    Lits.put(mut st.strIndex, st.strs.texts[s], offset)
+  }
+  return Diag.ok(State.mk(mut st, Tir.Expr.Str(Tys.STR, offset, n)))
+}
+
+// 一元运算：- ! ^
+fn unary(mut st: State.State, c: i32, op: Ast.UnOp, argE: i32, want: i32, line: i32) R.R {
+  let arg = try expr(mut st, c, argE, want)
+  let aty = State.tyOf(mut st, arg)
+  match op {
+    Ast.UnOp.Not => {
+      if Tys.kind(mut st.tys, aty) != Tys.K_BOOL {
+        var m: [*]u8 = vec.copy("! needs a bool, not ")
+        tyText(mut st, mut m, aty)
+        return State.err(mut st, c, line, m)
+      }
+      return Diag.ok(State.mk(mut st, Tir.Expr.Not(Tys.BOOL, arg)))
+    }
+    Ast.UnOp.Xor => {
+      if Num.is64(mut st, aty) {
+        return Num.call64(mut st, c, intern(mut st, "not"), [arg], aty, line)
+      }
+      if Num.isF64(mut st, aty) {
+        return State.err(mut st, c, line, "^ needs an integer, not f64")
+      }
+      if !Tys.isInt(mut st.tys, aty) {
+        var m: [*]u8 = vec.copy("^ needs an integer, not ")
+        tyText(mut st, mut m, aty)
+        return State.err(mut st, c, line, m)
+      }
+      let ones = State.cst(mut st, aty, -1)
+      return Diag.ok(mkOp(mut st, aty, Ops.I32_XOR, [arg, ones], Num.wrapOf(mut st, aty)))
+    }
+    Ast.UnOp.Neg => {
+      if Num.is64(mut st, aty) {
+        return Num.call64(mut st, c, intern(mut st, "neg"), [arg], aty, line)
+      }
+      if Num.isF64(mut st, aty) {
+        return Num.callF64(mut st, c, intern(mut st, "neg"), [arg], line)
+      }
+      if Tys.kind(mut st.tys, aty) == Tys.K_F32 {
+        return Diag.ok(mkOp(mut st, Tys.F32, Ops.F32_NEG, [arg], Tir.Wrap.None))
+      }
+      if !Tys.isInt(mut st.tys, aty) {
+        var m: [*]u8 = vec.copy("- needs a number, not ")
+        tyText(mut st, mut m, aty)
+        return State.err(mut st, c, line, m)
+      }
+      let zero = State.cst(mut st, aty, 0)
+      return Diag.ok(mkOp(mut st, aty, Ops.I32_SUB, [zero, arg], Num.wrapOf(mut st, aty)))
+    }
+  }
+  return Diag.ok(0)
+}
+
+// 二元运算：字面量跟着另一边的类型走（1 + x 里的 1 和 x 同类型）
+fn binary(mut st: State.State, c: i32, e: i32, want: i32) R.R {
+  var op = Ast.Op.Add
+  var l = 0
+  var r = 0
+  var line = 0
+  match st.ast.exprs[e] {
+    Ast.Expr.Binary(o, a, b, ln) => {
+      op = o
+      l = a
+      r = b
+      line = ln
+    }
+    _ => {}
+  }
+  match op {
+    Ast.Op.AndAnd => {
+      let a = try cond(mut st, c, l, line)
+      let b = try cond(mut st, c, r, line)
+      return Diag.ok(State.mk(mut st, Tir.Expr.And(Tys.BOOL, a, b)))
+    }
+    Ast.Op.OrOr => {
+      let a = try cond(mut st, c, l, line)
+      let b = try cond(mut st, c, r, line)
+      return Diag.ok(State.mk(mut st, Tir.Expr.Or(Tys.BOOL, a, b)))
+    }
+    _ => {}
+  }
+  if isShift(op) {
+    // 和 Go 一样：移位次数可以是任何整数类型，结果的类型跟左边走
+    let a = try expr(mut st, c, l, want)
+    let n = try expr(mut st, c, r, Tys.I32)
+    let aty = State.tyOf(mut st, a)
+    let nty = State.tyOf(mut st, n)
+    if !Tys.isInt(mut st.tys, nty) {
+      var m: [*]u8 = vec.copy("shift count must be an integer, not ")
+      tyText(mut st, mut m, nty)
+      return State.err(mut st, c, line, m)
+    }
+    if Num.is64(mut st, aty) {
+      return Num.op64(mut st, c, op, a, n, line)
+    }
+    let code = try Num.arith(mut st, c, op, aty, line)
+    return Diag.ok(mkOp(mut st, aty, code, [a, n], Num.wrapOf(mut st, aty)))
+  }
+  let compare = isCompare(op)
+  var w2 = want
+  if compare { w2 = -1 }
+  var a = 0
+  var b = 0
+  if isLiteral(mut st, l) && !isLiteral(mut st, r) {
+    b = try expr(mut st, c, r, w2)
+    let bty = State.tyOf(mut st, b)
+    let a0 = try expr(mut st, c, l, bty)
+    a = try coerce(mut st, c, a0, bty, line)
+  } else {
+    a = try expr(mut st, c, l, w2)
+    let aty = State.tyOf(mut st, a)
+    let b0 = try expr(mut st, c, r, aty)
+    b = try coerce(mut st, c, b0, aty, line)
+  }
+  let ty = State.tyOf(mut st, a)
+  if Num.is64(mut st, ty) { return Num.op64(mut st, c, op, a, b, line) }
+  if Num.isF64(mut st, ty) { return Num.opF64(mut st, c, op, a, b, line) }
+  if compare {
+    return compareOp(mut st, c, op, a, b, line)
+  }
+  let code = try Num.arith(mut st, c, op, ty, line)
+  return Diag.ok(mkOp(mut st, ty, code, [a, b], Num.wrapOf(mut st, ty)))
+}
+
+// 比较运算：== != < <= > >=
+fn compareOp(mut st: State.State, c: i32, op: Ast.Op, a: i32, b: i32, line: i32) R.R {
+  let ty = State.tyOf(mut st, a)
+  let k = Tys.kind(mut st.tys, ty)
+  var eq = false
+  var base = Ops.I32_EQ
+  match op {
+    Ast.Op.Eq => { eq = true }
+    Ast.Op.Ne => {
+      eq = true
+      base = Ops.I32_NE
+    }
+    Ast.Op.Lt => { base = Ops.I32_LT_S }
+    Ast.Op.Le => { base = Ops.I32_LE_S }
+    Ast.Op.Gt => { base = Ops.I32_GT_S }
+    Ast.Op.Ge => { base = Ops.I32_GE_S }
+    _ => {}
+  }
+  let signed = Tys.isSigned(mut st.tys, ty)
+  let simpleEn = k == Tys.K_ENUM && Layout.simpleEnum(mut st.tys, ty)
+  var ok = false
+  if eq {
+    ok = Tys.isInt(mut st.tys, ty)
+    if k == Tys.K_F32 { ok = true }
+    if k == Tys.K_CHAR { ok = true }
+    if k == Tys.K_BOOL { ok = true }
+    if simpleEn { ok = true }
+  } else {
+    ok = Tys.isInt(mut st.tys, ty) || k == Tys.K_F32 || k == Tys.K_CHAR
+  }
+  if !ok {
+    var m: [*]u8 = vec.copy("cannot compare ")
+    tyText(mut st, mut m, ty)
+    Text.append(mut m, " with ")
+    Show.appendOp(op, mut m)
+    if eq && (k == Tys.K_STR || k == Tys.K_SLICE) {
+      Text.append(mut m, " (for text use Text.eq(a, b))")
+    } else if eq && (k == Tys.K_ARRAY || k == Tys.K_STRUCT) {
+      Text.append(mut m, " (compare field by field, or write an eq function)")
+    }
+    return State.err(mut st, c, line, m)
+  }
+  if k == Tys.K_F32 {
+    if eq {
+      if base == Ops.I32_NE {
+        base = Ops.F32_NE
+      } else {
+        base = Ops.F32_EQ
+      }
+    } else if base == Ops.I32_LT_S {
+      base = Ops.F32_LT
+    } else if base == Ops.I32_LE_S {
+      base = Ops.F32_LE
+    } else if base == Ops.I32_GT_S {
+      base = Ops.F32_GT
+    } else {
+      base = Ops.F32_GE
+    }
+  } else if !eq {
+    // 有符号用 _s，无符号用 _u
+    if base == Ops.I32_LT_S {
+      if !signed { base = Ops.I32_LT_U }
+    } else if base == Ops.I32_LE_S {
+      if !signed { base = Ops.I32_LE_U }
+    } else if base == Ops.I32_GT_S {
+      if !signed { base = Ops.I32_GT_U }
+    } else {
+      if !signed { base = Ops.I32_GE_U }
+    }
+  }
+  return Diag.ok(mkOp(mut st, Tys.BOOL, base, [a, b], Tir.Wrap.None))
+}
+
+// 下标表达式：必须是整数
+fn index(mut st: State.State, c: i32, e: i32, line: i32) R.R {
+  let i = try expr(mut st, c, e, Tys.I32)
+  let ity = State.tyOf(mut st, i)
+  if !Tys.isInt(mut st.tys, ity) {
+    var m: [*]u8 = vec.copy("an index must be an integer, not ")
+    tyText(mut st, mut m, ity)
+    return State.err(mut st, c, line, m)
+  }
+  return Diag.ok(i)
+}
+
+// 字段访问
+pub fn field(mut st: State.State, c: i32, base: i32, name: i32, line: i32) R.R {
+  let bty = State.tyOf(mut st, base)
+  if Tys.kind(mut st.tys, bty) != Tys.K_STRUCT {
+    var m: [*]u8 = []
+    tyText(mut st, mut m, bty)
+    Text.append(mut m, " has no field ")
+    sym(mut st, mut m, name)
+    return State.err(mut st, c, line, m)
+  }
+  if Layout.hasVec(mut st.tys, bty) && !isPlace(mut st, base) {
+    var m: [*]u8 = vec.copy("a ")
+    tyText(mut st, mut m, bty)
+    Text.append(
+      mut m,
+      " returned by a call owns a [*]T and must be bound to a variable first (let v = ...)",
+    )
+    return State.err(mut st, c, line, m)
+  }
+  let idx = Tys.fieldIndex(mut st.tys, bty, name)
+  if idx < 0 {
+    var m: [*]u8 = []
+    sym(mut st, mut m, Tys.nameOf(mut st.tys, bty))
+    Text.append(mut m, " has no field ")
+    sym(mut st, mut m, name)
+    Text.append(mut m, " (Phyx has no methods: call Module.fn(x), not x.fn())")
+    return State.err(mut st, c, line, m)
+  }
+  let ft = Tys.fieldTy(mut st.tys, bty, idx)
+  return Diag.ok(State.mk(mut st, Tir.Expr.Field(ft, base, idx)))
+}
+
+// 结构体字面量：字段必须写全、按声明顺序
+fn structLit(mut st: State.State, c: i32, e: i32) R.R {
+  var pstart = 0
+  var pn = 0
+  var fstart = 0
+  var fn_ = 0
+  var line = 0
+  match st.ast.exprs[e] {
+    Ast.Expr.Struct(a, b, x, y, l) => {
+      pstart = a
+      pn = b
+      fstart = x
+      fn_ = y
+      line = l
+    }
+    _ => {}
+  }
+  var bad = false
+  var ty = 0
+  if pn == 1 {
+    ty = try Decls.typeOfName(mut st, st.ctxs[c].mod, -1, st.ast.lists[pstart], line)
+  } else if pn == 2 {
+    ty = try Decls.typeOfName(
+      mut st, st.ctxs[c].mod, st.ast.lists[pstart], st.ast.lists[pstart + 1], line,
+    )
+  } else {
+    bad = true
+  }
+  if bad {
+    var m: [*]u8 = vec.copy("bad struct name ")
+    pathText(mut st, mut m, pstart, pn)
+    return State.err(mut st, c, line, m)
+  }
+  if Tys.kind(mut st.tys, ty) != Tys.K_STRUCT {
+    var m: [*]u8 = []
+    pathText(mut st, mut m, pstart, pn)
+    Text.append(mut m, " is not a struct")
+    return State.err(mut st, c, line, m)
+  }
+  let n = Tys.fieldCount(mut st.tys, ty)
+  var mismatch = false
+  if fn_ != n {
+    mismatch = true
+  } else {
+    var i = 0
+    while i < n {
+      if st.ast.inits[fstart + i].name != Tys.fieldName(mut st.tys, ty, i) { mismatch = true }
+      i += 1
+    }
+  }
+  if mismatch {
+    var m: [*]u8 = []
+    sym(mut st, mut m, Tys.nameOf(mut st.tys, ty))
+    Text.append(mut m, "{...} must list every field in declaration order: ")
+    var i = 0
+    while i < n {
+      if i > 0 { Text.append(mut m, ", ") }
+      sym(mut st, mut m, Tys.fieldName(mut st.tys, ty, i))
+      i += 1
+    }
+    return State.err(mut st, c, line, m)
+  }
+  var xs: [*]i32 = []
+  var i = 0
+  while i < n {
+    let fty = Tys.fieldTy(mut st.tys, ty, i)
+    let v0 = try expr(mut st, c, st.ast.inits[fstart + i].value, fty)
+    let v = try coerce(mut st, c, v0, fty, line)
+    vec.push(mut xs, v)
+    i += 1
+  }
+  let s0 = State.pushList(mut st, xs)
+  return Diag.ok(State.mk(mut st, Tir.Expr.Struct(ty, s0, n)))
+}
+
+// 隐式转换：数组/(- 已省) → 切片视图；[u8] 切片接受 str；动态数组 → 切片（必须是变量）
+pub fn coerce(mut st: State.State, c: i32, e: i32, want: i32, line: i32) R.R {
+  let ety = State.tyOf(mut st, e)
+  if ety == want { return Diag.ok(e) }
+  let wk = Tys.kind(mut st.tys, want)
+  if wk == Tys.K_SLICE {
+    let ek = Tys.kind(mut st.tys, ety)
+    let welem = Tys.elem(mut st.tys, want)
+    if ek == Tys.K_ARRAY && Tys.elem(mut st.tys, ety) == welem {
+      return Diag.ok(State.mk(mut st, Tir.Expr.View(want, e)))
+    }
+    if welem == Tys.U8 && ek == Tys.K_STR {
+      return Diag.ok(State.mk(mut st, Tir.Expr.View(want, e)))
+    }
+    if ek == Tys.K_VEC && Tys.elem(mut st.tys, ety) == welem {
+      var none: [*]i32 = []
+      return seq(mut st, c, e, line, none)
+    }
+  }
+  var m: [*]u8 = vec.copy("expected ")
+  tyText(mut st, mut m, want)
+  Text.append(mut m, ", found ")
+  tyText(mut st, mut m, ety)
+  Show.mismatchHint(mut st.tys, mut st.strs, want, ety, mut m)
+  return State.err(mut st, c, line, m)
+}
+
+// ---------------------------------------------------------------- 位置与可变性
+
+pub fn isPlace(mut st: State.State, e: i32) bool {
+  var r = false
+  match st.tir.exprs[e] {
+    Tir.Expr.Local(_, _) => { r = true }
+    Tir.Expr.Global(_, _) => { r = true }
+    Tir.Expr.Field(_, base, _) => { r = isPlace(mut st, base) }
+    Tir.Expr.Index(_, base, _) => {
+      r = Tys.kind(mut st.tys, State.tyOf(mut st, base)) == Tys.K_SLICE
+      if !r { r = isPlace(mut st, base) }
+    }
+    _ => {}
+  }
+  return r
+}
+
+// 能不能写：var 局部变量、mut 参数、本模块的模块变量，以及它们的字段和元素；
+// mut 切片参数的元素也可以写（切片本身是 mut 参数）。
+// asArg：作为 mut 实参时，模块变量也可以（按地址传，由地址规则保证不重叠）。
+pub fn isMutPlace(mut st: State.State, c: i32, e: i32, asArg: bool) bool {
+  var r = false
+  match st.tir.exprs[e] {
+    Tir.Expr.Local(_, slot) => { r = st.ctxs[c].slotAssignable[slot] }
+    Tir.Expr.Global(_, id) => { r = !st.globalReadonly[id] }
+    Tir.Expr.Field(_, base, _) => { r = isMutPlace(mut st, c, base, asArg) }
+    Tir.Expr.Index(_, base, _) => {
+      if Tys.kind(mut st.tys, State.tyOf(mut st, base)) != Tys.K_STR {
+        r = isMutPlace(mut st, c, base, asArg)
+      }
+    }
+    Tir.Expr.Slice(ty, base, _, _) => {
+      r = Tys.kind(mut st.tys, ty) == Tys.K_SLICE
+      if r { r = isMutPlace(mut st, c, base, asArg) }
+    }
+    Tir.Expr.View(_, base) => {
+      let bk = Tys.kind(mut st.tys, State.tyOf(mut st, base))
+      if bk == Tys.K_ARRAY || bk == Tys.K_VEC { r = isMutPlace(mut st, c, base, asArg) }
+    }
+    _ => {}
+  }
+  return r
+}
+
+// 位置表达式的根变量名
+pub fn rootName(mut st: State.State, c: i32, r: Flow.Root) i32 {
+  if r.isGlobal { return st.tir.globals[r.id].name }
+  var i = 0
+  while i < len(st.ctxs[c].locals) {
+    if st.ctxs[c].locals[i].slot == r.id { return st.ctxs[c].locals[i].name }
+    i += 1
+  }
+  return intern(mut st, "the same variable")
+}
+
+// 不能当 mut 用的位置的说明
+pub fn describe(mut st: State.State, c: i32, e: i32) i32 {
+  let r = Flow.rootOf(mut st.tir, e)
+  if !r.ok { return intern(mut st, "a temporary value") }
+  let name = rootName(mut st, c, r)
+  var out: [*]u8 = []
+  if r.isGlobal {
+    if st.globalReadonly[r.id] {
+      Text.append(mut out, "constant ")
+      Strs.append(mut st.strs, name, mut out)
+      return intern(mut st, out)
+    }
+    return name
+  }
+  Strs.append(mut st.strs, name, mut out)
+  Text.append(mut out, " (declare it with var, or make the parameter mut)")
+  return intern(mut st, out)
+}
+
+// ---------------------------------------------------------------- 视图与所有权
+
+// 数组、切片、动态数组 → 切片（视图）。动态数组必须是变量；others 是同一个表达式里在它之后求值的
+// 子表达式（-1 = 没有），它们不能改动这个动态数组：Wasm 后端先取了缓冲区地址，push 扩容后那个地址就失效了。
+pub fn seq(mut st: State.State, c: i32, x: i32, line: i32, others: []i32) R.R {
+  let ty = State.tyOf(mut st, x)
+  let k = Tys.kind(mut st.tys, ty)
+  if k == Tys.K_SLICE { return Diag.ok(x) }
+  if k == Tys.K_ARRAY {
+    let sty = Tys.slice(mut st.tys, Tys.elem(mut st.tys, ty))
+    return Diag.ok(State.mk(mut st, Tir.Expr.View(sty, x)))
+  }
+  if k != Tys.K_VEC {
+    var m: [*]u8 = vec.copy("expected an array, slice or [*]T, found ")
+    tyText(mut st, mut m, ty)
+    return State.err(mut st, c, line, m)
+  }
+  let r = Flow.rootOf(mut st.tir, x)
+  if !isPlace(mut st, x) || !r.ok || r.isGlobal {
+    return State.err(
+      mut st, c, line,
+      "a [*]T returned by a call must be bound to a variable first (let v = ...)",
+    )
+  }
+  for o in others {
+    if o >= 0 {
+      if Flow.mutatesVec(mut st.tir, mut st.tys, o, x) {
+        var m: [*]u8 = []
+        sym(mut st, mut m, rootName(mut st, c, r))
+        Text.append(
+          mut m,
+          " is changed inside this expression, so the element address computed before would be stale",
+        )
+        return State.err(mut st, c, line, m)
+      }
+    }
+  }
+  let sty = Tys.slice(mut st.tys, Tys.elem(mut st.tys, ty))
+  return Diag.ok(State.mk(mut st, Tir.Expr.View(sty, x)))
+}
+
+// 拥有 [*]T 的值（[*]T 本身，或含它的结构体、数组）不能隐式复制：let、赋值、return、push 的来源
+// 只能是调用、vec.copy、[]、vec.pop（把元素搬出来）、或者由这些来源拼成的结构体和数组字面量。
+pub fn ownedSource(mut st: State.State, c: i32, e: i32, line: i32) R.R {
+  match st.tir.exprs[e] {
+    Tir.Expr.Call(_, _, _, _) => { return Diag.ok(0) }
+    Tir.Expr.VecNew(_) => { return Diag.ok(0) }
+    Tir.Expr.VecCopy(_, _) => { return Diag.ok(0) }
+    Tir.Expr.VecPop(_, _) => { return Diag.ok(0) }
+    Tir.Expr.Move(_, _) => { return Diag.ok(0) }
+    Tir.Expr.Struct(_, start, n) => {
+      for i in 0..n {
+        let f = st.tir.lists[start + i]
+        if Layout.hasVec(mut st.tys, State.tyOf(mut st, f)) {
+          let okv = try ownedSource(mut st, c, f, line)
+        }
+      }
+      return Diag.ok(0)
+    }
+    Tir.Expr.Variant(_, _, start, n) => {
+      for i in 0..n {
+        let a = st.tir.lists[start + i]
+        if Layout.hasVec(mut st.tys, State.tyOf(mut st, a)) {
+          let okv = try ownedSource(mut st, c, a, line)
+        }
+      }
+      return Diag.ok(0)
+    }
+    Tir.Expr.Array(_, start, n) => {
+      for i in 0..n {
+        let okv = try ownedSource(mut st, c, st.tir.lists[start + i], line)
+      }
+      return Diag.ok(0)
+    }
+    _ => {}
+  }
+  var m: [*]u8 = vec.copy("a ")
+  tyText(mut st, mut m, State.tyOf(mut st, e))
+  Text.append(
+    mut m,
+    " owns a [*]T and is not copied implicitly: write vec.copy(x) for a copy of a [*]T (or call a function that returns one, or move an element out with vec.pop)",
+  )
+  return State.err(mut st, c, line, m)
+}
+
+// ---------------------------------------------------------------- 函数值
+
+// 把 pure fn 当值用：类型 fn(参数) 结果，函数号进函数表
+pub fn fnValue(mut st: State.State, c: i32, id: i32, line: i32) R.R {
+  let f = st.tir.fns[id]
+  if !f.isPure {
+    var m: [*]u8 = vec.copy("only a pure fn can be used as a value (")
+    sym(mut st, mut m, f.name)
+    Text.append(mut m, " is not pure)")
+    return State.err(mut st, c, line, m)
+  }
+  var params: [*]i32 = []
+  var anyMut = false
+  var i = 0
+  while i < f.nparams {
+    let p = st.tir.params[f.params + i]
+    if p.isMut { anyMut = true }
+    vec.push(mut params, p.ty)
+    i += 1
+  }
+  if anyMut {
+    var m: [*]u8 = []
+    sym(mut st, mut m, f.name)
+    Text.append(mut m, " has mut parameters and cannot be used as a value")
+    return State.err(mut st, c, line, m)
+  }
+  if !State.setHas(st.tir.table, id) { vec.push(mut st.tir.table, id) }
+  let ty = Tys.fnTy(mut st.tys, params, f.ret)
+  return Diag.ok(State.mk(mut st, Tir.Expr.FnRef(ty, id)))
+}
+
+// ---------------------------------------------------------------- 没有单独一节的三个分支
+
+// par lo..hi { body }：把函数体按 lo..hi 逐个下标求值，结果是长度 hi-lo 的数组
+fn par(
+  mut st: State.State,
+  c: i32,
+  name: i32,
+  loE: i32,
+  hiE: i32,
+  bodyE: i32,
+  want: i32,
+  line: i32,
+) R.R {
+  if st.ctxs[c].fnId < 0 {
+    return State.err(mut st, c, line, "par can only be used inside a function")
+  }
+  let l0 = try expr(mut st, c, loE, Tys.I32)
+  let l1 = try coerce(mut st, c, l0, Tys.I32, line)
+  let lc = try constVal(mut st, c, l1, line)
+  let vlo = cvalNum(mut st, lc)
+  let h0 = try expr(mut st, c, hiE, Tys.I32)
+  let h1 = try coerce(mut st, c, h0, Tys.I32, line)
+  let hc = try constVal(mut st, c, h1, line)
+  let vhi = cvalNum(mut st, hc)
+  if vhi < vlo {
+    var m: [*]u8 = vec.copy("par range ")
+    num(mut m, vlo)
+    Text.append(mut m, "..")
+    num(mut m, vhi)
+    Text.append(mut m, " is empty or backwards")
+    return State.err(mut st, c, line, m)
+  }
+  State.pushScope(mut st, c)
+  let slot = try newLocal(mut st, c, name, Tys.I32, false, line)
+  st.ctxs[c].tab += 1
+  var bw = -1
+  if want >= 0 && Tys.kind(mut st.tys, want) == Tys.K_ARRAY {
+    bw = Tys.elem(mut st.tys, want)
+  }
+  let body = try expr(mut st, c, bodyE, bw)
+  st.ctxs[c].tab -= 1
+  State.popScope(mut st, c)
+  let bty = State.tyOf(mut st, body)
+  var badBody = Tys.isView(mut st.tys, bty)
+  if Tys.kind(mut st.tys, bty) == Tys.K_UNIT { badBody = true }
+  if Layout.hasVec(mut st.tys, bty) { badBody = true }
+  if badBody {
+    var m: [*]u8 = vec.copy("a par body cannot produce ")
+    tyText(mut st, mut m, bty)
+    return State.err(mut st, c, line, m)
+  }
+  let aty = Tys.array(mut st.tys, bty, vhi - vlo)
+  return Diag.ok(State.mk(mut st, Tir.Expr.Tab(aty, slot, vlo, vhi - vlo, body)))
+}
+
+// move x：把一个拥有 [*]T 的局部变量整个搬走
+fn moveExpr(mut st: State.State, c: i32, name: i32, line: i32) R.R {
+  if st.ctxs[c].fnId < 0 {
+    return State.err(mut st, c, line, "move can only be used inside a function")
+  }
+  if st.ctxs[c].tab > 0 {
+    return State.err(mut st, c, line, "a par body cannot move")
+  }
+  let li = State.lookupLocal(mut st, c, name)
+  if li < 0 {
+    var m: [*]u8 = vec.copy("move needs a local variable, but ")
+    sym(mut st, mut m, name)
+    Text.append(
+      mut m,
+      " is not one (to take an element out of a [*]T use vec.pop)",
+    )
+    return State.err(mut st, c, line, m)
+  }
+  let l = st.ctxs[c].locals[li]
+  if l.slot < st.tir.fns[st.ctxs[c].fnId].nparams {
+    var m: [*]u8 = []
+    sym(mut st, mut m, name)
+    Text.append(mut m, " is a parameter, which belongs to the caller; it cannot be moved")
+    return State.err(mut st, c, line, m)
+  }
+  if !Layout.hasVec(mut st.tys, l.ty) {
+    var m: [*]u8 = vec.copy("move is for values that own a [*]T; a ")
+    tyText(mut st, mut m, l.ty)
+    Text.append(mut m, " is copied normally")
+    return State.err(mut st, c, line, m)
+  }
+  if State.setHas(st.ctxs[c].moved, l.slot) {
+    var m: [*]u8 = []
+    sym(mut st, mut m, name)
+    Text.append(mut m, " was already moved; assign it again before using it")
+    return State.err(mut st, c, line, m)
+  }
+  State.setAdd(mut st.ctxs[c].moved, l.slot)
+  return Diag.ok(State.mk(mut st, Tir.Expr.Move(l.ty, l.slot)))
+}

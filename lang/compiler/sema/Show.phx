@@ -1,0 +1,370 @@
+/*
+ * Show：把类型、表达式按源码的写法拼出来（对应 参考实现的 showTy、参考实现的 showCond/showExpr/
+ * mismatchHint 和 TYPE_LIST/TYPE_HINTS/FLOAT64_MISSING）。
+ *
+ * 为什么用 append 进 [*]u8：Phyx 没有“拼字符串”的分配器，报错信息都是按片段接进一个缓冲区；
+ * 调用者最后把缓冲区交给 Diag.fail。符号（名字）在 Strs 里，所以每个函数都带上 tys / strs / ast。
+ *
+ * 和 参考实现的差别只有一处：showCond 里的整数字面量，参考实现 写的是参考实现的 String(e.value)，
+ * 超过 2^53 的值会先舍入成 binary64 再打印；这里按 (hi, lo) 的 64 位补码精确打印十进制。
+ * 这在测试里能看出来（例如 18446744073709551615），报告里写明。
+ */
+use Strs = base/Strs
+use Text = std/Text
+use Tys = ir/Tys
+use Ast = syntax/Ast
+
+pub const F64_NAME: str = "Float64.F64"
+
+// ---------------------------------------------------------------- 类型
+
+/** 标量类型的源码写法（kind 名就是类型名）。 */
+fn appendScalar(mut out: [*]u8, k: i32) {
+  if k == Tys.K_I32 { Text.append(mut out, "i32"); return }
+  if k == Tys.K_U32 { Text.append(mut out, "u32"); return }
+  if k == Tys.K_I8 { Text.append(mut out, "i8"); return }
+  if k == Tys.K_U8 { Text.append(mut out, "u8"); return }
+  if k == Tys.K_I16 { Text.append(mut out, "i16"); return }
+  if k == Tys.K_U16 { Text.append(mut out, "u16"); return }
+  if k == Tys.K_BOOL { Text.append(mut out, "bool"); return }
+  if k == Tys.K_F32 { Text.append(mut out, "f32"); return }
+  if k == Tys.K_CHAR { Text.append(mut out, "char"); return }
+  if k == Tys.K_STR { Text.append(mut out, "str"); return }
+  Text.append(mut out, "()")
+}
+
+/** 参考实现的 showTy：i64 u64 f64 写回用户写的名字，函数类型写 fn(...) 返回。 */
+pub fn showTy(mut tys: Tys.Tys, mut strs: Strs.Strs, ty: i32, mut out: [*]u8) {
+  let k = Tys.kind(mut tys, ty)
+  if k == Tys.K_ARRAY {
+    Text.append(mut out, "[")
+    let n = Text.fromInt(Tys.arrayLen(mut tys, ty))
+    Text.append(mut out, n)
+    Text.append(mut out, "]")
+    showTy(mut tys, mut strs, Tys.elem(mut tys, ty), mut out)
+    return
+  }
+  if k == Tys.K_SLICE {
+    Text.append(mut out, "[]")
+    showTy(mut tys, mut strs, Tys.elem(mut tys, ty), mut out)
+    return
+  }
+  if k == Tys.K_VEC {
+    Text.append(mut out, "[*]")
+    showTy(mut tys, mut strs, Tys.elem(mut tys, ty), mut out)
+    return
+  }
+  if k == Tys.K_STRUCT {
+    let name = Tys.nameOf(mut tys, ty)
+    if Strs.eq(mut strs, name, "Int64.I64") {
+      Text.append(mut out, "i64")
+    } else if Strs.eq(mut strs, name, "Int64.U64") {
+      Text.append(mut out, "u64")
+    } else if Strs.eq(mut strs, name, F64_NAME) {
+      Text.append(mut out, "f64")
+    } else {
+      Strs.append(mut strs, name, mut out)
+    }
+    return
+  }
+  if k == Tys.K_ENUM {
+    Strs.append(mut strs, Tys.nameOf(mut tys, ty), mut out)
+    return
+  }
+  if k == Tys.K_FN {
+    Text.append(mut out, "fn(")
+    let n = Tys.fnParamCount(mut tys, ty)
+    for i in 0..n {
+      if i > 0 { Text.append(mut out, ", ") }
+      showTy(mut tys, mut strs, Tys.fnParam(mut tys, ty, i), mut out)
+    }
+    Text.append(mut out, ")")
+    let ret = Tys.fnRet(mut tys, ty)
+    if Tys.kind(mut tys, ret) != Tys.K_UNIT {
+      Text.append(mut out, " ")
+      showTy(mut tys, mut strs, ret, mut out)
+    }
+    return
+  }
+  appendScalar(mut out, k)
+}
+
+// ---------------------------------------------------------------- 改法提示
+
+/** 参考实现的 mismatchHint：类型不匹配时给一个具体的改法；没有就什么也不加。 */
+pub fn mismatchHint(mut tys: Tys.Tys, mut strs: Strs.Strs, want: i32, found: i32, mut out: [*]u8) {
+  let wk = Tys.kind(mut tys, want)
+  let fk = Tys.kind(mut tys, found)
+  let wn = isNum(mut tys, mut strs, want)
+  let fn0 = isNum(mut tys, mut strs, found)
+  if wn && fn0 {
+    Text.append(mut out, " (Phyx never converts numbers implicitly: write ")
+    showTy(mut tys, mut strs, want, mut out)
+    Text.append(mut out, "(...))")
+    return
+  }
+  if wk == Tys.K_BOOL && fn0 {
+    Text.append(mut out, " (there is no truthiness: compare explicitly, for example x != 0)")
+    return
+  }
+  if wn && fk == Tys.K_BOOL {
+    Text.append(mut out, " (a bool is not a number: write ")
+    showTy(mut tys, mut strs, want, mut out)
+    Text.append(mut out, "(...) or use if)")
+    return
+  }
+  if wk == Tys.K_UNIT {
+    Text.append(mut out, " (this function returns nothing: remove the value after return)")
+    return
+  }
+  if fk == Tys.K_UNIT {
+    Text.append(mut out, " (this expression has no value; the function you call returns nothing)")
+    return
+  }
+  if wk == Tys.K_ARRAY && fk == Tys.K_ARRAY {
+    Text.append(mut out, " (arrays of different lengths are different types)")
+    return
+  }
+  if wk == Tys.K_STR && fk == Tys.K_SLICE {
+    Text.append(mut out, " (a str is a string literal; to pass bytes use []u8)")
+  }
+}
+
+/** mismatchHint 里的 num(t)：整数、f32、char，以及库里的 i64 u64 f64 结构体。 */
+fn isNum(mut tys: Tys.Tys, mut strs: Strs.Strs, ty: i32) bool {
+  let k = Tys.kind(mut tys, ty)
+  if Tys.isInt(mut tys, ty) { return true }
+  if k == Tys.K_F32 || k == Tys.K_CHAR { return true }
+  if k == Tys.K_STRUCT {
+    let name = Tys.nameOf(mut tys, ty)
+    if Strs.eq(mut strs, name, "Int64.I64") { return true }
+    if Strs.eq(mut strs, name, "Int64.U64") { return true }
+    if Strs.eq(mut strs, name, F64_NAME) { return true }
+  }
+  return false
+}
+
+// ---------------------------------------------------------------- 常量文本
+
+pub const TYPE_LIST: str =
+"types are i32 u32 i8 u8 i16 u16 f32 bool char, [N]T, []T, [*]T, str, and structs or enums declared in a module; i64 u64 need the Int64 library and f64 needs the Float64 library"
+
+pub const FLOAT64_MISSING: str =
+"f64 needs the Float64 library: add Float64.phx to the build (the file must be named Float64.phx and sit in the project root)"
+
+// TYPE_HINTS：名字 → 改法。顺序和 参考实现的对象字面量相同。
+pub fn typeHintCount() i32 { return 14 }
+pub fn appendTypeHintKey(i: i32, mut out: [*]u8) {
+  if i == 0 { Text.append(mut out, "long"); return }
+  if i == 1 { Text.append(mut out, "uint"); return }
+  if i == 2 { Text.append(mut out, "short"); return }
+  if i == 3 { Text.append(mut out, "ushort"); return }
+  if i == 4 { Text.append(mut out, "byte"); return }
+  if i == 5 { Text.append(mut out, "sbyte"); return }
+  if i == 6 { Text.append(mut out, "float"); return }
+  if i == 7 { Text.append(mut out, "double"); return }
+  if i == 8 { Text.append(mut out, "isize"); return }
+  if i == 9 { Text.append(mut out, "size_t"); return }
+  if i == 10 { Text.append(mut out, "rune"); return }
+  if i == 11 { Text.append(mut out, "boolean"); return }
+  if i == 12 { Text.append(mut out, "string"); return }
+  Text.append(mut out, "String")
+}
+pub fn appendTypeHintText(i: i32, mut out: [*]u8) {
+  if i == 0 { Text.append(mut out, "write i64 (needs the Int64 library) or i32"); return }
+  if i == 1 { Text.append(mut out, "write u32"); return }
+  if i == 2 { Text.append(mut out, "write i16"); return }
+  if i == 3 { Text.append(mut out, "write u16"); return }
+  if i == 4 { Text.append(mut out, "write u8"); return }
+  if i == 5 { Text.append(mut out, "write i8"); return }
+  if i == 6 { Text.append(mut out, "write f32, or f64 (needs the Float64 library)"); return }
+  if i == 7 { Text.append(mut out, "write f64 (needs the Float64 library)"); return }
+  if i == 8 { Text.append(mut out, "write i32: the address space is 32 bits"); return }
+  if i == 9 { Text.append(mut out, "write u32: the address space is 32 bits"); return }
+  if i == 10 { Text.append(mut out, "write char"); return }
+  if i == 11 { Text.append(mut out, "write bool"); return }
+  if i == 12 { Text.append(mut out, "text is str for literals and []u8 for bytes; a single character is char"); return }
+  Text.append(mut out, "text is str for literals and []u8 for bytes; a single character is char")
+}
+
+/** 按名字查 TYPE_HINTS，把改法接在 out 后面；名字不在表里返回 false。 */
+pub fn appendTypeHint(mut strs: Strs.Strs, name: i32, mut out: [*]u8) bool {
+  for i in 0..typeHintCount() {
+    var key: [*]u8 = []
+    appendTypeHintKey(i, mut key)
+    if Strs.eq(mut strs, name, key) {
+      appendTypeHintText(i, mut out)
+      return true
+    }
+  }
+  return false
+}
+
+// ---------------------------------------------------------------- 源码写法（Ast）
+
+// 二进制运算符的源码写法（和 参考实现的 e.op 字符串相同）
+pub fn appendOp(op: Ast.Op, mut out: [*]u8) {
+  match op {
+    Ast.Op.Add => Text.append(mut out, "+")
+    Ast.Op.Sub => Text.append(mut out, "-")
+    Ast.Op.Mul => Text.append(mut out, "*")
+    Ast.Op.Div => Text.append(mut out, "/")
+    Ast.Op.Rem => Text.append(mut out, "%")
+    Ast.Op.And => Text.append(mut out, "&")
+    Ast.Op.Or => Text.append(mut out, "|")
+    Ast.Op.Xor => Text.append(mut out, "^")
+    Ast.Op.Shl => Text.append(mut out, "<<")
+    Ast.Op.Shr => Text.append(mut out, ">>")
+    Ast.Op.Eq => Text.append(mut out, "==")
+    Ast.Op.Ne => Text.append(mut out, "!=")
+    Ast.Op.Lt => Text.append(mut out, "<")
+    Ast.Op.Le => Text.append(mut out, "<=")
+    Ast.Op.Gt => Text.append(mut out, ">")
+    Ast.Op.Ge => Text.append(mut out, ">=")
+    Ast.Op.AndAnd => Text.append(mut out, "&&")
+    Ast.Op.OrOr => Text.append(mut out, "||")
+  }
+}
+
+// 十进制无符号 64 位（两个 u32 字）：从最高位到最低位做余数除法
+pub fn appendU64(mut out: [*]u8, hi0: u32, lo0: u32) {
+  var hi = hi0
+  var lo = lo0
+  var digits: [*]u8 = []
+  if hi == 0 && lo == 0 { vec.push(mut digits, u8(48)) }
+  while hi != 0 || lo != 0 {
+    var rem: u32 = 0
+    var qh: u32 = 0
+    var ql: u32 = 0
+    var i = 63
+    while i >= 0 {
+      rem = rem << 1
+      var bit: u32 = 0
+      if i >= 32 {
+        bit = (hi >> u32(i - 32)) & 1
+      } else {
+        bit = (lo >> u32(i)) & 1
+      }
+      rem = rem + bit
+      qh = (qh << 1) | (ql >> 31)
+      ql = ql << 1
+      if rem >= 10 {
+        rem = rem - 10
+        ql = ql | 1
+      }
+      i -= 1
+    }
+    hi = qh
+    lo = ql
+    vec.push(mut digits, u8(48 + i32(rem)))
+  }
+  var j = len(digits)
+  while j > 0 {
+    j -= 1
+    vec.push(mut out, digits[j])
+  }
+}
+
+// 一个 64 位整数字面量的值：value = neg ? -(hi,lo) : (hi,lo)。neg 时先取绝对值再印负号。
+pub fn appendInt64Value(mut out: [*]u8, hi0: u32, lo0: u32, neg: bool) {
+  var hi = hi0
+  var lo = lo0
+  if neg {
+    lo = (^lo) + 1
+    hi = ^hi
+    if lo == 0 { hi = hi + 1 }
+    Text.append(mut out, "-")
+  }
+  appendU64(mut out, hi, lo)
+}
+
+/** 一元运算符的源码写法。 */
+fn appendUnOp(op: Ast.UnOp, mut out: [*]u8) {
+  match op {
+    Ast.UnOp.Neg => Text.append(mut out, "-")
+    Ast.UnOp.Not => Text.append(mut out, "!")
+    Ast.UnOp.Xor => Text.append(mut out, "^")
+  }
+}
+
+/** 路径 a.b.c。 */
+fn showPath(mut ast: Ast.Ast, mut strs: Strs.Strs, start: i32, n: i32, mut out: [*]u8) {
+  for i in 0..n {
+    if i > 0 { Text.append(mut out, ".") }
+    Strs.append(mut strs, ast.lists[start + i], mut out)
+  }
+}
+
+/** 参考实现的 showCond：条件的源码形式；放不下的写成 ...。 */
+pub fn showCond(mut ast: Ast.Ast, mut strs: Strs.Strs, e: i32, mut out: [*]u8) {
+  match ast.exprs[e] {
+    Ast.Expr.Int(lo, hi, _, neg, _, _, _) => {
+      appendInt64Value(mut out, hi, lo, neg)
+    }
+    Ast.Expr.Bool(v, _) => {
+      if v { Text.append(mut out, "true") } else { Text.append(mut out, "false") }
+    }
+    Ast.Expr.Path(start, n, _) => {
+      showPath(mut ast, mut strs, start, n, mut out)
+    }
+    Ast.Expr.Field(arg, name, _) => {
+      showCond(mut ast, mut strs, arg, mut out)
+      Text.append(mut out, ".")
+      Strs.append(mut strs, name, mut out)
+    }
+    Ast.Expr.Index(arg, index, _) => {
+      showCond(mut ast, mut strs, arg, mut out)
+      Text.append(mut out, "[")
+      showCond(mut ast, mut strs, index, mut out)
+      Text.append(mut out, "]")
+    }
+    Ast.Expr.Unary(op, arg, _) => {
+      appendUnOp(op, mut out)
+      showCond(mut ast, mut strs, arg, mut out)
+    }
+    Ast.Expr.Binary(op, l, r, _) => {
+      showCond(mut ast, mut strs, l, mut out)
+      Text.append(mut out, " ")
+      appendOp(op, mut out)
+      Text.append(mut out, " ")
+      showCond(mut ast, mut strs, r, mut out)
+    }
+    Ast.Expr.Call(callee, start, n, _) => {
+      showCond(mut ast, mut strs, callee, mut out)
+      Text.append(mut out, "(")
+      for i in 0..n {
+        if i > 0 { Text.append(mut out, ", ") }
+        showCond(mut ast, mut strs, ast.args[start + i].value, mut out)
+      }
+      Text.append(mut out, ")")
+    }
+    _ => {
+      Text.append(mut out, "...")
+    }
+  }
+}
+
+/** 参考实现的 showExpr：位置表达式的源码写法（“write mut x” 这类改法里用）。 */
+pub fn showExpr(mut ast: Ast.Ast, mut strs: Strs.Strs, e: i32, mut out: [*]u8) {
+  match ast.exprs[e] {
+    Ast.Expr.Path(start, n, _) => {
+      showPath(mut ast, mut strs, start, n, mut out)
+    }
+    Ast.Expr.Field(arg, name, _) => {
+      showExpr(mut ast, mut strs, arg, mut out)
+      Text.append(mut out, ".")
+      Strs.append(mut strs, name, mut out)
+    }
+    Ast.Expr.Index(arg, _, _) => {
+      showExpr(mut ast, mut strs, arg, mut out)
+      Text.append(mut out, "[...]")
+    }
+    Ast.Expr.Slice(arg, _, _, _) => {
+      showExpr(mut ast, mut strs, arg, mut out)
+      Text.append(mut out, "[..:..]")
+    }
+    _ => {
+      Text.append(mut out, "...")
+    }
+  }
+}

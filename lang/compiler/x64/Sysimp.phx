@@ -1,0 +1,25 @@
+/*
+ * Sysimp：x86-64 目标上 sys/Sys 三个 extern fn 中和运行环境无关的函数体（call 随环境不同，在 x64/Linux 等）。
+ *
+ *   ptr(buf, len)        rsi = buf 的绝对地址 = r15 + rsi（lea 32 位，结果零扩展；镜像装在 4 GiB 以下）
+ *   dirent()             目录记录里类型字节的偏移，见 SysFns.direntType；裸机列不了目录，返回 -1
+ *
+ * 函数体位置无关、以 ret 结束；只破坏 rsi（栈槽 0，调用者已经保存了活的栈槽）。
+ */
+use Buf = codegen/Buf
+use Emit = x64/Emit
+use Isa = x64/Isa
+use SysFns = base/SysFns
+use Env = base/Env
+
+pub fn body(k: i32, os: i32) [*]i32 {
+  var e = Buf.new()
+  if k == SysFns.PTR {
+    // macOS 的线性内存在 4 GiB 之上，绝对地址装不进 i32：Sys.ptr 原样返回偏移，x64/Posix 用的时候再加基址
+    if os != Env.MACOS { Emit.ins(mut e, Isa.lea32(Isa.RSI, Isa.R15, Isa.RSI, 1, 0)) }
+  } else {
+    Buf.li(mut e, Isa.RSI, SysFns.direntType(os))
+  }
+  Emit.ins(mut e, Isa.ret())
+  return Emit.code(mut e)
+}

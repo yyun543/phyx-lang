@@ -1,0 +1,99 @@
+/*
+ * State：Wasm → 机器码翻译过程中的状态 G，各处理器后端共用（栈槽放在哪个寄存器、帧里怎么存取由后端的 State 回答）。
+ *
+ * 一个 G 贯穿整个模块的翻译：模块级的表（类型、函数标号、陷阱标号）建一次，
+ * 每个函数开始时 Func.generate 重置“当前函数”那一组字段（index、h、maxH、帧布局、控制标号栈）。
+ * 错误只记第一个（err），翻译在函数边界处检查它并提前返回。
+ * rtLab/rtUsed/zfinx 只有需要运行库例程的后端（RV32）用，其余后端保持为空。
+ */
+use Buf = codegen/Buf
+
+pub struct G {
+  e: Buf.E,
+  // 模块级
+  nImports: i32,
+  typeNP: [*]i32,
+  typeNR: [*]i32,
+  typeIds: [*]i32,
+  funcTy: [*]i32,
+  funcLab: [*]i32,
+  rtLab: [*]i32,
+  rtUsed: [*]i32,
+  trapLab: [*]i32,
+  // 全局变量区（代码之后）的标号：一个固定寄存器指向它
+  globalsLab: i32,
+  dataLab: [*]i32,
+  minPages: i32,
+  tableOffset: i32,
+  tableLen: i32,
+  maxPages: i32,
+  capacity: i32,
+  fastChecks: bool,
+  zfinx: bool,
+  // 位置无关：镜像装在哪里都能运行（macOS 的 PIE 会整体平移），代码里不能有绝对地址；见 base/Env.MACOS
+  pic: bool,
+  // 放寄存器的局部变量个数（macOS 把 x18 留给平台，所以少一个）
+  nLocalRegs: i32,
+  // 镜像起点的标号（位置无关的表项存“离它的距离”）
+  baseLab: i32,
+  checks: bool,
+  jt: [*]i32,
+  err: [*]u8,
+  // 当前函数
+  index: i32,
+  h: i32,
+  maxH: i32,
+  maxOut: i32,
+  nLocals: i32,
+  nParams: i32,
+  nResults: i32,
+  frame: i32,
+  spill: i32,
+  localMem: i32,
+  saveArea: i32,
+  lbl: [*]i32,
+  lblH: [*]i32,
+  lblA: [*]i32,
+  lblK: [*]i32,
+  lblE: [*]i32,
+  lblR: [*]i32,
+  fnTrap: [*]i32,
+  pos: i32,
+}
+
+pub fn new() G {
+  return G{
+    e: Buf.new(),
+    nImports: 0, typeNP: [], typeNR: [], typeIds: [], funcTy: [], funcLab: [],
+    rtLab: [], rtUsed: [], trapLab: [], globalsLab: -1, dataLab: [], minPages: 0,
+    tableOffset: 0, tableLen: 0, maxPages: 0, capacity: 0,
+    fastChecks: false, zfinx: false, pic: false, nLocalRegs: 0, baseLab: -1, checks: true,
+    jt: [], err: [],
+    index: 0, h: 0, maxH: 0, maxOut: 0, nLocals: 0, nParams: 0, nResults: 0,
+    frame: 0, spill: 0, localMem: 0, saveArea: 0,
+    lbl: [], lblH: [], lblA: [], lblK: [], lblE: [], lblR: [], fnTrap: [], pos: 0,
+  }
+}
+
+// 记第一个错误
+pub fn fail(mut g: G, msg: []u8) {
+  if len(g.err) > 0 { return }
+  g.err = vec.copy(msg)
+}
+
+// 函数 index 里的陷阱桩标号（用到才建），陷阱码 1..8
+pub fn trapLabel(mut g: G, code: i32) i32 {
+  if g.fnTrap[code] < 0 { g.fnTrap[code] = Buf.newLabel(mut g.e) }
+  return g.fnTrap[code]
+}
+
+// 栈槽 i 溢出到帧里的偏移（出参区之后，每槽 4 字节）
+pub fn slotOff(mut g: G, i: i32) i32 {
+  return g.spill + 4 * i
+}
+
+// 操作数栈压一个值，记最大高度
+pub fn push(mut g: G) {
+  g.h += 1
+  if g.h > g.maxH { g.maxH = g.h }
+}

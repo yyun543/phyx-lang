@@ -1,0 +1,344 @@
+/*
+ * Isa：x86-64 指令的编码。x86 的指令长度从 1 到 15 字节不等，所以每个函数返回一个 Ins：最多 12 字节（本后端用到的指令都不超过），
+ * 前 4 字节放 a，接着 b、c，n 是长度。Emit.ins 把它放进机器码缓冲，渲染时原样写出。
+ *
+ *   Emit.ins(mut e, Isa.addRR(Isa.RAX, Isa.RCX))    // add eax, ecx
+ *
+ * 命名：RR 是寄存器对寄存器，RI 是带立即数，后缀 64 是 64 位操作数（REX.W）；没有后缀的是 32 位，写 32 位寄存器会把高 32 位清零，
+ * 所以 Wasm 的 i32 在 64 位寄存器里一直是零扩展的值，地址不需要再扩展。内存操作数是 [base + index*scale + disp]（index 为 -1 表示没有）。
+ * 基线是 x86-64-v3（Haswell 起）：lzcnt/tzcnt/popcnt、BMI2 的 shlx/sarx/shrx、SSE4.1 的 roundss，都是单条硬件指令，不走运行库。
+ * 寄存器用硬件编号：rax=0 rcx=1 rdx=2 rbx=3 rsp=4 rbp=5 rsi=6 rdi=7 r8..r15=8..15；xmm0..xmm3 只用低四个，编号 0..3。
+ * 编码对照 clang 汇编出的字节：相关测试。
+ */
+
+pub struct Ins { n: i32, a: i32, b: i32, c: i32 }
+
+pub const RAX: i32 = 0
+pub const RCX: i32 = 1
+pub const RDX: i32 = 2
+pub const RBX: i32 = 3
+pub const RSP: i32 = 4
+pub const RBP: i32 = 5
+pub const RSI: i32 = 6
+pub const RDI: i32 = 7
+pub const R8: i32 = 8
+pub const R9: i32 = 9
+pub const R10: i32 = 10
+pub const R11: i32 = 11
+pub const R12: i32 = 12
+pub const R13: i32 = 13
+pub const R14: i32 = 14
+pub const R15: i32 = 15
+
+// 条件码（jcc、setcc、cmovcc 的低 4 位）
+pub const CC_O: i32 = 0
+pub const CC_B: i32 = 2
+pub const CC_AE: i32 = 3
+pub const CC_E: i32 = 4
+pub const CC_NE: i32 = 5
+pub const CC_BE: i32 = 6
+pub const CC_A: i32 = 7
+pub const CC_S: i32 = 8
+pub const CC_P: i32 = 10
+pub const CC_NP: i32 = 11
+pub const CC_L: i32 = 12
+pub const CC_GE: i32 = 13
+pub const CC_LE: i32 = 14
+pub const CC_G: i32 = 15
+
+// ---------------------------------------------------------------- 字节拼装
+
+fn new() Ins {
+  return Ins{n: 0, a: 0, b: 0, c: 0}
+}
+
+fn put(mut x: Ins, v: i32) {
+  let k = x.n
+  let w = (v & 0xff) << (8 * (k & 3))
+  if k < 4 {
+    x.a = x.a | w
+  } else if k < 8 {
+    x.b = x.b | w
+  } else {
+    x.c = x.c | w
+  }
+  x.n = k + 1
+}
+
+fn put32(mut x: Ins, v: i32) {
+  put(mut x, v)
+  put(mut x, v >> 8)
+  put(mut x, v >> 16)
+  put(mut x, v >> 24)
+}
+
+// REX 前缀：W 位、reg/index/base 的第 4 位；全零且不强制时不写（强制用在字节寄存器 sil/dil 等，没有 REX 会变成 dh/bh）
+fn rexFor(mut x: Ins, w: i32, reg: i32, index: i32, base: i32, force: bool) {
+  var r = 0x40 | (w << 3)
+  if reg >= 8 { r = r | 4 }
+  if index >= 8 { r = r | 2 }
+  if base >= 8 { r = r | 1 }
+  if r != 0x40 || force { put(mut x, r) }
+}
+
+// 转义字节：1 = 0F，2 = 0F 38，3 = 0F 3A
+fn escape(mut x: Ins, esc: i32) {
+  if esc > 0 { put(mut x, 0x0f) }
+  if esc == 2 { put(mut x, 0x38) }
+  if esc == 3 { put(mut x, 0x3a) }
+}
+
+// [前缀] [REX] [转义] 操作码 ModRM(寄存器, 寄存器)。reg 在 ModRM 的 reg 字段（也用来放 /n 扩展），rm 是另一个寄存器
+fn enc(prefix: i32, w: i32, esc: i32, opc: i32, reg: i32, rm: i32, force: bool) Ins {
+  var x = new()
+  if prefix != 0 { put(mut x, prefix) }
+  rexFor(mut x, w, reg, -1, rm, force)
+  escape(mut x, esc)
+  put(mut x, opc)
+  put(mut x, 0xc0 | ((reg & 7) << 3) | (rm & 7))
+  return x
+}
+
+// ModRM（加 SIB 和位移）：内存操作数 [base + index*scale + disp]。base 是 rsp/r12 要 SIB；base 是 rbp/r13 且无位移要补 disp8 0
+fn modrmMem(mut x: Ins, reg: i32, base: i32, index: i32, scale: i32, disp: i32) {
+  var mod = 2
+  if disp == 0 && (base & 7) != 5 {
+    mod = 0
+  } else if disp >= -128 && disp <= 127 {
+    mod = 1
+  }
+  let r = (reg & 7) << 3
+  if index >= 0 || (base & 7) == 4 {
+    put(mut x, (mod << 6) | r | 4)
+    var ss = 0
+    if scale == 2 { ss = 1 }
+    if scale == 4 { ss = 2 }
+    if scale == 8 { ss = 3 }
+    var ix = 4
+    if index >= 0 { ix = index & 7 }
+    put(mut x, (ss << 6) | (ix << 3) | (base & 7))
+  } else {
+    put(mut x, (mod << 6) | r | (base & 7))
+  }
+  if mod == 1 { put(mut x, disp) }
+  if mod == 2 { put32(mut x, disp) }
+}
+
+fn encM(prefix: i32, w: i32, esc: i32, opc: i32, reg: i32, base: i32, index: i32, scale: i32, disp: i32, force: bool) Ins {
+  var x = new()
+  if prefix != 0 { put(mut x, prefix) }
+  rexFor(mut x, w, reg, index, base, force)
+  escape(mut x, esc)
+  put(mut x, opc)
+  modrmMem(mut x, reg, base, index, scale, disp)
+  return x
+}
+
+// ---------------------------------------------------------------- 整数运算（寄存器）
+
+// 二元运算 op r/m, r：add 01、or 09、and 21、sub 29、xor 31、cmp 39、test 85、mov 89
+fn aluRR(w: i32, opc: i32, d: i32, s: i32) Ins { return enc(0, w, 0, opc, s, d, false) }
+
+pub fn movRR(d: i32, s: i32) Ins { return aluRR(0, 0x89, d, s) }
+pub fn mov64(d: i32, s: i32) Ins { return aluRR(1, 0x89, d, s) }
+pub fn addRR(d: i32, s: i32) Ins { return aluRR(0, 0x01, d, s) }
+pub fn add64(d: i32, s: i32) Ins { return aluRR(1, 0x01, d, s) }
+pub fn orRR(d: i32, s: i32) Ins { return aluRR(0, 0x09, d, s) }
+pub fn andRR(d: i32, s: i32) Ins { return aluRR(0, 0x21, d, s) }
+pub fn subRR(d: i32, s: i32) Ins { return aluRR(0, 0x29, d, s) }
+pub fn sub64(d: i32, s: i32) Ins { return aluRR(1, 0x29, d, s) }
+pub fn xorRR(d: i32, s: i32) Ins { return aluRR(0, 0x31, d, s) }
+pub fn cmpRR(d: i32, s: i32) Ins { return aluRR(0, 0x39, d, s) }
+pub fn cmp64(d: i32, s: i32) Ins { return aluRR(1, 0x39, d, s) }
+pub fn testRR(d: i32, s: i32) Ins { return aluRR(0, 0x85, d, s) }
+pub fn test64(d: i32, s: i32) Ins { return aluRR(1, 0x85, d, s) }
+
+// 带立即数：83 /n ib（立即数放得进 8 位）；目标是 eax 时有 5 字节的短形式（op eax, imm32，操作码是 05 + 8 * /n 或 25 之类）；否则 81 /n id
+fn aluRI(w: i32, ext: i32, d: i32, imm: i32) Ins {
+  if imm >= -128 && imm <= 127 {
+    var x = enc(0, w, 0, 0x83, ext, d, false)
+    put(mut x, imm)
+    return x
+  }
+  if d == RAX && w == 0 {
+    var x = new()
+    put(mut x, 0x05 | (ext << 3))
+    put32(mut x, imm)
+    return x
+  }
+  var x = enc(0, w, 0, 0x81, ext, d, false)
+  put32(mut x, imm)
+  return x
+}
+
+pub fn addRI(d: i32, imm: i32) Ins { return aluRI(0, 0, d, imm) }
+pub fn add64I(d: i32, imm: i32) Ins { return aluRI(1, 0, d, imm) }
+pub fn orRI(d: i32, imm: i32) Ins { return aluRI(0, 1, d, imm) }
+pub fn andRI(d: i32, imm: i32) Ins { return aluRI(0, 4, d, imm) }
+pub fn subRI(d: i32, imm: i32) Ins { return aluRI(0, 5, d, imm) }
+pub fn sub64I(d: i32, imm: i32) Ins { return aluRI(1, 5, d, imm) }
+pub fn xorRI(d: i32, imm: i32) Ins { return aluRI(0, 6, d, imm) }
+pub fn cmpRI(d: i32, imm: i32) Ins { return aluRI(0, 7, d, imm) }
+pub fn cmp64I(d: i32, imm: i32) Ins { return aluRI(1, 7, d, imm) }
+
+// mov r32, imm32（B8+r）：把 32 位常量装进寄存器，高 32 位清零
+pub fn movRI(d: i32, imm: i32) Ins {
+  var x = new()
+  rexFor(mut x, 0, 0, -1, d, false)
+  put(mut x, 0xb8 | (d & 7))
+  put32(mut x, imm)
+  return x
+}
+
+pub fn imulRR(d: i32, s: i32) Ins { return enc(0, 0, 1, 0xaf, d, s, false) }
+pub fn negR(d: i32) Ins { return enc(0, 0, 0, 0xf7, 3, d, false) }
+pub fn idivR(s: i32) Ins { return enc(0, 0, 0, 0xf7, 7, s, false) }
+pub fn divR(s: i32) Ins { return enc(0, 0, 0, 0xf7, 6, s, false) }
+// cdq：edx = eax 的符号扩展
+pub fn cdq() Ins {
+  var x = new()
+  put(mut x, 0x99)
+  return x
+}
+
+// 立即数移位（C1 /n ib）和 cl 移位/旋转（D3 /n）
+fn shiftI(ext: i32, d: i32, n: i32) Ins {
+  var x = enc(0, 0, 0, 0xc1, ext, d, false)
+  put(mut x, n)
+  return x
+}
+
+pub fn shlRI(d: i32, n: i32) Ins { return shiftI(4, d, n) }
+pub fn shrRI(d: i32, n: i32) Ins { return shiftI(5, d, n) }
+pub fn sarRI(d: i32, n: i32) Ins { return shiftI(7, d, n) }
+pub fn rolCl(d: i32) Ins { return enc(0, 0, 0, 0xd3, 0, d, false) }
+pub fn rorCl(d: i32) Ins { return enc(0, 0, 0, 0xd3, 1, d, false) }
+
+// BMI2 的 shlx/sarx/shrx d, a, b（VEX 三字节前缀：C4 [R̅X̅B̅ 00010] [W v̅v̅v̅v̅ L pp] F7 ModRM；pp = 01/10/11 对应 shl/sar/shr）
+fn vexShift(pp: i32, d: i32, a: i32, b: i32) Ins {
+  var x = new()
+  put(mut x, 0xc4)
+  var b1 = 0xe0 | 2
+  if d >= 8 { b1 = b1 & 0x7f }
+  if a >= 8 { b1 = b1 & 0xdf }
+  put(mut x, b1)
+  put(mut x, ((15 - b) << 3) | pp)
+  put(mut x, 0xf7)
+  put(mut x, 0xc0 | ((d & 7) << 3) | (a & 7))
+  return x
+}
+
+pub fn shlx(d: i32, a: i32, b: i32) Ins { return vexShift(1, d, a, b) }
+pub fn sarx(d: i32, a: i32, b: i32) Ins { return vexShift(2, d, a, b) }
+pub fn shrx(d: i32, a: i32, b: i32) Ins { return vexShift(3, d, a, b) }
+
+// 前导零、尾随零、置位数（F3 0F BD/BC/B8）
+pub fn lzcnt(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0xbd, d, s, false) }
+pub fn tzcnt(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0xbc, d, s, false) }
+pub fn popcnt(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0xb8, d, s, false) }
+
+// 符号扩展和零扩展（字节寄存器要强制 REX，否则 sil/dil/bpl/spl 变成 dh/bh/ch/ah）
+pub fn movsxB(d: i32, s: i32) Ins { return enc(0, 0, 1, 0xbe, d, s, s >= 4) }
+pub fn movsxH(d: i32, s: i32) Ins { return enc(0, 0, 1, 0xbf, d, s, false) }
+pub fn movzxB(d: i32, s: i32) Ins { return enc(0, 0, 1, 0xb6, d, s, s >= 4) }
+
+pub fn setcc(cc: i32, d: i32) Ins { return enc(0, 0, 1, 0x90 | cc, 0, d, d >= 4) }
+pub fn cmov(cc: i32, d: i32, s: i32) Ins { return enc(0, 0, 1, 0x40 | cc, d, s, false) }
+
+// ---------------------------------------------------------------- 访存
+
+pub fn ldr32(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 0, 0, 0x8b, d, base, index, scale, disp, false) }
+pub fn ldr64(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 1, 0, 0x8b, d, base, index, scale, disp, false) }
+pub fn ldzxB(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 0, 1, 0xb6, d, base, index, scale, disp, false) }
+pub fn ldsxB(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 0, 1, 0xbe, d, base, index, scale, disp, false) }
+pub fn ldzxH(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 0, 1, 0xb7, d, base, index, scale, disp, false) }
+pub fn ldsxH(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 0, 1, 0xbf, d, base, index, scale, disp, false) }
+pub fn str32(s: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 0, 0, 0x89, s, base, index, scale, disp, false) }
+pub fn str64(s: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 1, 0, 0x89, s, base, index, scale, disp, false) }
+pub fn str16(s: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0x66, 0, 0, 0x89, s, base, index, scale, disp, false) }
+pub fn str8(s: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 0, 0, 0x88, s, base, index, scale, disp, s >= 4) }
+pub fn lea64(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 1, 0, 0x8d, d, base, index, scale, disp, false) }
+// lea r32：算 64 位地址，只留低 32 位（结果零扩展）。边界检查用它一条指令算出“内存大小 - k”
+pub fn lea32(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 0, 0, 0x8d, d, base, index, scale, disp, false) }
+// movsxd r64, [mem]：跳转表项是有符号的 32 位距离
+pub fn ldsxd(d: i32, base: i32, index: i32, scale: i32, disp: i32) Ins { return encM(0, 1, 0, 0x63, d, base, index, scale, disp, false) }
+// cmp r64, [mem]：栈溢出检查
+pub fn cmp64M(r: i32, base: i32, disp: i32) Ins { return encM(0, 1, 0, 0x3b, r, base, -1, 1, disp, false) }
+// add dword [mem], r32：memory.grow 把页数加进“当前内存字节数”
+pub fn addM32(r: i32, base: i32, disp: i32) Ins { return encM(0, 0, 0, 0x01, r, base, -1, 1, disp, false) }
+// mov dword [mem], imm32
+pub fn strI32(base: i32, disp: i32, imm: i32) Ins {
+  var x = encM(0, 0, 0, 0xc7, 0, base, -1, 1, disp, false)
+  put32(mut x, imm)
+  return x
+}
+
+// ---------------------------------------------------------------- 控制流（寄存器形式；rel 形式的跳转由 Emit 在布局后编码）
+
+pub fn callR(r: i32) Ins { return enc(0, 0, 0, 0xff, 2, r, false) }
+pub fn jmpR(r: i32) Ins { return enc(0, 0, 0, 0xff, 4, r, false) }
+
+fn one(b: i32) Ins {
+  var x = new()
+  put(mut x, b)
+  return x
+}
+
+fn two(b0: i32, b1: i32) Ins {
+  var x = new()
+  put(mut x, b0)
+  put(mut x, b1)
+  return x
+}
+
+pub fn ret() Ins { return one(0xc3) }
+pub fn syscall() Ins { return two(0x0f, 0x05) }
+// ud2：非法指令，进程被 SIGILL 终止。_start 里放在退出之后，万一退出调用返回就停下
+pub fn ud2() Ins { return two(0x0f, 0x0b) }
+// push / pop r64（50+r、58+r，r8 以上要 REX.B）
+fn stackOp(base: i32, r: i32) Ins {
+  var x = new()
+  rexFor(mut x, 0, 0, -1, r, false)
+  put(mut x, base | (r & 7))
+  return x
+}
+
+pub fn pushR(r: i32) Ins { return stackOp(0x50, r) }
+pub fn popR(r: i32) Ins { return stackOp(0x58, r) }
+// mov 段寄存器, eax（es=0、ss=2、ds=3、fs=4、gs=5）：64 位模式下段基址被忽略，但进入长模式前留下的 32 位选择子要换掉
+pub fn movSeg(sreg: i32) Ins { return two(0x8e, 0xc0 | (sreg << 3)) }
+// 端口输入输出：端口号在 dx。in al, dx / out dx, al / out dx, eax；hlt
+pub fn inAlDx() Ins { return one(0xec) }
+pub fn outDxAl() Ins { return one(0xee) }
+pub fn outDxEax() Ins { return one(0xef) }
+pub fn hlt() Ins { return one(0xf4) }
+// rep movsb：rcx 个字节从 [rsi] 复制到 [rdi]
+pub fn repMovsb() Ins { return two(0xf3, 0xa4) }
+
+// ---------------------------------------------------------------- SSE（单精度标量）
+
+pub fn movdToX(x: i32, r: i32) Ins { return enc(0x66, 0, 1, 0x6e, x, r, false) }
+pub fn movdFromX(r: i32, x: i32) Ins { return enc(0x66, 0, 1, 0x7e, x, r, false) }
+pub fn addss(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0x58, d, s, false) }
+pub fn mulss(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0x59, d, s, false) }
+pub fn subss(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0x5c, d, s, false) }
+pub fn divss(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0x5e, d, s, false) }
+pub fn sqrtss(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0x51, d, s, false) }
+pub fn minss(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0x5d, d, s, false) }
+pub fn maxss(d: i32, s: i32) Ins { return enc(0xf3, 0, 1, 0x5f, d, s, false) }
+pub fn orps(d: i32, s: i32) Ins { return enc(0, 0, 1, 0x56, d, s, false) }
+pub fn andps(d: i32, s: i32) Ins { return enc(0, 0, 1, 0x54, d, s, false) }
+pub fn xorps(d: i32, s: i32) Ins { return enc(0, 0, 1, 0x57, d, s, false) }
+pub fn movaps(d: i32, s: i32) Ins { return enc(0, 0, 1, 0x28, d, s, false) }
+// ucomiss a, b：无序（有 NaN）时 ZF = PF = CF = 1
+pub fn ucomiss(a: i32, b: i32) Ins { return enc(0, 0, 1, 0x2e, a, b, false) }
+// cvtsi2ss xmm, r：w = 0 是 32 位有符号，w = 1 用 64 位寄存器（零扩展的 u32 就是它的非负值）
+pub fn cvtsi2ss(x: i32, r: i32, w: i32) Ins { return enc(0xf3, w, 1, 0x2a, x, r, false) }
+// cvttss2si r, xmm：向零取整；溢出和 NaN 得“整数不定值”（32 位是 0x80000000，64 位是 0x8000000000000000）
+pub fn cvttss2si(r: i32, x: i32, w: i32) Ins { return enc(0xf3, w, 1, 0x2c, r, x, false) }
+// roundss xmm, xmm, imm：imm 的低两位 0 就近偶数、1 向下、2 向上、3 向零；第 3 位屏蔽精度异常
+pub fn roundss(d: i32, s: i32, imm: i32) Ins {
+  var x = enc(0x66, 0, 3, 0x0a, d, s, false)
+  put(mut x, imm)
+  return x
+}

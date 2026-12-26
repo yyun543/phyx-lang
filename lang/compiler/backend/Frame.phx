@@ -1,0 +1,27 @@
+/*
+ * Frame：Wasm → RV32 翻译的寄存器与栈帧约定。
+ *
+ * 关键想法：验证过的 Wasm 在每条指令处的操作数栈高度都是静态已知的，所以“栈”不必放在内存里，
+ * 栈槽 i 固定映射到一个位置：
+ *   栈槽 0..11  → 寄存器 a0..a7, t3..t6（调用者保存）
+ *   栈槽 12..   → 当前栈帧里的溢出区 SPILL + 4*i(sp)
+ *   局部变量 0..9 → s0..s9（被调用者保存），10.. → 栈帧里
+ *   固定寄存器：s11 = 线性内存基址，s10 = 当前内存字节数，gp = 栈下限，tp = 全局变量区基址；t0..t2 是翻译器的临时寄存器。
+ * 调用约定：第 j 个实参放在“被调用者的栈槽 j”，第 12 个以后放在调用者栈帧底部 4*(j-12)(sp)；结果在 a0；返回地址 ra。
+ */
+use Isa = rv32/Isa
+
+pub const N_SLOT_REGS: i32 = 12
+pub const N_LOCAL_REGS: i32 = 10
+
+// 栈槽 i（0..11）的寄存器：a0..a7, t3..t6
+pub fn slotReg(i: i32) i32 {
+  if i < 8 { return Isa.A0 + i }
+  return Isa.T3 + i - 8
+}
+
+// 局部变量 j（0..9）的寄存器：s0, s1, s2..s9
+pub fn localReg(j: i32) i32 {
+  if j < 2 { return Isa.S0 + j }
+  return Isa.S2 + j - 2
+}

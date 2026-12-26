@@ -1,0 +1,243 @@
+/*
+ * Buf：各处理器后端共用的机器码缓冲（条目序列 + 标号 + 源码行旁路表）和渲染时的公共部分。
+ *
+ *   var e = Buf.new()
+ *   let top = Buf.newLabel(mut e)
+ *   Buf.place(mut e, top)               // 标号落在下一条条目前；放置之前可以先引用（前向跳转）
+ *   Buf.li(mut e, rd, 5)                // 装常量、取标号地址：怎么编码由后端渲染时决定
+ *   Buf.ins(mut e, word)                // 一条现成的指令字（4 字节，小端）
+ *   let mark = Buf.mark(mut e) ... Buf.rewind(mut e, mark)   // 先试跑一遍函数来量栈帧，再丢掉重发
+ *
+ * 条目按种类存在几个平行数组里。公共种类（下面的 K_ 常量）由本模块编码；处理器自己的分支、跳转、调用
+ * 从 ISA_KIND 起编号，后端用 add 加进来，渲染时自己编码。所以一个后端的 Emit 只剩“它自己的指令种类”和渲染循环，
+ * 其余（标号、行号、数据字、对齐、镜像结构）都在这里。
+ * 旁路表（每条指令的地址 → .loc 行号）不进镜像；分支放不下时 image.err 给出偏移量。
+ */
+use Text = std/Text
+
+pub const K_INS: i32 = 0
+pub const K_LI: i32 = 1
+pub const K_LA: i32 = 2
+pub const K_LABEL: i32 = 3
+pub const K_LOC: i32 = 4
+pub const K_WORD: i32 = 5
+pub const K_WORDL: i32 = 6
+pub const K_BYTE: i32 = 7
+pub const K_ALIGN: i32 = 8
+pub const K_FIXED: i32 = 9
+pub const K_WORDR: i32 = 10
+// 处理器自己的条目种类从这里起编号
+pub const ISA_KIND: i32 = 16
+
+pub struct E {
+  kind: [*]i32,
+  a: [*]i32,
+  b: [*]i32,
+  c: [*]i32,
+  d: [*]i32,
+  // 后端松弛用：1 表示这条分支或调用改成了长形式（不松弛的后端不用）
+  long: [*]i32,
+  lab: [*]i32,
+  line: i32,
+  // 尾部（运行库、导入函数）从第几个条目开始，-1 表示没有尾部；见 markTail
+  tail: i32,
+}
+
+// 渲染的结果：镜像字节、出错说明（空 = 成功），旁路表
+pub struct Image { bytes: [*]u8, err: [*]u8, lineAddr: [*]i32, lineVal: [*]i32, labelAddr: [*]i32 }
+
+pub fn new() E {
+  return E{kind: [], a: [], b: [], c: [], d: [], long: [], lab: [], line: 0, tail: -1}
+}
+
+pub fn add(mut e: E, kind: i32, a: i32, b: i32, c: i32, d: i32) {
+  vec.push(mut e.kind, kind)
+  vec.push(mut e.a, a)
+  vec.push(mut e.b, b)
+  vec.push(mut e.c, c)
+  vec.push(mut e.d, d)
+  vec.push(mut e.long, 0)
+}
+
+// 记下当前长度，之后 rewind 能把这之后发的条目和标号全部丢掉
+pub struct Mark { n: i32, nl: i32, line: i32 }
+
+pub fn mark(mut e: E) Mark {
+  return Mark{n: len(e.kind), nl: len(e.lab), line: e.line}
+}
+
+pub fn rewind(mut e: E, k: Mark) {
+  while len(e.kind) > k.n {
+    let a = vec.pop(mut e.kind)
+    let b = vec.pop(mut e.a)
+    let c = vec.pop(mut e.b)
+    let d = vec.pop(mut e.c)
+    let f = vec.pop(mut e.d)
+    let g = vec.pop(mut e.long)
+  }
+  while len(e.lab) > k.nl {
+    let a = vec.pop(mut e.lab)
+  }
+  e.line = k.line
+}
+
+pub fn newLabel(mut e: E) i32 {
+  vec.push(mut e.lab, -1)
+  return len(e.lab) - 1
+}
+
+pub fn place(mut e: E, id: i32) {
+  add(mut e, K_LABEL, id, 0, 0, 0)
+}
+
+pub fn ins(mut e: E, word: i32) {
+  add(mut e, K_INS, word, 0, 0, 0)
+}
+
+// 把 32 位常量 v 装进 rd（几条指令由后端决定）
+pub fn li(mut e: E, rd: i32, v: i32) {
+  add(mut e, K_LI, rd, v, 0, 0)
+}
+
+// 标号的绝对地址放进 rd（两条指令，由后端编码）
+pub fn la(mut e: E, rd: i32, label: i32) {
+  add(mut e, K_LA, rd, label, 0, 0)
+}
+
+// 之后的指令来自源码第 line 行（0 = 不知道）。只在变化时记一条，不产生字节
+pub fn loc(mut e: E, line: i32) {
+  if line == e.line { return }
+  e.line = line
+  add(mut e, K_LOC, line, 0, 0, 0)
+}
+
+pub fn word(mut e: E, v: i32) {
+  add(mut e, K_WORD, v, 0, 0, 0)
+}
+
+// .word 标号：标号的绝对地址（32 位；镜像装在 4 GiB 以下）
+pub fn wordLabel(mut e: E, label: i32) {
+  add(mut e, K_WORDL, label, 0, 0, 0)
+}
+
+pub fn byte(mut e: E, v: i32) {
+  add(mut e, K_BYTE, v & 0xff, 0, 0, 0)
+}
+
+// 标号落在镜像里的固定偏移 off（不产生字节）：位置无关的目标（macOS）用它指向另一个段里的区域，
+// 那个区域不在平坦字节里，但离镜像起点的距离是固定的，`la` 可以直接取它的地址
+pub fn placeAt(mut e: E, id: i32, off: i32) {
+  add(mut e, K_FIXED, id, off, 0, 0)
+}
+
+// 取镜像里固定偏移 off 处的地址放进 rd（PC 相对，所以镜像装在哪都对）。base 是渲染时用的基址：标号的偏移相对它计
+pub fn laAt(mut e: E, rd: i32, off: i32, base: i32) {
+  let lab = newLabel(mut e)
+  placeAt(mut e, lab, off - base)
+  la(mut e, rd, lab)
+}
+
+// .word 标号 - 锚点：两个标号的距离（有符号 32 位）。表项存距离而不存绝对地址，镜像装在哪都对
+pub fn wordRel(mut e: E, label: i32, anchor: i32) {
+  add(mut e, K_WORDR, label, anchor, 0, 0)
+}
+
+// 补零到 4 字节边界
+pub fn align4(mut e: E) {
+  add(mut e, K_ALIGN, 0, 0, 0, 0)
+}
+
+// 从这里起是尾部（运行库例程和导入函数），见 rv32/Emit 对远调用的处理
+pub fn markTail(mut e: E) {
+  e.tail = len(e.kind)
+}
+
+// ---------------------------------------------------------------- 渲染的公共部分
+
+// 公共种类的大小；处理器自己的种类返回 -1，由后端回答。pc 是这个条目的偏移（对齐要用）
+pub fn sizeOf(mut e: E, i: i32, pc: i32) i32 {
+  let k = e.kind[i]
+  if k == K_LABEL || k == K_LOC || k == K_FIXED { return 0 }
+  if k == K_INS || k == K_WORD || k == K_WORDL || k == K_WORDR { return 4 }
+  if k == K_LA { return 8 }
+  if k == K_BYTE { return 1 }
+  if k == K_ALIGN { return (4 - (pc & 3)) & 3 }
+  return -1
+}
+
+// 布局时记标号的偏移：K_LABEL 落在当前位置 pc，K_FIXED 落在它自己给的偏移
+pub fn defineLabel(mut e: E, i: i32, pc: i32, mut pos: [*]i32) {
+  if e.kind[i] == K_LABEL { pos[e.a[i]] = pc }
+  if e.kind[i] == K_FIXED { pos[e.a[i]] = e.b[i] }
+}
+
+// 为渲染准备：每个条目的偏移 at（n+1 项）、每个标号的偏移 pos（未放置 = -1）
+pub fn newAt(mut e: E) [*]i32 {
+  var at: [*]i32 = []
+  for i in 0..len(e.kind) + 1 { vec.push(mut at, 0) }
+  return at
+}
+
+pub fn newPos(mut e: E) [*]i32 {
+  var pos: [*]i32 = []
+  for i in 0..len(e.lab) { vec.push(mut pos, -1) }
+  return pos
+}
+
+// 空镜像，标号地址 = base + 偏移（未放置的标号是 -1）
+pub fn newImage(pos: []i32, base: i32) Image {
+  var img = Image{bytes: [], err: [], lineAddr: [], lineVal: [], labelAddr: []}
+  for i in 0..len(pos) {
+    if pos[i] < 0 {
+      vec.push(mut img.labelAddr, -1)
+    } else {
+      vec.push(mut img.labelAddr, base + pos[i])
+    }
+  }
+  return img
+}
+
+pub fn put4(mut out: [*]u8, w: i32) {
+  let u = u32(w)
+  vec.push(mut out, u8(u & 0xff))
+  vec.push(mut out, u8((u >> 8) & 0xff))
+  vec.push(mut out, u8((u >> 16) & 0xff))
+  vec.push(mut out, u8(u >> 24))
+}
+
+// 记第一个渲染错误：说明加上数字
+pub fn fail(mut img: Image, why: []u8, v: i32) {
+  if len(img.err) > 0 { return }
+  var t = vec.copy(why)
+  let n = Text.fromInt(v)
+  Text.append(mut t, n)
+  img.err = move t
+}
+
+// 记下一条指令的 .loc 行号（0 = 没有）
+pub fn note(mut img: Image, pc: i32, line: i32) {
+  if line > 0 {
+    vec.push(mut img.lineAddr, pc)
+    vec.push(mut img.lineVal, line)
+  }
+}
+
+// 渲染不依赖处理器的条目：数据字、标号字、字节、对齐。处理了返回 true
+pub fn renderData(mut img: Image, mut e: E, i: i32, at: []i32, pos: []i32, base: i32) bool {
+  let k = e.kind[i]
+  if k == K_WORD {
+    put4(mut img.bytes, e.a[i])
+  } else if k == K_WORDL {
+    put4(mut img.bytes, base + pos[e.a[i]])
+  } else if k == K_BYTE {
+    vec.push(mut img.bytes, u8(e.a[i]))
+  } else if k == K_WORDR {
+    put4(mut img.bytes, pos[e.a[i]] - pos[e.b[i]])
+  } else if k == K_ALIGN {
+    let pad = (4 - (at[i] & 3)) & 3
+    for q in 0..pad { vec.push(mut img.bytes, 0) }
+  } else {
+    return false
+  }
+  return true
+}

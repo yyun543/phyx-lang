@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest a language, standard library, tooling, or documentation change.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can you not do today, or what is harder than it should be?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What should change? Include a small example if possible.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches, with the trade-offs you see.
+  - type: textarea
+    id: impact
+    attributes:
+      label: Compatibility and migration
+      description: Would this break existing programs, the ABI, or the specification?

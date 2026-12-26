@@ -1,0 +1,9 @@
+// Small helper module used by the tests.
+
+pub pure fn twice(x: i32) i32 { return x * 2 }
+
+pub pure fn clamp(x: i32, lo: i32, hi: i32) i32 {
+  if x < lo { return lo }
+  if x > hi { return hi }
+  return x
+}

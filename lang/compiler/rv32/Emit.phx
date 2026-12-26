@@ -1,0 +1,244 @@
+/*
+ * Emit：RISC-V（RV32 和 RV64 共用）的渲染、分支松弛和这个处理器自己的分支条目（标号、行号、数据字、镜像结构在 codegen/Buf）。
+ * 对应 参考实现的 Emitter 加 参考实现的两遍汇编：参考实现先生成汇编文本再汇编，
+ * 这里直接发指令，省掉文本这一层，编码规则（li、la、call、分支松弛的阈值）和 参考实现 完全相同，所以同一份输入给出逐字节相同的镜像。
+ *
+ *   Emit.bnez(mut g.e, Isa.A0, top)              // 条件分支；放不下 ±4000 字节时自动改成“反向短分支 + j”
+ *   Emit.j(mut g.e, top)  Emit.call(mut g.e, f)  // jal；放不下改成 auipc + jalr
+ *   let image = Emit.render(mut e, 0)            // 解析标号、松弛、编码；image.lineAddr/lineVal 记下“地址 → 源码行”
+ *   Emit.render64(mut e, 0)                      // RV64：装常量的第二条指令用 addiw（结果取低 32 位再符号扩展），其余相同
+ */
+use Isa = rv32/Isa
+use Buf = codegen/Buf
+use Bytes = std/Bytes
+
+const K_BR: i32 = Buf.ISA_KIND
+const K_JAL: i32 = Buf.ISA_KIND + 1
+const K_CALL: i32 = Buf.ISA_KIND + 2
+const K_JUMP: i32 = Buf.ISA_KIND + 3
+
+// 条件分支的 funct3
+pub const F3_BEQ: i32 = 0
+pub const F3_BNE: i32 = 1
+pub const F3_BLT: i32 = 4
+pub const F3_BGE: i32 = 5
+pub const F3_BLTU: i32 = 6
+pub const F3_BGEU: i32 = 7
+
+// 放不下这个范围的条件分支改成长分支（参考实现同一个阈值）
+const NEAR: i32 = 4000
+// 调用放得下一条 jal 的距离；放不下改成 auipc + jalr（8 字节），和 参考实现同一个阈值
+const CALL_NEAR: i32 = 1000000
+
+pub fn branch(mut e: Buf.E, f3: i32, rs1: i32, rs2: i32, label: i32) {
+  Buf.add(mut e, K_BR, f3, rs1, rs2, label)
+}
+
+pub fn beq(mut e: Buf.E, a: i32, b: i32, l: i32) { branch(mut e, F3_BEQ, a, b, l) }
+pub fn bne(mut e: Buf.E, a: i32, b: i32, l: i32) { branch(mut e, F3_BNE, a, b, l) }
+pub fn blt(mut e: Buf.E, a: i32, b: i32, l: i32) { branch(mut e, F3_BLT, a, b, l) }
+pub fn bge(mut e: Buf.E, a: i32, b: i32, l: i32) { branch(mut e, F3_BGE, a, b, l) }
+pub fn bltu(mut e: Buf.E, a: i32, b: i32, l: i32) { branch(mut e, F3_BLTU, a, b, l) }
+pub fn bgeu(mut e: Buf.E, a: i32, b: i32, l: i32) { branch(mut e, F3_BGEU, a, b, l) }
+pub fn bgtu(mut e: Buf.E, a: i32, b: i32, l: i32) { branch(mut e, F3_BLTU, b, a, l) }
+pub fn beqz(mut e: Buf.E, a: i32, l: i32) { branch(mut e, F3_BEQ, a, Isa.ZERO, l) }
+pub fn bnez(mut e: Buf.E, a: i32, l: i32) { branch(mut e, F3_BNE, a, Isa.ZERO, l) }
+pub fn bltz(mut e: Buf.E, a: i32, l: i32) { branch(mut e, F3_BLT, a, Isa.ZERO, l) }
+pub fn bgez(mut e: Buf.E, a: i32, l: i32) { branch(mut e, F3_BGE, a, Isa.ZERO, l) }
+
+// j label、call label（jal，±1 MiB）
+pub fn j(mut e: Buf.E, label: i32) {
+  Buf.add(mut e, K_JAL, Isa.ZERO, label, 0, 0)
+}
+
+pub fn call(mut e: Buf.E, label: i32) {
+  Buf.add(mut e, K_CALL, label, 0, 0, 0)
+}
+
+// 无条件跳转（函数尾部的陷阱跳转）：先当 jal x0，放不下改成 auipc t0 + jr t0
+pub fn jump(mut e: Buf.E, label: i32) {
+  Buf.add(mut e, K_JUMP, label, 0, 0, 0)
+}
+
+// ---------------------------------------------------------------- 渲染
+
+fn sizeOf(mut e: Buf.E, i: i32, pc: i32) i32 {
+  let k = e.kind[i]
+  if k == K_JAL { return 4 }
+  if k == Buf.K_LI { return Isa.liSize(e.b[i]) }
+  if k == K_BR || k == K_CALL || k == K_JUMP {
+    if e.long[i] != 0 { return 8 }
+    return 4
+  }
+  let n = Buf.sizeOf(mut e, i, pc)
+  if n >= 0 { return n }
+  return 0
+}
+
+// 算每个条目的偏移（相对 0）和每个标号的偏移。at 有 n+1 项
+fn layout(mut e: Buf.E, mut at: [*]i32, mut pos: [*]i32) {
+  var pc = 0
+  for i in 0..len(e.kind) {
+    at[i] = pc
+    Buf.defineLabel(mut e, i, pc, mut pos)
+    pc += sizeOf(mut e, i, pc)
+  }
+  at[len(e.kind)] = pc
+}
+
+// 松弛到不再变化。farTail 为假时，代码里指向尾部的调用保持短调用（由 farTailNeeded 判断够不够得着）
+fn relax(mut e: Buf.E, mut at: [*]i32, mut pos: [*]i32, farTail: bool) {
+  let n = len(e.kind)
+  var changed = true
+  while changed {
+    changed = false
+    layout(mut e, mut at, mut pos)
+    for i in 0..n {
+      if e.kind[i] == K_BR && e.long[i] == 0 {
+        let off = pos[e.d[i]] - at[i]
+        if off < 0 - NEAR || off > NEAR {
+          e.long[i] = 1
+          changed = true
+        }
+      }
+      if (e.kind[i] == K_CALL || e.kind[i] == K_JUMP) && e.long[i] == 0 {
+        if toTail(mut e, mut at, mut pos, i) {
+          if farTail {
+            e.long[i] = 1
+            changed = true
+          }
+        } else {
+          let off = pos[e.a[i]] - at[i]
+          if off < 0 - CALL_NEAR || off > CALL_NEAR {
+            e.long[i] = 1
+            changed = true
+          }
+        }
+      }
+    }
+  }
+}
+
+// 条目 i（调用或跳转）在代码里、目标在尾部
+fn toTail(mut e: Buf.E, mut at: [*]i32, mut pos: [*]i32, i: i32) bool {
+  if e.tail < 0 || i >= e.tail { return false }
+  return pos[e.a[i]] >= at[e.tail]
+}
+
+// 有没有短的、指向尾部的调用够不着 jal
+fn farTailNeeded(mut e: Buf.E, mut at: [*]i32, mut pos: [*]i32) bool {
+  for i in 0..len(e.kind) {
+    if (e.kind[i] == K_CALL || e.kind[i] == K_JUMP) && e.long[i] == 0 && toTail(mut e, mut at, mut pos, i) {
+      let off = pos[e.a[i]] - at[i]
+      if off < -1048576 || off > 1048574 { return true }
+    }
+  }
+  return false
+}
+
+// 解析标号、松弛分支、编码。base 是镜像装入的地址（绝对地址 = base + 偏移）。
+pub fn render(mut e: Buf.E, base: i32) Buf.Image {
+  return renderWith(mut e, base, false)
+}
+
+pub fn render64(mut e: Buf.E, base: i32) Buf.Image {
+  return renderWith(mut e, base, true)
+}
+
+// wide 为真是 RV64：Wasm 的 i32 在 64 位寄存器里一直是符号扩展的，所以 lui + addi 的第二步要用 addiw
+// （lui 把 0x80000000 符号扩展成 0xffffffff80000000，addi 再加低 12 位会得到错的高 32 位）
+fn renderWith(mut e: Buf.E, base: i32, wide: bool) Buf.Image {
+  let n = len(e.kind)
+  var at = Buf.newAt(mut e)
+  var pos = Buf.newPos(mut e)
+  // 条件分支先当短分支，放不下就改成长分支，直到不再变化
+  relax(mut e, mut at, mut pos, false)
+  if farTailNeeded(mut e, mut at, mut pos) { relax(mut e, mut at, mut pos, true) }
+  var img = Buf.newImage(pos, base)
+  var curLine = 0
+  for i in 0..n {
+    let pc = base + at[i]
+    let k = e.kind[i]
+    if k == Buf.K_LOC {
+      curLine = e.a[i]
+    } else if k == Buf.K_INS {
+      Buf.note(mut img, pc, curLine)
+      Buf.put4(mut img.bytes, e.a[i])
+    } else if k == Buf.K_LI {
+      Buf.note(mut img, pc, curLine)
+      let v = e.b[i]
+      let rd = e.a[i]
+      if Isa.fits12(v) {
+        Buf.put4(mut img.bytes, Isa.addi(rd, Isa.ZERO, v))
+      } else if Isa.lo12(v) == 0 {
+        Buf.put4(mut img.bytes, Isa.encU(v, rd, 0x37))
+      } else {
+        Buf.put4(mut img.bytes, Isa.encU(Isa.hi20(v), rd, 0x37))
+        if wide {
+          Buf.put4(mut img.bytes, Isa.addiw(rd, rd, Isa.lo12(v)))
+        } else {
+          Buf.put4(mut img.bytes, Isa.addi(rd, rd, Isa.lo12(v)))
+        }
+      }
+    } else if k == Buf.K_LA {
+      Buf.note(mut img, pc, curLine)
+      let off = base + pos[e.b[i]] - pc
+      let rd = e.a[i]
+      Buf.put4(mut img.bytes, Isa.encU(Isa.hi20(off), rd, 0x17))
+      Buf.put4(mut img.bytes, Isa.addi(rd, rd, Isa.lo12(off)))
+    } else if k == K_BR {
+      Buf.note(mut img, pc, curLine)
+      let f3 = e.a[i]
+      let target = base + pos[e.d[i]]
+      if e.long[i] == 0 {
+        let off = target - pc
+        if off < -4096 || off > 4094 { Buf.fail(mut img, "branch is out of range: ", off) }
+        Buf.put4(mut img.bytes, Isa.encB(off, e.c[i], e.b[i], f3))
+      } else {
+        // 反向短分支跳过下一条 j
+        Buf.put4(mut img.bytes, Isa.encB(8, e.c[i], e.b[i], f3 ^ 1))
+        Buf.note(mut img, pc + 4, curLine)
+        let off = target - (pc + 4)
+        if off < -1048576 || off > 1048574 { Buf.fail(mut img, "jump is out of range: ", off) }
+        Buf.put4(mut img.bytes, Isa.encJ(off, Isa.ZERO))
+      }
+    } else if k == K_JAL {
+      Buf.note(mut img, pc, curLine)
+      let off = base + pos[e.b[i]] - pc
+      if off < -1048576 || off > 1048574 { Buf.fail(mut img, "jump is out of range: ", off) }
+      Buf.put4(mut img.bytes, Isa.encJ(off, e.a[i]))
+    } else if k == K_CALL {
+      Buf.note(mut img, pc, curLine)
+      let off = base + pos[e.a[i]] - pc
+      if e.long[i] == 0 {
+        if off < -1048576 || off > 1048574 { Buf.fail(mut img, "jump is out of range: ", off) }
+        Buf.put4(mut img.bytes, Isa.encJ(off, Isa.RA))
+      } else {
+        Buf.put4(mut img.bytes, Isa.encU(Isa.hi20(off), Isa.RA, 0x17))
+        Buf.put4(mut img.bytes, Isa.jalr(Isa.RA, Isa.RA, Isa.lo12(off)))
+      }
+    } else if k == K_JUMP {
+      Buf.note(mut img, pc, curLine)
+      let off = base + pos[e.a[i]] - pc
+      if e.long[i] == 0 {
+        if off < -1048576 || off > 1048574 { Buf.fail(mut img, "jump is out of range: ", off) }
+        Buf.put4(mut img.bytes, Isa.encJ(off, Isa.ZERO))
+      } else {
+        Buf.put4(mut img.bytes, Isa.encU(Isa.hi20(off), 5, 0x17))
+        Buf.put4(mut img.bytes, Isa.jalr(Isa.ZERO, 5, Isa.lo12(off)))
+      }
+    } else {
+      let done = Buf.renderData(mut img, mut e, i, at, pos, base)
+    }
+  }
+  return img
+}
+
+// 位置无关的片段（只含 ins/li/分支/跳转和标号，不含 la 到片段外、数据字）直接取成机器字，给 RV64 的导入函数体用
+pub fn code64(mut e: Buf.E) [*]i32 {
+  let img = render64(mut e, 0)
+  var w: [*]i32 = []
+  var pos = 0
+  while pos < len(img.bytes) { vec.push(mut w, Bytes.read32(img.bytes, mut pos)) }
+  return w
+}

@@ -1,0 +1,8 @@
+var g: i32 = 0
+
+pure fn f() i32 {
+  g += 1
+  return g
+}
+
+pub fn main() i32 { return f() }

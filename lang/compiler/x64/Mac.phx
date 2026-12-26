@@ -1,0 +1,37 @@
+/*
+ * Mac：x86-64 macOS 用户态的运行环境（Mach-O，经 libSystem 调用系统；本机上由 Rosetta 运行）。和 x64/Linux、x64/Bare 回答同一组问题：
+ *   prologue   dyld 按 C 的 main 约定调入口：rdi = argc，rsi = argv。把它们存进宿主页（+0 argv，+8 argc），Sys.call 取命令行要用
+ *   exit       调 libSystem 的 _exit(退出码)；退出码只剩低 8 位，陷阱仍是 128 + 陷阱码
+ *   call       Sys.call 的函数体：流程与 Linux 共用（x64/Posix），区别是调用 libSystem 的函数而不是发系统调用
+ *
+ * 为什么不直接发系统调用：macOS 的系统调用号不是稳定接口（Apple 只保证 libSystem）。所以镜像声明依赖 /usr/lib/libSystem.B.dylib，
+ * 函数指针由 dyld 在启动时填进数据段里的指针表（image/MachO），表在宿主页里：线性内存基址往回数 MAC_HOST_BELOW_MEM 字节是宿主页，
+ * +16 起是各个函数的指针（Darwin.F_* 的顺序）。x86-64 的 macOS 不要求代码签名（image/MachO 照样附上 ad-hoc 签名，无害）。
+ */
+use Buf = codegen/Buf
+use Emit = x64/Emit
+use Isa = x64/Isa
+use Cg = codegen/State
+use Env = base/Env
+use Posix = x64/Posix
+use Layout = base/Layout
+
+pub fn prologue(mut g: Cg.G, base: i32, sh: i32) {
+  Buf.laAt(mut g.e, Isa.RAX, Layout.MAC_HOST + sh, base)
+  Emit.ins(mut g.e, Isa.str64(Isa.RSI, Isa.RAX, -1, 1, 0))
+  Emit.ins(mut g.e, Isa.str64(Isa.RDI, Isa.RAX, -1, 1, 8))
+}
+
+pub fn exit(mut g: Cg.G, code: i32, extra: i32) {
+  if extra != 0 { Emit.ins(mut g.e, Isa.addRI(code, extra)) }
+  Emit.ins(mut g.e, Isa.movRR(Isa.RDI, code))
+  // 栈溢出的陷阱发生时 rsp 已经越过栈段，落在只读的 __TEXT 里，而 _exit 要往栈上压帧：先把 rsp 放回栈顶
+  // （栈顶 = 线性内存基址往回数 MEM_BASE - MAC_STACK_TOP）
+  Emit.ins(mut g.e, Isa.lea64(Isa.RSP, Isa.R15, -1, 1, Layout.MAC_STACK_TOP - Layout.MEM_BASE))
+  Posix.invoke(mut g.e, Env.MACOS, Posix.F_EXIT)
+  Emit.ins(mut g.e, Isa.ud2())
+}
+
+pub fn call() [*]i32 {
+  return Posix.call(Env.MACOS)
+}

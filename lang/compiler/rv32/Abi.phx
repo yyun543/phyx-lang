@@ -1,0 +1,18 @@
+/*
+ * Abi：RV32 目标的内存布局约定。
+ * 翻译器（backend/Translate）、镜像运行器（rv32/Run）和命令行（cli/Exec）都要知道邮箱、参数区和线性内存在哪，
+ * 所以这些常量放在目标层的底部，不属于翻译器内部。
+ *
+ * 代码区大小规则（limit/shift）在 base/CodeArea。
+ *
+ * 低地址起：代码区 → 栈（向下长，栈顶 STACK_TOP）→ 邮箱 MAILBOX → 入口参数 ARGS → 线性内存 MEM_BASE。
+ */
+
+pub const STACK_TOP: i32 = 0xfff00
+// +0 状态（0 未结束 / 1 正常返回 / 2 陷阱），+4 返回值，+8 陷阱码
+pub const MAILBOX: i32 = 0xfff00
+// 入口函数的参数（每个 4 字节，最多 48 个）
+pub const ARGS: i32 = 0xfff40
+// Wasm 线性内存的第 0 字节
+pub const MEM_BASE: i32 = 0x100000
+pub const PAGE: i32 = 65536

@@ -1,0 +1,87 @@
+/*
+ * Phx：命令行 phx 的入口与分发（对应 参考实现/phx.ts 的 runCli）。
+ *
+ *   phx check [目录]            检查，一次报全部错误；--json 输出机器可读的诊断
+ *   phx build [目录] -o 文件     编译成 .wasm
+ *   phx test  [目录]            运行每个 test 块
+ *   phx fmt   [目录] [--check]   格式化；--check 只检查不改，有差异返回 1
+ *   phx run   [目录] [--entry 名字] [--backend …] [参数…]
+ *   phx prof  [目录] [--entry 名字] [参数…]     在 RV32 上数每个函数、每一行执行了多少条指令
+ *   phx lock  [目录]            把 deps 里每个目录的哈希写回 phx.json
+ *   phx deps  [目录]            列出模块之间的依赖，报告环（--json 同样可用）
+ *   phx doc   [目录]            列出每个模块 pub 的签名
+ *   phx files [目录]            写项目根的 phx.files（宿主不能列目录时靠它找文件；只有 Phyx 版实现）
+ *   phx vm [--ram MiB] 镜像 [参数…]   在 RV32 仿真器上运行 phx build --target rv32 产出的镜像（只有 Phyx 版实现）
+ *
+ * 退出码：0 成功；1 代码有问题或读写文件失败；2 用法错误。每个命令只接受自己声明的选项（optionsOf），多出来的报用法错误。
+ * 参数和文件都经 sys/Sys，所以这个程序在任何实现了 Sys 的宿主上都一样。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Args = cli/Args
+use Report = cli/Report
+use CmdCheck = cli/CmdCheck
+use CmdBuild = cli/CmdBuild
+use CmdFmt = cli/CmdFmt
+use CmdLock = cli/CmdLock
+use CmdDeps = cli/CmdDeps
+use CmdDoc = cli/CmdDoc
+use CmdRun = cli/CmdRun
+use CmdTest = cli/CmdTest
+use CmdProf = cli/CmdProf
+use CmdVm = cli/CmdVm
+use CmdFiles = cli/CmdFiles
+
+const USAGE: str = "usage: phx <command> [directory] [options]\n  check   type-check the project and report every error (--json for machine output)\n  build   compile to Wasm: phx build [dir] -o out.wasm\n  test    run every test block (--backend phyx|interp|engine|rv32, default engine)\n  fmt     format the sources in place (--check: report differences, change nothing)\n  run     run a function: phx run [dir] [--entry app/Main.main] [--backend ...] [integer arguments]\n  prof    count RV32 instructions per function and per line\n  lock    write the hash of every dependency directory into phx.json\n  deps    list module dependencies and report cycles (--json)\n  doc     list the pub signatures of every module\n  files   write the project file list phx.files (needed where directories cannot be listed)\n  vm      run an RV32 image on the emulator: phx vm [--ram MiB] image [arguments]\nexit codes: 0 ok, 1 the code has a problem, 2 wrong usage"
+
+const COMMANDS: str = "check, build, test, fmt, run, prof, lock, deps, doc, files, vm"
+
+// 每个命令接受的选项；不在表里的命令（未知命令）没有选项，由分发末尾报 unknown command
+fn optionsOf(cmd: []u8) [*]u8 {
+  if Text.eq(cmd, "check") { return vec.copy("--json") }
+  if Text.eq(cmd, "build") { return vec.copy("-o --target --entry --ram") }
+  if Text.eq(cmd, "test") { return vec.copy("--backend") }
+  if Text.eq(cmd, "fmt") { return vec.copy("--check") }
+  if Text.eq(cmd, "run") { return vec.copy("--entry --backend") }
+  if Text.eq(cmd, "prof") { return vec.copy("--entry") }
+  if Text.eq(cmd, "deps") { return vec.copy("--json") }
+  return []
+}
+
+pub fn main() i32 {
+  var argv = Sys.args()
+  if len(argv) == 0 {
+    Sys.line(USAGE)
+    return Report.USAGE
+  }
+  let cmd = vec.copy(argv[0])
+  if Text.eq(cmd, "--help") || Text.eq(cmd, "help") {
+    Sys.line(USAGE)
+    return Report.OK
+  }
+  // vm 的参数原样交给来宾，不经过 phx 的选项解析
+  if Text.eq(cmd, "vm") { return CmdVm.run(mut argv) }
+  var rest: [*][*]u8 = []
+  for i in 1..len(argv) { vec.push(mut rest, vec.copy(argv[i])) }
+  var a = Args.parse(mut rest)
+  if len(a.err) > 0 { return Report.usage(a.err) }
+  let allowed = optionsOf(cmd)
+  let extra = Args.allow(mut a, cmd, allowed)
+  if len(extra) > 0 { return Report.usage(extra) }
+  if Text.eq(cmd, "check") { return CmdCheck.run(mut a) }
+  if Text.eq(cmd, "build") { return CmdBuild.run(mut a) }
+  if Text.eq(cmd, "test") { return CmdTest.run(mut a) }
+  if Text.eq(cmd, "fmt") { return CmdFmt.run(mut a) }
+  if Text.eq(cmd, "run") { return CmdRun.run(mut a) }
+  if Text.eq(cmd, "prof") { return CmdProf.run(mut a) }
+  if Text.eq(cmd, "lock") { return CmdLock.run(mut a) }
+  if Text.eq(cmd, "deps") { return CmdDeps.run(mut a) }
+  if Text.eq(cmd, "doc") { return CmdDoc.run(mut a) }
+  if Text.eq(cmd, "files") { return CmdFiles.run(mut a) }
+  var t = vec.copy("unknown command ")
+  Text.append(mut t, cmd)
+  Text.append(mut t, " (commands: ")
+  Text.append(mut t, COMMANDS)
+  Text.append(mut t, ")")
+  return Report.usage(t)
+}

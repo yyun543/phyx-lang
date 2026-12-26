@@ -1,0 +1,266 @@
+/*
+ * Bare：x86-64 没有操作系统的运行环境（QEMU `q35` 加 Multiboot，`-kernel` 直接装入）。和 a64/Bare、rv64/Bare 回答同一组问题，
+ * 但 x86 没有 semihosting，宿主只有两个设备：串口 COM1（0x3f8）输出，isa-debug-exit（0xf4）结束机器。所以这个环境是
+ * “计算 + 串口 + 退出码”，没有文件系统：打开文件失败，读不到东西。文件读写留给固件阶段（UART + virtio-blk）。
+ *   prologue   镜像开头的 Multiboot 头、32 位入口桩（切到长模式）、GDT、静态页表，然后是 64 位的入口（本函数结束时在 64 位模式）
+ *   exit       往串口写一行 `exit <十进制退出码>`，再写 isa-debug-exit。QEMU 的进程退出码只有 7 位（(值 << 1) | 1），
+ *              装不下 128 + 陷阱码，所以测试以串口那一行为准
+ *   call       Sys.call 的函数体：WRITE 到文件号 1、2 就写串口；OPEN 的 ":tt" 给文件号 1、2；GET_CMDLINE 给空串；其余失败
+ *
+ * 进入长模式的步骤（Intel SDM 卷 3 第 9.8.5 节）：CR3 指向 PML4；CR4 开 PAE（第 5 位）和 OSFXSR、OSXMMEXCPT（第 9、10 位，
+ * 否则 SSE 指令是非法指令）；EFER.LME（MSR 0xc0000080 第 8 位）；CR0 开 PE 和 PG（并清掉复位后的 CD、NW）；lgdt；
+ * 远跳转到 64 位代码段。页表是 1 GiB 大页的恒等映射：虚拟地址 = 物理地址，覆盖低 4 GiB。
+ * 串口不等发送缓冲空：QEMU 的串口模型立即接收；真机要先查线路状态寄存器。
+ */
+use Buf = codegen/Buf
+use Emit = x64/Emit
+use Isa = x64/Isa
+use Cg = codegen/State
+use Abi = x64/Abi
+use Multiboot = image/Multiboot
+use Semihost = base/Semihost
+
+const RAX: i32 = Isa.RAX
+const RCX: i32 = Isa.RCX
+const RDX: i32 = Isa.RDX
+const RBX: i32 = Isa.RBX
+const RSI: i32 = Isa.RSI
+const RDI: i32 = Isa.RDI
+const R8: i32 = Isa.R8
+const R15: i32 = Isa.R15
+const BLK: i32 = Isa.R8
+
+// 原始字节放进镜像（入口桩是 32 位代码，x64/Isa 不编码）；返回字节数
+fn put1(mut e: Buf.E, a: i32) i32 {
+  Buf.byte(mut e, a)
+  return 1
+}
+
+fn put2(mut e: Buf.E, a: i32, b: i32) i32 {
+  Buf.byte(mut e, a)
+  Buf.byte(mut e, b)
+  return 2
+}
+
+fn put3(mut e: Buf.E, a: i32, b: i32, c: i32) i32 {
+  Buf.byte(mut e, a)
+  Buf.byte(mut e, b)
+  Buf.byte(mut e, c)
+  return 3
+}
+
+// 操作码字节加 32 位立即数
+fn putImm(mut e: Buf.E, opc: i32, v: i32) i32 {
+  Buf.byte(mut e, opc)
+  Buf.word(mut e, v)
+  return 5
+}
+
+// 补零到镜像偏移 target（已经放了 at 个字节）
+fn padTo(mut e: Buf.E, at: i32, target: i32) {
+  var k = at
+  while k < target {
+    Buf.byte(mut e, 0)
+    k += 1
+  }
+}
+
+// 32 位入口桩：切到长模式，远跳转到 entry64。返回放了多少字节（从头的结尾算起）
+fn stub(mut e: Buf.E, base: i32, gdtPtr: i32, entry64: i32) i32 {
+  var n = put1(mut e, 0xfa)
+  n += putImm(mut e, 0xb8, base + Abi.BARE_PML4)
+  n += put3(mut e, 0x0f, 0x22, 0xd8)
+  n += putImm(mut e, 0xb8, 0x620)
+  n += put3(mut e, 0x0f, 0x22, 0xe0)
+  n += putImm(mut e, 0xb9, 0xc0000080)
+  n += put2(mut e, 0x0f, 0x32)
+  n += putImm(mut e, 0x0d, 0x100)
+  n += put2(mut e, 0x0f, 0x30)
+  n += putImm(mut e, 0xb8, 0x80000011)
+  n += put3(mut e, 0x0f, 0x22, 0xc0)
+  // lgdt [gdtPtr]；ljmp 0x08:entry64
+  n += put3(mut e, 0x0f, 0x01, 0x15)
+  Buf.wordLabel(mut e, gdtPtr)
+  n += 4
+  n += put1(mut e, 0xea)
+  Buf.wordLabel(mut e, entry64)
+  n += 4
+  n += put2(mut e, 0x08, 0x00)
+  return n
+}
+
+// GDT：空描述符、64 位代码段（L 位）、数据段；接着是 lgdt 要的 6 字节指针（界限 + 地址）
+fn gdt(mut e: Buf.E, gdtLab: i32, gdtPtr: i32) i32 {
+  Buf.place(mut e, gdtLab)
+  Buf.word(mut e, 0)
+  Buf.word(mut e, 0)
+  Buf.word(mut e, 0x0000ffff)
+  Buf.word(mut e, 0x00af9a00)
+  Buf.word(mut e, 0x0000ffff)
+  Buf.word(mut e, 0x00cf9200)
+  Buf.place(mut e, gdtPtr)
+  Buf.byte(mut e, 23)
+  Buf.byte(mut e, 0)
+  Buf.wordLabel(mut e, gdtLab)
+  return 24 + 6
+}
+
+// 静态页表：PML4 只有第 0 项（指向 PDPT），PDPT 的前 4 项是 1 GiB 大页（存在、可写、PS）
+fn pageTables(mut e: Buf.E, base: i32) {
+  Buf.word(mut e, base + Abi.BARE_PDPT + 3)
+  for k in 1..1024 { Buf.word(mut e, 0) }
+  Buf.word(mut e, 0x83)
+  Buf.word(mut e, 0)
+  Buf.word(mut e, 0x40000083)
+  Buf.word(mut e, 0)
+  Buf.word(mut e, 0x80000083)
+  Buf.word(mut e, 0)
+  Buf.word(mut e, 0xc0000083)
+  Buf.word(mut e, 0)
+  for k in 8..1024 { Buf.word(mut e, 0) }
+}
+
+pub fn prologue(mut g: Cg.G, base: i32, sh: i32) {
+  let h = Multiboot.header(base, Multiboot.HEADER_BYTES)
+  for w in h { Buf.word(mut g.e, w) }
+  let gdtLab = Buf.newLabel(mut g.e)
+  let gdtPtr = Buf.newLabel(mut g.e)
+  let entry64 = Buf.newLabel(mut g.e)
+  var at = Multiboot.HEADER_BYTES
+  at += stub(mut g.e, base, gdtPtr, entry64)
+  at += gdt(mut g.e, gdtLab, gdtPtr)
+  padTo(mut g.e, at, Abi.BARE_PML4)
+  pageTables(mut g.e, base)
+  Buf.place(mut g.e, entry64)
+  // 64 位入口：数据段寄存器换成空选择子
+  Emit.ins(mut g.e, Isa.xorRR(RAX, RAX))
+  Emit.ins(mut g.e, Isa.movSeg(0))
+  Emit.ins(mut g.e, Isa.movSeg(2))
+  Emit.ins(mut g.e, Isa.movSeg(3))
+  Emit.ins(mut g.e, Isa.movSeg(4))
+  Emit.ins(mut g.e, Isa.movSeg(5))
+}
+
+// 串口输出 al（端口号已在 dx）
+fn putc(mut g: Cg.G, c: i32) {
+  Buf.li(mut g.e, RAX, c)
+  Emit.ins(mut g.e, Isa.outDxAl())
+}
+
+// 写一行 `exit <码>` 到串口，再写 isa-debug-exit，之后停机。码在 code 寄存器里（加 extra），只取低 8 位
+pub fn exit(mut g: Cg.G, code: i32, extra: i32) {
+  if extra != 0 { Emit.ins(mut g.e, Isa.addRI(code, extra)) }
+  Emit.ins(mut g.e, Isa.movRR(RBX, code))
+  Emit.ins(mut g.e, Isa.andRI(RBX, 255))
+  // 栈溢出的陷阱发生时 rsp 已经越过栈段：先放回栈顶（线性内存基址往回数 HOST_BELOW_MEM）
+  Emit.ins(mut g.e, Isa.lea64(Isa.RSP, R15, -1, 1, 0 - Abi.HOST_BELOW_MEM))
+  // 十进制各位压栈（个位先压），再倒出来
+  let digits = Buf.newLabel(mut g.e)
+  let emit = Buf.newLabel(mut g.e)
+  Emit.ins(mut g.e, Isa.movRR(RAX, RBX))
+  Buf.li(mut g.e, RCX, 10)
+  Emit.ins(mut g.e, Isa.xorRR(R8, R8))
+  Buf.place(mut g.e, digits)
+  Emit.ins(mut g.e, Isa.xorRR(RDX, RDX))
+  Emit.ins(mut g.e, Isa.divR(RCX))
+  Emit.ins(mut g.e, Isa.addRI(RDX, 48))
+  Emit.ins(mut g.e, Isa.pushR(RDX))
+  Emit.ins(mut g.e, Isa.addRI(R8, 1))
+  Emit.ins(mut g.e, Isa.testRR(RAX, RAX))
+  Emit.jcc(mut g.e, Isa.CC_NE, digits)
+  Buf.li(mut g.e, RDX, Abi.COM1)
+  // 换行开头：程序自己的输出不一定以换行结尾，标记要独占一行
+  putc(mut g, 10)
+  putc(mut g, 101)
+  putc(mut g, 120)
+  putc(mut g, 105)
+  putc(mut g, 116)
+  putc(mut g, 32)
+  Buf.place(mut g.e, emit)
+  Emit.ins(mut g.e, Isa.popR(RAX))
+  Emit.ins(mut g.e, Isa.outDxAl())
+  Emit.ins(mut g.e, Isa.subRI(R8, 1))
+  Emit.jcc(mut g.e, Isa.CC_NE, emit)
+  putc(mut g, 10)
+  Buf.li(mut g.e, RDX, Abi.DEBUG_EXIT)
+  Emit.ins(mut g.e, Isa.movRR(RAX, RBX))
+  Emit.ins(mut g.e, Isa.outDxEax())
+  let halt = Buf.newLabel(mut g.e)
+  Buf.place(mut g.e, halt)
+  Emit.ins(mut g.e, Isa.hlt())
+  Emit.jmp(mut g.e, halt)
+}
+
+fn onOp(mut e: Buf.E, op: i32, target: i32) {
+  Emit.ins(mut e, Isa.cmpRI(RSI, op))
+  Emit.jcc(mut e, Isa.CC_E, target)
+}
+
+// 模式在 rcx，结果在 rsi：是 ":tt" 的两个模式直接得文件号 1、2
+fn ttyMode(mut e: Buf.E, mode: i32, fd: i32, done: i32) {
+  Emit.ins(mut e, Isa.cmpRI(RCX, mode))
+  Buf.li(mut e, RSI, fd)
+  Emit.jcc(mut e, Isa.CC_E, done)
+}
+
+// Sys.call 的函数体：rsi = 操作号，rdi = 块在线性内存里的偏移；结果放回 rsi。块里指针是绝对地址（Sys.ptr 给的）
+pub fn call() [*]i32 {
+  var e = Buf.new()
+  let open = Buf.newLabel(mut e)
+  let close = Buf.newLabel(mut e)
+  let write = Buf.newLabel(mut e)
+  let read = Buf.newLabel(mut e)
+  let cmd = Buf.newLabel(mut e)
+  let done = Buf.newLabel(mut e)
+  let loop = Buf.newLabel(mut e)
+  let sent = Buf.newLabel(mut e)
+  Emit.ins(mut e, Isa.lea64(BLK, R15, RDI, 1, 0))
+  onOp(mut e, Semihost.OPEN, open)
+  onOp(mut e, Semihost.CLOSE, close)
+  onOp(mut e, Semihost.WRITE, write)
+  onOp(mut e, Semihost.READ, read)
+  onOp(mut e, Semihost.GET_CMDLINE, cmd)
+  Buf.li(mut e, RSI, -1)
+  Emit.jmp(mut e, done)
+  Buf.place(mut e, open)
+  Emit.ins(mut e, Isa.ldr32(RCX, BLK, -1, 1, 4))
+  ttyMode(mut e, Semihost.MODE_STDOUT, 1, done)
+  ttyMode(mut e, Semihost.MODE_STDERR, 2, done)
+  Buf.li(mut e, RSI, -1)
+  Emit.jmp(mut e, done)
+  Buf.place(mut e, close)
+  Buf.li(mut e, RSI, 0)
+  Emit.jmp(mut e, done)
+  // write(fd, buf, n)：fd 是 1 或 2 就逐字节写串口，返回 0；别的文件号一个字节也写不了，返回 n
+  Buf.place(mut e, write)
+  Emit.ins(mut e, Isa.ldr32(RAX, BLK, -1, 1, 0))
+  Emit.ins(mut e, Isa.ldr32(RCX, BLK, -1, 1, 8))
+  Emit.ins(mut e, Isa.movRR(RSI, RCX))
+  Emit.ins(mut e, Isa.subRI(RAX, 1))
+  Emit.ins(mut e, Isa.cmpRI(RAX, 1))
+  Emit.jcc(mut e, Isa.CC_A, done)
+  Emit.ins(mut e, Isa.ldr32(RDI, BLK, -1, 1, 4))
+  Buf.li(mut e, RDX, Abi.COM1)
+  Emit.ins(mut e, Isa.testRR(RCX, RCX))
+  Emit.jcc(mut e, Isa.CC_E, sent)
+  Buf.place(mut e, loop)
+  Emit.ins(mut e, Isa.ldzxB(RAX, RDI, -1, 1, 0))
+  Emit.ins(mut e, Isa.outDxAl())
+  Emit.ins(mut e, Isa.add64I(RDI, 1))
+  Emit.ins(mut e, Isa.subRI(RCX, 1))
+  Emit.jcc(mut e, Isa.CC_NE, loop)
+  Buf.place(mut e, sent)
+  Buf.li(mut e, RSI, 0)
+  Emit.jmp(mut e, done)
+  // read：什么也读不到，返回 n（没读到的字节数）
+  Buf.place(mut e, read)
+  Emit.ins(mut e, Isa.ldr32(RSI, BLK, -1, 1, 8))
+  Emit.jmp(mut e, done)
+  // GET_CMDLINE：命令行长度写回块的第二个字，空串
+  Buf.place(mut e, cmd)
+  Emit.ins(mut e, Isa.strI32(BLK, 4, 0))
+  Buf.li(mut e, RSI, 0)
+  Buf.place(mut e, done)
+  Emit.ins(mut e, Isa.ret())
+  return Emit.code(mut e)
+}

@@ -1,0 +1,182 @@
+/*
+ * Emit：x86-64 的机器码渲染、分支松弛和这个处理器自己的条目（标号、行号、数据字、镜像结构在 codegen/Buf）。
+ *
+ *   Emit.ins(mut g.e, Isa.addRR(Isa.RAX, Isa.RCX))   // 一条现成的指令（x64/Isa 给出最多 12 字节）
+ *   Emit.jcc(mut g.e, Isa.CC_NE, top)                // 条件跳转：放得下 rel8 用 2 字节，放不下改成 rel32 的 6 字节
+ *   Emit.jmp(mut g.e, top)  Emit.call(mut g.e, f)    // jmp：2 或 5 字节；call：5 字节（rel32，±2 GiB）
+ *   let image = Emit.render(mut e, base)             // 解析标号、松弛、编码；image.lineAddr/lineVal 记下“地址 → 源码行”
+ *
+ * x86 的指令长度不固定，所以布局要迭代：先把所有 jcc/jmp 当短形式，放不下的改成长形式，直到不再变化（只会变长，所以收敛）。
+ * 公共的 Buf.li（装 32 位常量，写目标寄存器会零扩展到 64 位）编成 mov r32, imm32；Buf.la（标号地址）编成 lea r64, [rip + rel32]。
+ */
+use Isa = x64/Isa
+use Buf = codegen/Buf
+use Bytes = std/Bytes
+
+const K_X: i32 = Buf.ISA_KIND
+const K_JCC: i32 = Buf.ISA_KIND + 1
+const K_JMP: i32 = Buf.ISA_KIND + 2
+const K_CALL: i32 = Buf.ISA_KIND + 3
+
+// 一条现成的指令：n 字节，放在 a、b、c 三个字里
+pub fn ins(mut e: Buf.E, x: Isa.Ins) {
+  Buf.add(mut e, K_X, x.n, x.a, x.b, x.c)
+}
+
+pub fn jcc(mut e: Buf.E, cc: i32, label: i32) {
+  Buf.add(mut e, K_JCC, cc, label, 0, 0)
+}
+
+pub fn jmp(mut e: Buf.E, label: i32) {
+  Buf.add(mut e, K_JMP, label, 0, 0, 0)
+}
+
+pub fn call(mut e: Buf.E, label: i32) {
+  Buf.add(mut e, K_CALL, label, 0, 0, 0)
+}
+
+// ---------------------------------------------------------------- 布局
+
+fn sizeOf(mut e: Buf.E, i: i32, pc: i32) i32 {
+  let k = e.kind[i]
+  if k == K_X { return e.a[i] }
+  if k == K_JCC {
+    if e.long[i] != 0 { return 6 }
+    return 2
+  }
+  if k == K_JMP {
+    if e.long[i] != 0 { return 5 }
+    return 2
+  }
+  if k == K_CALL { return 5 }
+  if k == Buf.K_LI {
+    if e.a[i] >= 8 { return 6 }
+    return 5
+  }
+  if k == Buf.K_LA { return 7 }
+  let n = Buf.sizeOf(mut e, i, pc)
+  if n >= 0 { return n }
+  return 0
+}
+
+fn layout(mut e: Buf.E, mut at: [*]i32, mut pos: [*]i32) {
+  var pc = 0
+  for i in 0..len(e.kind) {
+    at[i] = pc
+    Buf.defineLabel(mut e, i, pc, mut pos)
+    pc += sizeOf(mut e, i, pc)
+  }
+  at[len(e.kind)] = pc
+}
+
+// 松弛到不再变化：短跳转够不着（rel8 是 -128..127，从指令末尾算）就改成长形式
+fn relax(mut e: Buf.E, mut at: [*]i32, mut pos: [*]i32) {
+  var changed = true
+  while changed {
+    changed = false
+    layout(mut e, mut at, mut pos)
+    for i in 0..len(e.kind) {
+      let k = e.kind[i]
+      if (k == K_JCC || k == K_JMP) && e.long[i] == 0 {
+        var label = e.b[i]
+        if k == K_JMP { label = e.a[i] }
+        let off = pos[label] - (at[i] + 2)
+        if off < -128 || off > 127 {
+          e.long[i] = 1
+          changed = true
+        }
+      }
+    }
+  }
+}
+
+fn put(mut out: [*]u8, v: i32) {
+  vec.push(mut out, u8(v & 0xff))
+}
+
+// ---------------------------------------------------------------- 渲染
+
+// 一条 K_X 条目：n 个字节，前 4 个在 a，接着 b、c
+fn putIns(mut out: [*]u8, n: i32, a: i32, b: i32, c: i32) {
+  for k in 0..n {
+    var w = a
+    if k >= 8 {
+      w = c
+    } else if k >= 4 {
+      w = b
+    }
+    put(mut out, w >> (8 * (k & 3)))
+  }
+}
+
+pub fn render(mut e: Buf.E, base: i32) Buf.Image {
+  let n = len(e.kind)
+  var at = Buf.newAt(mut e)
+  var pos = Buf.newPos(mut e)
+  relax(mut e, mut at, mut pos)
+  var img = Buf.newImage(pos, base)
+  var curLine = 0
+  for i in 0..n {
+    let pc = base + at[i]
+    let k = e.kind[i]
+    if k == Buf.K_LOC {
+      curLine = e.a[i]
+    } else if k == K_X {
+      Buf.note(mut img, pc, curLine)
+      putIns(mut img.bytes, e.a[i], e.b[i], e.c[i], e.d[i])
+    } else if k == Buf.K_LI {
+      Buf.note(mut img, pc, curLine)
+      let rd = e.a[i]
+      if rd >= 8 { put(mut img.bytes, 0x41) }
+      put(mut img.bytes, 0xb8 | (rd & 7))
+      Buf.put4(mut img.bytes, e.b[i])
+    } else if k == Buf.K_LA {
+      Buf.note(mut img, pc, curLine)
+      let rd = e.a[i]
+      var rex = 0x48
+      if rd >= 8 { rex = 0x4c }
+      put(mut img.bytes, rex)
+      put(mut img.bytes, 0x8d)
+      put(mut img.bytes, ((rd & 7) << 3) | 5)
+      Buf.put4(mut img.bytes, pos[e.b[i]] - (at[i] + 7))
+    } else if k == K_JCC {
+      Buf.note(mut img, pc, curLine)
+      let cc = e.a[i]
+      if e.long[i] == 0 {
+        put(mut img.bytes, 0x70 | cc)
+        put(mut img.bytes, pos[e.b[i]] - (at[i] + 2))
+      } else {
+        put(mut img.bytes, 0x0f)
+        put(mut img.bytes, 0x80 | cc)
+        Buf.put4(mut img.bytes, pos[e.b[i]] - (at[i] + 6))
+      }
+    } else if k == K_JMP {
+      Buf.note(mut img, pc, curLine)
+      if e.long[i] == 0 {
+        put(mut img.bytes, 0xeb)
+        put(mut img.bytes, pos[e.a[i]] - (at[i] + 2))
+      } else {
+        put(mut img.bytes, 0xe9)
+        Buf.put4(mut img.bytes, pos[e.a[i]] - (at[i] + 5))
+      }
+    } else if k == K_CALL {
+      Buf.note(mut img, pc, curLine)
+      put(mut img.bytes, 0xe8)
+      Buf.put4(mut img.bytes, pos[e.a[i]] - (at[i] + 5))
+    } else {
+      let done = Buf.renderData(mut img, mut e, i, at, pos, base)
+    }
+  }
+  return img
+}
+
+// 位置无关的片段（只含 ins/li/jcc/jmp 和标号，不含 la 到片段外、数据字）取成机器字，给导入函数体用；
+// 长度补到 4 的倍数，补的是 int3（0xcc），函数以 ret 结束，补的字节永远执行不到
+pub fn code(mut e: Buf.E) [*]i32 {
+  var img = render(mut e, 0)
+  while len(img.bytes) & 3 != 0 { vec.push(mut img.bytes, 0xcc) }
+  var w: [*]i32 = []
+  var pos = 0
+  while pos < len(img.bytes) { vec.push(mut w, Bytes.read32(img.bytes, mut pos)) }
+  return w
+}

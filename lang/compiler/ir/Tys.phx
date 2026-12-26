@@ -1,0 +1,283 @@
+/*
+ * Tys：类型表（对应 参考实现的 Ty 和 参考实现的 Types）。
+ *
+ * 参考实现的 Ty 是递归的对象，sameTy 逐层比较；这里的类型是“驻留”的：同一个类型只在表里存一份，
+ * 类型号相等当且仅当 sameTy 为真。所以比较类型就是比较整数，数组、切片、函数类型也不需要递归结构。
+ *
+ *   var t = Tys.new()
+ *   let a = Tys.array(mut t, Tys.I32, 4)      // [4]i32
+ *   let s = Tys.slice(mut t, a)               // [][4]i32
+ *
+ * 结构体和枚举先“声明”（拿到类型号，类型已经可以用），字段随后填写；这样 struct A { b: [*]B } 和互相引用都不需要递归。
+ * 结构体和枚举按名字区分（名字是模块路径.名字的符号）：每次声明得到新的类型号，调用者保证同一个名字只声明一次。
+ *
+ * 标量类型的号是固定的（0..10），驻留表一创建就有，所以 Tys.I32 之类可以当常量用。
+ * 读表的函数都要写 mut t：表里拥有缓冲区，拥有缓冲区的参数必须是 mut。
+ */
+use Keys = std/StrMap(i32)
+
+pub const K_I32: i32 = 0
+pub const K_U32: i32 = 1
+pub const K_I8: i32 = 2
+pub const K_U8: i32 = 3
+pub const K_I16: i32 = 4
+pub const K_U16: i32 = 5
+pub const K_BOOL: i32 = 6
+pub const K_F32: i32 = 7
+pub const K_CHAR: i32 = 8
+pub const K_UNIT: i32 = 9
+pub const K_STR: i32 = 10
+// 下面几种带参数
+pub const K_ARRAY: i32 = 11    // a = 元素类型号，n = 长度
+pub const K_SLICE: i32 = 12    // a = 元素类型号
+pub const K_VEC: i32 = 13      // a = 元素类型号
+pub const K_STRUCT: i32 = 14   // a = 结构体定义号（Tys.structs 的下标）
+pub const K_ENUM: i32 = 15     // a = 枚举定义号（Tys.enums 的下标）
+pub const K_FN: i32 = 16       // a = 参数类型号在 Tys.lists 里的起点，n = 参数个数，b = 结果类型号
+
+pub const I32: i32 = 0
+pub const U32: i32 = 1
+pub const I8: i32 = 2
+pub const U8: i32 = 3
+pub const I16: i32 = 4
+pub const U16: i32 = 5
+pub const BOOL: i32 = 6
+pub const F32: i32 = 7
+pub const CHAR: i32 = 8
+pub const UNIT: i32 = 9
+pub const STR: i32 = 10
+
+pub struct Ty { k: i32, a: i32, b: i32, n: i32 }
+
+// 结构体：name 是完整名字（模块路径.名字）的符号；字段在 Tys.fieldNames / Tys.fieldTys 的 [start, start+n)。
+// defined 为 false：已声明、字段还没填（检查器用它发现“类型包含自己”）
+pub struct StructDef { name: i32, start: i32, n: i32, defined: bool }
+// 枚举：变体在 Tys.variants 的 [start, start+n)
+pub struct EnumDef { name: i32, start: i32, n: i32, defined: bool }
+// 变体：字段类型在 Tys.fieldTys 的 [start, start+n)
+pub struct VariantDef { name: i32, start: i32, n: i32 }
+
+pub struct Tys {
+  tys: [*]Ty,
+  lists: [*]i32,
+  structs: [*]StructDef,
+  enums: [*]EnumDef,
+  variants: [*]VariantDef,
+  fieldNames: [*]i32,
+  fieldTys: [*]i32,
+  keys: Keys.Map,
+}
+
+// 驻留用的键：把整数序列按小端字节排成字符串
+fn key(words: []i32) [*]u8 {
+  var out: [*]u8 = []
+  for w in words {
+    let u = u32(w)
+    vec.push(mut out, u8(u & 0xff))
+    vec.push(mut out, u8((u >> 8) & 0xff))
+    vec.push(mut out, u8((u >> 16) & 0xff))
+    vec.push(mut out, u8(u >> 24))
+  }
+  return out
+}
+
+fn intern(mut t: Tys, words: []i32, ty: Ty) i32 {
+  let kb = key(words)
+  let f = Keys.get(mut t.keys, kb)
+  if f.ok { return f.value }
+  let id = len(t.tys)
+  vec.push(mut t.tys, ty)
+  Keys.put(mut t.keys, kb, id)
+  return id
+}
+
+pub fn new() Tys {
+  var t = Tys{
+    tys: [], lists: [], structs: [], enums: [], variants: [], fieldNames: [], fieldTys: [],
+    keys: Keys.new(-1, 0),
+  }
+  for k in 0..11 {
+    let id = intern(mut t, [k], Ty{k: k, a: 0, b: 0, n: 0})
+  }
+  return t
+}
+
+pub fn array(mut t: Tys, elem: i32, n: i32) i32 {
+  return intern(mut t, [K_ARRAY, elem, n], Ty{k: K_ARRAY, a: elem, b: 0, n: n})
+}
+
+pub fn slice(mut t: Tys, elem: i32) i32 {
+  return intern(mut t, [K_SLICE, elem], Ty{k: K_SLICE, a: elem, b: 0, n: 0})
+}
+
+pub fn vecOf(mut t: Tys, elem: i32) i32 {
+  return intern(mut t, [K_VEC, elem], Ty{k: K_VEC, a: elem, b: 0, n: 0})
+}
+
+// 函数值类型 fn(params) ret
+pub fn fnTy(mut t: Tys, params: []i32, ret: i32) i32 {
+  var words: [*]i32 = []
+  vec.push(mut words, K_FN)
+  vec.push(mut words, ret)
+  for p in params { vec.push(mut words, p) }
+  let kb = key(words)
+  let f = Keys.get(mut t.keys, kb)
+  if f.ok { return f.value }
+  let start = len(t.lists)
+  for p in params { vec.push(mut t.lists, p) }
+  let id = len(t.tys)
+  vec.push(mut t.tys, Ty{k: K_FN, a: start, b: ret, n: len(params)})
+  Keys.put(mut t.keys, kb, id)
+  return id
+}
+
+// 声明一个结构体（字段稍后用 defineStruct 填）。返回类型号
+pub fn declareStruct(mut t: Tys, name: i32) i32 {
+  let def = len(t.structs)
+  vec.push(mut t.structs, StructDef{name: name, start: 0, n: 0, defined: false})
+  let id = len(t.tys)
+  vec.push(mut t.tys, Ty{k: K_STRUCT, a: def, b: 0, n: 0})
+  return id
+}
+
+pub fn declareEnum(mut t: Tys, name: i32) i32 {
+  let def = len(t.enums)
+  vec.push(mut t.enums, EnumDef{name: name, start: 0, n: 0, defined: false})
+  let id = len(t.tys)
+  vec.push(mut t.tys, Ty{k: K_ENUM, a: def, b: 0, n: 0})
+  return id
+}
+
+pub fn defineStruct(mut t: Tys, ty: i32, names: []i32, tys: []i32) {
+  let d = t.tys[ty].a
+  // StructDef 只有一个 start，fieldName 和 fieldTy 都用它，所以两个池必须一样长。
+  // 变体字段只进 fieldTys（addVariant），结构体和枚举交替定义时 fieldTys 会更长——这里把
+  // fieldNames 补齐到同样长度，start 才对两边都成立（补的是 0 号符号，只占位，没人读变体位）。
+  while len(t.fieldNames) < len(t.fieldTys) { vec.push(mut t.fieldNames, 0) }
+  let start = len(t.fieldNames)
+  for i in 0..len(names) {
+    vec.push(mut t.fieldNames, names[i])
+    vec.push(mut t.fieldTys, tys[i])
+  }
+  t.structs[d].start = start
+  t.structs[d].n = len(names)
+  t.structs[d].defined = true
+}
+
+// 枚举的变体逐个加：先 beginEnum，再对每个变体 addVariant（字段类型一次给全），最后 endEnum
+pub fn beginEnum(mut t: Tys, ty: i32) {
+  let d = t.tys[ty].a
+  t.enums[d].start = len(t.variants)
+  t.enums[d].n = 0
+}
+
+pub fn addVariant(mut t: Tys, ty: i32, name: i32, fields: []i32) {
+  let d = t.tys[ty].a
+  let start = len(t.fieldTys)
+  for f in fields { vec.push(mut t.fieldTys, f) }
+  vec.push(mut t.variants, VariantDef{name: name, start: start, n: len(fields)})
+  t.enums[d].n += 1
+}
+
+pub fn endEnum(mut t: Tys, ty: i32) {
+  let d = t.tys[ty].a
+  t.enums[d].defined = true
+}
+
+// ---- 读
+
+pub fn count(mut t: Tys) i32 { return len(t.tys) }
+pub fn kind(mut t: Tys, ty: i32) i32 { return t.tys[ty].k }
+// array / slice / vec 的元素类型
+pub fn elem(mut t: Tys, ty: i32) i32 { return t.tys[ty].a }
+// array 的长度
+pub fn arrayLen(mut t: Tys, ty: i32) i32 { return t.tys[ty].n }
+// struct / enum 的完整名字（符号）
+pub fn nameOf(mut t: Tys, ty: i32) i32 {
+  if t.tys[ty].k == K_STRUCT { return t.structs[t.tys[ty].a].name }
+  return t.enums[t.tys[ty].a].name
+}
+pub fn isDefined(mut t: Tys, ty: i32) bool {
+  if t.tys[ty].k == K_STRUCT { return t.structs[t.tys[ty].a].defined }
+  return t.enums[t.tys[ty].a].defined
+}
+
+pub fn fieldCount(mut t: Tys, ty: i32) i32 { return t.structs[t.tys[ty].a].n }
+pub fn fieldName(mut t: Tys, ty: i32, i: i32) i32 {
+  return t.fieldNames[t.structs[t.tys[ty].a].start + i]
+}
+pub fn fieldTy(mut t: Tys, ty: i32, i: i32) i32 {
+  return t.fieldTys[t.structs[t.tys[ty].a].start + i]
+}
+// 按名字找字段，没有返回 -1
+pub fn fieldIndex(mut t: Tys, ty: i32, name: i32) i32 {
+  let d = t.structs[t.tys[ty].a]
+  for i in 0..d.n {
+    if t.fieldNames[d.start + i] == name { return i }
+  }
+  return -1
+}
+
+pub fn variantCount(mut t: Tys, ty: i32) i32 { return t.enums[t.tys[ty].a].n }
+pub fn variantName(mut t: Tys, ty: i32, tag: i32) i32 {
+  return t.variants[t.enums[t.tys[ty].a].start + tag].name
+}
+pub fn variantFieldCount(mut t: Tys, ty: i32, tag: i32) i32 {
+  return t.variants[t.enums[t.tys[ty].a].start + tag].n
+}
+pub fn variantFieldTy(mut t: Tys, ty: i32, tag: i32, i: i32) i32 {
+  return t.fieldTys[t.variants[t.enums[t.tys[ty].a].start + tag].start + i]
+}
+// 按名字找变体，没有返回 -1
+pub fn variantIndex(mut t: Tys, ty: i32, name: i32) i32 {
+  let d = t.enums[t.tys[ty].a]
+  for i in 0..d.n {
+    if t.variants[d.start + i].name == name { return i }
+  }
+  return -1
+}
+
+pub fn fnParamCount(mut t: Tys, ty: i32) i32 { return t.tys[ty].n }
+pub fn fnParam(mut t: Tys, ty: i32, i: i32) i32 { return t.lists[t.tys[ty].a + i] }
+pub fn fnRet(mut t: Tys, ty: i32) i32 { return t.tys[ty].b }
+
+// ---- 对应 参考实现的分类函数
+pub fn isInt(mut t: Tys, ty: i32) bool { return t.tys[ty].k <= K_U16 }
+pub fn isSigned(mut t: Tys, ty: i32) bool {
+  let k = t.tys[ty].k
+  return k == K_I32 || k == K_I8 || k == K_I16
+}
+// 窄整数：i8 u8 i16 u16
+pub fn isNarrow(mut t: Tys, ty: i32) bool {
+  let k = t.tys[ty].k
+  return k >= K_I8 && k <= K_U16
+}
+// 作为数组元素时占的字节数：u8 i8 是 1，u16 i16 是 2，其余 4
+pub fn elemWidth(mut t: Tys, ty: i32) i32 {
+  let k = t.tys[ty].k
+  if k == K_U8 || k == K_I8 { return 1 }
+  if k == K_U16 || k == K_I16 { return 2 }
+  return 4
+}
+// 视图类型：slice 和 str
+pub fn isView(mut t: Tys, ty: i32) bool {
+  let k = t.tys[ty].k
+  return k == K_SLICE || k == K_STR
+}
+// 整数范围 [lo, hi]，用 i32 位模式表示 u32 的上界：u32 返回 (0, -1)，调用者按 isSigned 解释
+pub fn intLo(mut t: Tys, ty: i32) i32 {
+  let k = t.tys[ty].k
+  if k == K_I32 { return -2147483648 }
+  if k == K_I8 { return -128 }
+  if k == K_I16 { return -32768 }
+  return 0
+}
+pub fn intHi(mut t: Tys, ty: i32) i32 {
+  let k = t.tys[ty].k
+  if k == K_I32 { return 2147483647 }
+  if k == K_U32 { return -1 }
+  if k == K_I8 { return 127 }
+  if k == K_U8 { return 255 }
+  if k == K_I16 { return 32767 }
+  return 65535
+}

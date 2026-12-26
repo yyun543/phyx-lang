@@ -1,0 +1,326 @@
+/*
+ * Num：数值运算、访存、memory.grow 的 RV32 代码生成（对应 toRv32.ts FuncGen 的 numeric/memory/grow/boundsCheck/address）。
+ *
+ * 指令序列与参考实现逐条相同（寄存器、临时寄存器 t0..t2 的用法、分支的写法都一样），所以镜像逐字节相同。
+ * 操作码是 Wasm 的操作码字节；0xfc 前缀的饱和转换在这里是 0xfc00 | 子码（调用者合成）。
+ */
+use Emit = rv32/Emit
+use Buf = codegen/Buf
+use Trap = wasm/Trap
+use St = backend/State
+use Cg = codegen/State
+use Isa = rv32/Isa
+use Code = wasm/Code
+use Text = std/Text
+
+const T0: i32 = Isa.T0
+const T1: i32 = Isa.T1
+const T2: i32 = Isa.T2
+
+// f32 算术必须先由 backend/Lower 换成软件浮点调用
+fn isSoftOnly(op: i32) bool {
+  if op >= 0x5b && op <= 0x60 { return true }
+  if op >= 0x8d && op <= 0x97 { return op != 0x8b && op != 0x8c }
+  return op == 0xb2 || op == 0xb3
+}
+
+fn isZfinxOp(op: i32) bool {
+  if op >= 0x5b && op <= 0x60 { return true }
+  return op >= 0x91 && op <= 0x95
+}
+
+// ---------------------------------------------------------------- 访存
+
+// 边界检查：addr 是 Wasm 地址所在寄存器，只用 t1
+fn boundsCheck(mut g: Cg.G, addr: i32, offset: i32, size: i32) {
+  if !g.checks { return }
+  let oob = Cg.trapLabel(mut g, Trap.OOB)
+  // offset 是 u32：大到 offset + size 会在 i32 里回绕时，k 一定超过容量（容量小于 2^31）
+  let huge = u32(offset) > u32(0x7fffff00)
+  let k = offset + size
+  if !huge && g.fastChecks && k <= 2047 {
+    // 内存至少 1 页（64 KiB > k），所以 s10 - k 不会是负数
+    Buf.ins(mut g.e, Isa.addi(T1, Isa.S10, 0 - k))
+    Emit.bgtu(mut g.e, addr, T1, oob)
+  } else if huge || k > g.capacity {
+    Emit.j(mut g.e, oob)
+  } else {
+    Buf.li(mut g.e, T1, k)
+    Buf.ins(mut g.e, Isa.add(T1, addr, T1))
+    Emit.bltu(mut g.e, T1, addr, oob)
+    Emit.bgtu(mut g.e, T1, Isa.S10, oob)
+  }
+}
+
+// 有效地址 = s11 + addr (+ offset)，算进 t0；返回可以放进访存指令的偏移
+fn address(mut g: Cg.G, addr: i32, offset: i32) i32 {
+  Buf.ins(mut g.e, Isa.add(T0, addr, Isa.S11))
+  if u32(offset) <= 2047 { return offset }
+  Buf.li(mut g.e, T1, offset)
+  Buf.ins(mut g.e, Isa.add(T0, T0, T1))
+  return 0
+}
+
+pub fn memory(mut g: Cg.G, op: i32, offset: i32) {
+  let size = Code.accessSize(op)
+  if op >= 0x36 {
+    let v = St.get(mut g, g.h - 1, T2)
+    let a = St.get(mut g, g.h - 2, T0)
+    boundsCheck(mut g, a, offset, size)
+    let off = address(mut g, a, offset)
+    if size == 4 {
+      Buf.ins(mut g.e, Isa.sw(v, off, T0))
+    } else if size == 2 {
+      Buf.ins(mut g.e, Isa.sh(v, off, T0))
+    } else {
+      Buf.ins(mut g.e, Isa.sb(v, off, T0))
+    }
+    g.h -= 2
+    return
+  }
+  let a = St.get(mut g, g.h - 1, T0)
+  boundsCheck(mut g, a, offset, size)
+  let off = address(mut g, a, offset)
+  let d = St.dest(g.h - 1, T0)
+  if op == 0x2c {
+    Buf.ins(mut g.e, Isa.lb(d, off, T0))
+  } else if op == 0x2d {
+    Buf.ins(mut g.e, Isa.lbu(d, off, T0))
+  } else if op == 0x2e {
+    Buf.ins(mut g.e, Isa.lh(d, off, T0))
+  } else if op == 0x2f {
+    Buf.ins(mut g.e, Isa.lhu(d, off, T0))
+  } else {
+    Buf.ins(mut g.e, Isa.lw(d, off, T0))
+  }
+  St.put(mut g, g.h - 1, d)
+}
+
+pub fn grow(mut g: Cg.G) {
+  let n = St.get(mut g, g.h - 1, T2)
+  let fail = Buf.newLabel(mut g.e)
+  let done = Buf.newLabel(mut g.e)
+  Buf.ins(mut g.e, Isa.srli(T0, Isa.S10, 16))
+  Buf.li(mut g.e, T1, g.maxPages)
+  Buf.ins(mut g.e, Isa.sub(T1, T1, T0))
+  Emit.bltu(mut g.e, T1, n, fail)
+  Buf.ins(mut g.e, Isa.slli(T1, n, 16))
+  Buf.ins(mut g.e, Isa.add(Isa.S10, Isa.S10, T1))
+  Emit.j(mut g.e, done)
+  Buf.place(mut g.e, fail)
+  Buf.li(mut g.e, T0, -1)
+  Buf.place(mut g.e, done)
+  St.put(mut g, g.h - 1, T0)
+}
+
+// 内部例程（clz/ctz/popcnt/trunc）：参数和结果在 t0，只破坏 t1、t2，不必保存栈槽寄存器
+fn runtimeCall(mut g: Cg.G, which: i32) {
+  g.rtUsed[which] = 1
+  let a = St.get(mut g, g.h - 1, T0)
+  if a != T0 { Buf.ins(mut g.e, Isa.mv(T0, a)) }
+  Emit.call(mut g.e, g.rtLab[which])
+  St.put(mut g, g.h - 1, T0)
+}
+
+// ---------------------------------------------------------------- 数值
+
+fn hex2(op: i32) [*]u8 {
+  var t = vec.copy("cannot translate opcode ")
+  let n = Text.fromInt(op)
+  Text.append(mut t, n)
+  return t
+}
+
+fn zfinx(mut g: Cg.G, op: i32) {
+  if op == 0x91 {
+    let a = St.get(mut g, g.h - 1, T0)
+    let d = St.dest(g.h - 1, T0)
+    Buf.ins(mut g.e, Isa.fsqrt(d, a))
+    St.put(mut g, g.h - 1, d)
+    return
+  }
+  let a = St.get(mut g, g.h - 2, T0)
+  let b = St.get(mut g, g.h - 1, T1)
+  let d = St.dest(g.h - 2, T0)
+  var invert = false
+  if op == 0x92 {
+    Buf.ins(mut g.e, Isa.fadd(d, a, b))
+  } else if op == 0x93 {
+    Buf.ins(mut g.e, Isa.fsub(d, a, b))
+  } else if op == 0x94 {
+    Buf.ins(mut g.e, Isa.fmul(d, a, b))
+  } else if op == 0x95 {
+    Buf.ins(mut g.e, Isa.fdiv(d, a, b))
+  } else if op == 0x5b {
+    Buf.ins(mut g.e, Isa.feq(d, a, b))
+  } else if op == 0x5c {
+    Buf.ins(mut g.e, Isa.feq(d, a, b))
+    invert = true
+  } else if op == 0x5d {
+    Buf.ins(mut g.e, Isa.flt(d, a, b))
+  } else if op == 0x5f {
+    Buf.ins(mut g.e, Isa.fle(d, a, b))
+  } else if op == 0x5e {
+    Buf.ins(mut g.e, Isa.flt(d, b, a))
+  } else {
+    Buf.ins(mut g.e, Isa.fle(d, b, a))
+  }
+  if invert { Buf.ins(mut g.e, Isa.xori(d, d, 1)) }
+  St.put(mut g, g.h - 2, d)
+  g.h -= 1
+}
+
+fn unary(mut g: Cg.G, op: i32) {
+  let a = St.get(mut g, g.h - 1, T0)
+  let d = St.dest(g.h - 1, T0)
+  if op == 0x45 {
+    Buf.ins(mut g.e, Isa.seqz(d, a))
+  } else if op == 0xc0 {
+    Buf.ins(mut g.e, Isa.slli(d, a, 24))
+    Buf.ins(mut g.e, Isa.srai(d, d, 24))
+  } else if op == 0xc1 {
+    Buf.ins(mut g.e, Isa.slli(d, a, 16))
+    Buf.ins(mut g.e, Isa.srai(d, d, 16))
+  } else if op == 0x8b {
+    Buf.ins(mut g.e, Isa.slli(d, a, 1))
+    Buf.ins(mut g.e, Isa.srli(d, d, 1))
+  } else if op == 0x8c {
+    Buf.ins(mut g.e, Isa.lui(T2, 0x80000))
+    Buf.ins(mut g.e, Isa.xor(d, a, T2))
+  } else {
+    if d != a { Buf.ins(mut g.e, Isa.mv(d, a)) }
+  }
+  St.put(mut g, g.h - 1, d)
+}
+
+fn isUnary(op: i32) bool {
+  return op == 0x45 || op == 0xc0 || op == 0xc1 || op == 0x8b || op == 0x8c || op == 0xbc || op == 0xbe
+}
+
+// 0 = 不是运行库调用，否则是 RT_* + 1
+fn runtimeOf(op: i32) i32 {
+  if op == 0x67 { return St.RT_CLZ + 1 }
+  if op == 0x68 { return St.RT_CTZ + 1 }
+  if op == 0x69 { return St.RT_POPCNT + 1 }
+  if op == 0xa8 { return St.RT_TRUNC_S + 1 }
+  if op == 0xa9 { return St.RT_TRUNC_U + 1 }
+  if op == 0xfc00 { return St.RT_SAT_S + 1 }
+  if op == 0xfc01 { return St.RT_SAT_U + 1 }
+  return 0
+}
+
+pub fn numeric(mut g: Cg.G, op: i32) {
+  if g.zfinx && isZfinxOp(op) {
+    zfinx(mut g, op)
+    return
+  }
+  if isSoftOnly(op) {
+    Cg.fail(mut g, "f32 arithmetic needs software floating point: run Lower.lowerF32 before translating")
+    return
+  }
+  let rt = runtimeOf(op)
+  if rt > 0 {
+    runtimeCall(mut g, rt - 1)
+    return
+  }
+  if isUnary(op) {
+    unary(mut g, op)
+    return
+  }
+  let a = St.get(mut g, g.h - 2, T0)
+  let b = St.get(mut g, g.h - 1, T1)
+  let d = St.dest(g.h - 2, T0)
+  if op == 0x6a {
+    Buf.ins(mut g.e, Isa.add(d, a, b))
+  } else if op == 0x6b {
+    Buf.ins(mut g.e, Isa.sub(d, a, b))
+  } else if op == 0x6c {
+    Buf.ins(mut g.e, Isa.mul(d, a, b))
+  } else if op == 0x71 {
+    Buf.ins(mut g.e, Isa.and(d, a, b))
+  } else if op == 0x72 {
+    Buf.ins(mut g.e, Isa.or(d, a, b))
+  } else if op == 0x73 {
+    Buf.ins(mut g.e, Isa.xor(d, a, b))
+  } else if op == 0x74 {
+    Buf.ins(mut g.e, Isa.sll(d, a, b))
+  } else if op == 0x75 {
+    Buf.ins(mut g.e, Isa.sra(d, a, b))
+  } else if op == 0x76 {
+    Buf.ins(mut g.e, Isa.srl(d, a, b))
+  } else if op == 0x48 {
+    Buf.ins(mut g.e, Isa.slt(d, a, b))
+  } else if op == 0x49 {
+    Buf.ins(mut g.e, Isa.sltu(d, a, b))
+  } else if op == 0x4a {
+    Buf.ins(mut g.e, Isa.slt(d, b, a))
+  } else if op == 0x4b {
+    Buf.ins(mut g.e, Isa.sltu(d, b, a))
+  } else if op == 0x4c || op == 0x4d {
+    if op == 0x4c {
+      Buf.ins(mut g.e, Isa.slt(d, b, a))
+    } else {
+      Buf.ins(mut g.e, Isa.sltu(d, b, a))
+    }
+    Buf.ins(mut g.e, Isa.xori(d, d, 1))
+  } else if op == 0x4e || op == 0x4f {
+    if op == 0x4e {
+      Buf.ins(mut g.e, Isa.slt(d, a, b))
+    } else {
+      Buf.ins(mut g.e, Isa.sltu(d, a, b))
+    }
+    Buf.ins(mut g.e, Isa.xori(d, d, 1))
+  } else if op == 0x46 || op == 0x47 {
+    Buf.ins(mut g.e, Isa.xor(d, a, b))
+    if op == 0x46 {
+      Buf.ins(mut g.e, Isa.seqz(d, d))
+    } else {
+      Buf.ins(mut g.e, Isa.snez(d, d))
+    }
+  } else if op == 0x6d {
+    Emit.beqz(mut g.e, b, Cg.trapLabel(mut g, Trap.DIV_ZERO))
+    let ok = Buf.newLabel(mut g.e)
+    Buf.li(mut g.e, T2, -1)
+    Emit.bne(mut g.e, b, T2, ok)
+    Buf.ins(mut g.e, Isa.lui(T2, 0x80000))
+    Emit.beq(mut g.e, a, T2, Cg.trapLabel(mut g, Trap.OVERFLOW))
+    Buf.place(mut g.e, ok)
+    Buf.ins(mut g.e, Isa.div(d, a, b))
+  } else if op == 0x6e || op == 0x6f || op == 0x70 {
+    // rem_s 的 INT_MIN % -1：RISC-V 和 Wasm 都得 0，不用检查
+    Emit.beqz(mut g.e, b, Cg.trapLabel(mut g, Trap.DIV_ZERO))
+    if op == 0x6e {
+      Buf.ins(mut g.e, Isa.divu(d, a, b))
+    } else if op == 0x6f {
+      Buf.ins(mut g.e, Isa.rem(d, a, b))
+    } else {
+      Buf.ins(mut g.e, Isa.remu(d, a, b))
+    }
+  } else if op == 0x77 || op == 0x78 {
+    // b 所在的栈槽在这条指令之后就没用了，可以当临时寄存器
+    if op == 0x77 {
+      Buf.ins(mut g.e, Isa.sll(T2, a, b))
+    } else {
+      Buf.ins(mut g.e, Isa.srl(T2, a, b))
+    }
+    Buf.ins(mut g.e, Isa.neg(b, b))
+    if op == 0x77 {
+      Buf.ins(mut g.e, Isa.srl(b, a, b))
+    } else {
+      Buf.ins(mut g.e, Isa.sll(b, a, b))
+    }
+    Buf.ins(mut g.e, Isa.or(d, T2, b))
+  } else if op == 0x98 {
+    Buf.ins(mut g.e, Isa.srli(T2, b, 31))
+    Buf.ins(mut g.e, Isa.slli(T2, T2, 31))
+    Buf.ins(mut g.e, Isa.slli(b, a, 1))
+    Buf.ins(mut g.e, Isa.srli(b, b, 1))
+    Buf.ins(mut g.e, Isa.or(d, b, T2))
+  } else {
+    let why = hex2(op)
+    Cg.fail(mut g, why)
+    return
+  }
+  g.h -= 1
+  St.put(mut g, g.h - 1, d)
+}

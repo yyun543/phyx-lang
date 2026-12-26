@@ -1,0 +1,88 @@
+/*
+ * State：x86-64 的栈槽、帧和局部变量的取放（状态 G 本身在 codegen/State）。
+ * 返回地址由 call 压在帧之上，翻译器不存它；其余字都是 4 个字节。没有运行库例程（clz、ctz、popcnt、取整、转换都是硬件指令）。
+ * 帧内偏移一律用 32 位位移，所以不需要“偏移放不下就先装进临时寄存器”那套处理。
+ */
+use Cg = codegen/State
+use Buf = codegen/Buf
+use Emit = x64/Emit
+use Isa = x64/Isa
+use Frame = x64/Frame
+
+// 镜像里偏移 off 处的绝对地址放进 rd：rip 相对的 lea，镜像装在哪里都对。
+// 平坦镜像的 off 是相对装载地址 base 的布局数字；位置无关（macOS）的 off 已经从镜像起点（含 Mach-O 头）算起
+pub fn laAbs(mut g: Cg.G, rd: i32, base: i32, off: i32) {
+  if g.pic {
+    Buf.laAt(mut g.e, rd, off, base)
+  } else {
+    Buf.laAt(mut g.e, rd, base + off, base)
+  }
+}
+
+// ---------------------------------------------------------------- 栈帧
+
+// 帧里 off 处的一个字
+pub fn frameLw(mut g: Cg.G, rd: i32, off: i32) {
+  Emit.ins(mut g.e, Isa.ldr32(rd, Isa.RSP, -1, 1, off))
+}
+
+pub fn frameSw(mut g: Cg.G, rs: i32, off: i32) {
+  Emit.ins(mut g.e, Isa.str32(rs, Isa.RSP, -1, 1, off))
+}
+
+// rsp += n（n 可以是负的）
+pub fn addSp(mut g: Cg.G, n: i32) {
+  if n < 0 {
+    Emit.ins(mut g.e, Isa.sub64I(Isa.RSP, 0 - n))
+  } else {
+    Emit.ins(mut g.e, Isa.add64I(Isa.RSP, n))
+  }
+}
+
+// 读栈槽 i：在寄存器里就直接用，否则装进 scratch
+pub fn get(mut g: Cg.G, i: i32, scratch: i32) i32 {
+  if i < Frame.N_SLOT_REGS { return Frame.slotReg(i) }
+  frameLw(mut g, scratch, Cg.slotOff(mut g, i))
+  return scratch
+}
+
+// 写栈槽 i 时先算到哪个寄存器
+pub fn dest(i: i32, scratch: i32) i32 {
+  if i < Frame.N_SLOT_REGS { return Frame.slotReg(i) }
+  return scratch
+}
+
+// 把 reg 的值放进栈槽 i
+pub fn put(mut g: Cg.G, i: i32, reg: i32) {
+  if i >= Frame.N_SLOT_REGS {
+    frameSw(mut g, reg, Cg.slotOff(mut g, i))
+  } else if reg != Frame.slotReg(i) {
+    Emit.ins(mut g.e, Isa.movRR(Frame.slotReg(i), reg))
+  }
+}
+
+pub fn move(mut g: Cg.G, from: i32, to: i32) {
+  if from == to { return }
+  if to < Frame.N_SLOT_REGS {
+    if from < Frame.N_SLOT_REGS {
+      Emit.ins(mut g.e, Isa.movRR(Frame.slotReg(to), Frame.slotReg(from)))
+    } else {
+      frameLw(mut g, Frame.slotReg(to), Cg.slotOff(mut g, from))
+    }
+  } else {
+    let r = get(mut g, from, Frame.T0)
+    put(mut g, to, r)
+  }
+}
+
+// ---------------------------------------------------------------- 局部变量
+
+// 局部变量 j 的寄存器；放在栈帧里的返回 -1
+pub fn localReg(j: i32) i32 {
+  if j < Frame.N_LOCAL_REGS { return Frame.localReg(j) }
+  return -1
+}
+
+pub fn localOff(mut g: Cg.G, j: i32) i32 {
+  return g.localMem + 4 * (j - Frame.N_LOCAL_REGS)
+}

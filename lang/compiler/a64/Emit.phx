@@ -1,0 +1,154 @@
+/*
+ * Emit：AArch64 的机器码渲染和这个处理器自己的分支条目（标号、行号、数据字、镜像结构在 codegen/Buf）。
+ *
+ *   Emit.cbnz(mut g.e, 0, top)                   // 比较分支；b.cond 与 cbz/cbnz 的范围是 ±1 MiB
+ *   Emit.b(mut g.e, top)  Emit.call(mut g.e, f)  // b、bl：±128 MiB
+ *   let image = Emit.render(mut e, base)         // 解析标号，编码成字节；image.lineAddr/lineVal 记下“地址 → 源码行”
+ *
+ * 不做分支松弛：b 和 bl 的范围是 ±128 MiB，翻译器里的条件分支都在一个函数内部（函数远小于 1 MiB），
+ * 所以每个条目的大小在发射时就定了，布局一遍算完。超出范围时 image.err 给出偏移量。
+ */
+use Isa = a64/Isa
+use Buf = codegen/Buf
+use Bytes = std/Bytes
+
+const K_BC: i32 = Buf.ISA_KIND
+const K_CB: i32 = Buf.ISA_KIND + 1
+const K_B: i32 = Buf.ISA_KIND + 2
+const K_CALL: i32 = Buf.ISA_KIND + 3
+
+// 条件分支（b.cond、cbz、cbnz）的最大偏移：19 位字偏移，±1 MiB
+const NEAR: i32 = 1048572
+
+// b.cond label（前面要有一条设标志的指令）
+pub fn bc(mut e: Buf.E, cond: i32, label: i32) {
+  Buf.add(mut e, K_BC, cond, label, 0, 0)
+}
+
+// cbz / cbnz wt, label
+pub fn cbz(mut e: Buf.E, rt: i32, label: i32) {
+  Buf.add(mut e, K_CB, rt, label, 0, 0)
+}
+
+pub fn cbnz(mut e: Buf.E, rt: i32, label: i32) {
+  Buf.add(mut e, K_CB, rt, label, 1, 0)
+}
+
+pub fn b(mut e: Buf.E, label: i32) {
+  Buf.add(mut e, K_B, label, 0, 0, 0)
+}
+
+pub fn call(mut e: Buf.E, label: i32) {
+  Buf.add(mut e, K_CALL, label, 0, 0, 0)
+}
+
+// ---------------------------------------------------------------- 常量
+
+// mov wd, #v 要几条指令：高 16 位或低 16 位是 0 一条；高 16 位全 1 或低 16 位全 1 用 movn 一条；其余两条
+fn liCount(v: i32) i32 {
+  let u = u32(v)
+  let hi = i32(u >> 16)
+  let lo = i32(u & 0xffff)
+  if hi == 0 || lo == 0 || hi == 0xffff || lo == 0xffff { return 1 }
+  return 2
+}
+
+fn putLi(mut out: [*]u8, rd: i32, v: i32) {
+  let u = u32(v)
+  let hi = i32(u >> 16)
+  let lo = i32(u & 0xffff)
+  if hi == 0 {
+    Buf.put4(mut out, Isa.movz(rd, lo, 0))
+  } else if lo == 0 {
+    Buf.put4(mut out, Isa.movz(rd, hi, 1))
+  } else if hi == 0xffff {
+    Buf.put4(mut out, Isa.movn(rd, (0 - 1 - lo) & 0xffff, 0))
+  } else if lo == 0xffff {
+    Buf.put4(mut out, Isa.movn(rd, (0 - 1 - hi) & 0xffff, 1))
+  } else {
+    Buf.put4(mut out, Isa.movz(rd, lo, 0))
+    Buf.put4(mut out, Isa.movk(rd, hi, 1))
+  }
+}
+
+// ---------------------------------------------------------------- 渲染
+
+fn sizeOf(mut e: Buf.E, i: i32, pc: i32) i32 {
+  if e.kind[i] == Buf.K_LI { return 4 * liCount(e.b[i]) }
+  let n = Buf.sizeOf(mut e, i, pc)
+  if n >= 0 { return n }
+  return 4
+}
+
+// 每个条目的偏移（相对 0）和每个标号的偏移。at 有 n+1 项
+fn layout(mut e: Buf.E, mut at: [*]i32, mut pos: [*]i32) {
+  var pc = 0
+  for i in 0..len(e.kind) {
+    at[i] = pc
+    Buf.defineLabel(mut e, i, pc, mut pos)
+    pc += sizeOf(mut e, i, pc)
+  }
+  at[len(e.kind)] = pc
+}
+
+// 解析标号、编码。base 是镜像装入的地址（绝对地址 = base + 偏移）。
+pub fn render(mut e: Buf.E, base: i32) Buf.Image {
+  let n = len(e.kind)
+  var at = Buf.newAt(mut e)
+  var pos = Buf.newPos(mut e)
+  layout(mut e, mut at, mut pos)
+  var img = Buf.newImage(pos, base)
+  var curLine = 0
+  for i in 0..n {
+    let pc = base + at[i]
+    let k = e.kind[i]
+    if k == Buf.K_LOC {
+      curLine = e.a[i]
+    } else if k == Buf.K_INS {
+      Buf.note(mut img, pc, curLine)
+      Buf.put4(mut img.bytes, e.a[i])
+    } else if k == Buf.K_LI {
+      Buf.note(mut img, pc, curLine)
+      putLi(mut img.bytes, e.a[i], e.b[i])
+    } else if k == Buf.K_LA {
+      Buf.note(mut img, pc, curLine)
+      let target = base + pos[e.b[i]]
+      // 地址可能在 2 GiB 以上（i32 里是负数），页号要用逻辑右移
+      let pages = i32(u32(target) >> 12) - i32(u32(pc) >> 12)
+      Buf.put4(mut img.bytes, Isa.adrp(e.a[i], pages))
+      Buf.put4(mut img.bytes, Isa.addiX(e.a[i], e.a[i], target & 0xfff))
+    } else if k == K_BC || k == K_CB {
+      Buf.note(mut img, pc, curLine)
+      let off = base + pos[e.b[i]] - pc
+      if off < 0 - NEAR - 4 || off > NEAR { Buf.fail(mut img, "branch is out of range: ", off) }
+      if k == K_BC {
+        Buf.put4(mut img.bytes, Isa.bcond(off, e.a[i]))
+      } else if e.c[i] == 0 {
+        Buf.put4(mut img.bytes, Isa.cbz(e.a[i], off))
+      } else {
+        Buf.put4(mut img.bytes, Isa.cbnz(e.a[i], off))
+      }
+    } else if k == K_B || k == K_CALL {
+      Buf.note(mut img, pc, curLine)
+      let off = base + pos[e.a[i]] - pc
+      if off < -134217728 || off > 134217724 { Buf.fail(mut img, "jump is out of range: ", off) }
+      if k == K_B {
+        Buf.put4(mut img.bytes, Isa.b(off))
+      } else {
+        Buf.put4(mut img.bytes, Isa.bl(off))
+      }
+    } else {
+      let done = Buf.renderData(mut img, mut e, i, at, pos, base)
+    }
+  }
+  return img
+}
+
+// 位置无关的片段（只含 ins/li/bc/cbz/cbnz/b 和标号，不含 la/wordLabel）直接取成机器字，给导入函数体用
+pub fn code(mut e: Buf.E) [*]i32 {
+  let img = render(mut e, 0)
+  var w: [*]i32 = []
+  var pos = 0
+  while pos < len(img.bytes) { vec.push(mut w, Bytes.read32(img.bytes, mut pos)) }
+  return w
+}

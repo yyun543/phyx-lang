@@ -1,0 +1,88 @@
+/*
+ * Diag：编译器各阶段共用的错误类型和 Result（设计方案 16.12：没有异常，用 Result + try）。
+ *
+ * 每个会出错的函数返回 R.R：Ok 带一个 i32（节点号、模块号，没有结果就写 Ok(0)），Err 带一组诊断。
+ * 调用者用 `let x = try f(...)` 取出结果，出错时原样返回同一组错误。
+ *
+ *   use Diag = base/Diag
+ *   use R = base/R                              // Diag 里实例化出来的 Result(i32, Errs)
+ *   fn f(...) R.R {
+ *     ...
+ *     return Diag.fail(file, line, "expected ';'")
+ *   }
+ *
+ * file 是文件名的符号（Strs），line 从 1 开始；msg 是完整的报错信息（含改法，与参考实现逐字相同）。
+ * 一组诊断对应 参考实现的 PhyxErrors：每个文件的语法错误各一条，类型检查时每个函数体一条。
+ * 只有一条时就是一条（参考实现 抛的是那个 PhyxError 本身，输出格式一样：文件:行: 信息）。
+ */
+use R = std/Result(i32, Errs)
+use Strs = base/Strs
+use Text = std/Text
+use Json = std/Json
+
+pub struct Err { file: i32, line: i32, msg: [*]u8 }
+pub struct Errs { list: [*]Err }
+
+pub fn fail(file: i32, line: i32, msg: []u8) R.R {
+  var list: [*]Err = []
+  vec.push(mut list, Err{file: file, line: line, msg: vec.copy(msg)})
+  return R.R.Err(Errs{list: move list})
+}
+
+pub fn ok(value: i32) R.R {
+  return R.R.Ok(value)
+}
+
+// 把一组错误里的每一条追加到 into（检查器逐个函数收集错误时用）
+pub fn collect(mut into: [*]Err, mut errs: Errs) {
+  while len(errs.list) > 0 {
+    var e = vec.pop(mut errs.list)
+    vec.push(mut into, move e)
+  }
+}
+
+// 每条一行：`文件:行: 信息`，没有位置的只有信息；和 phx check 的输出相同
+pub fn show(mut s: Strs.Strs, mut errs: Errs) [*]u8 {
+  var text: [*]u8 = []
+  for i in 0..len(errs.list) {
+    if i > 0 { vec.push(mut text, '\n') }
+    if errs.list[i].file >= 0 {
+      Strs.append(mut s, errs.list[i].file, mut text)
+      Text.append(mut text, ":")
+      let line = Text.fromInt(errs.list[i].line)
+      Text.append(mut text, line)
+      Text.append(mut text, ": ")
+    }
+    Text.append(mut text, errs.list[i].msg)
+  }
+  return text
+}
+
+// JSON 数组，每条 {"file":…,"line":…,"message":…}；没有位置的 file 和 line 写 null（phx check --json）
+pub fn json(mut s: Strs.Strs, mut errs: Errs) [*]u8 {
+  var out: [*]u8 = []
+  vec.push(mut out, '[')
+  for i in 0..len(errs.list) {
+    if i > 0 { vec.push(mut out, ',') }
+    Text.append(mut out, "{\"file\":")
+    if errs.list[i].file >= 0 {
+      var name: [*]u8 = []
+      Strs.append(mut s, errs.list[i].file, mut name)
+      Json.quote(mut out, name)
+    } else {
+      Text.append(mut out, "null")
+    }
+    Text.append(mut out, ",\"line\":")
+    if errs.list[i].file >= 0 {
+      let line = Text.fromInt(errs.list[i].line)
+      Text.append(mut out, line)
+    } else {
+      Text.append(mut out, "null")
+    }
+    Text.append(mut out, ",\"message\":")
+    Json.quote(mut out, errs.list[i].msg)
+    vec.push(mut out, '}')
+  }
+  vec.push(mut out, ']')
+  return out
+}

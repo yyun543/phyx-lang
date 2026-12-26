@@ -1,0 +1,189 @@
+/*
+ * Runtime：clz/ctz/popcnt 和 f32→i32 转换的 RV32I 实现（对应 toRv32.ts 的 RUNTIME 和 truncRoutine）。
+ *
+ * 参数和结果在 t0，只用 t1、t2，所以调用者不必保存栈槽寄存器。f32→i32 不舍入，只移位：
+ * 尾数连同隐含的 1 左移 8 位放进 t0，再右移 158 − exp 位；t1 的低 5 位是移位数，第 31 位存符号（srl 只看低 5 位）。
+ * 陷阱直接跳到公共的 __trap_K（label 来自 State.G.trapLab）。
+ */
+use Emit = rv32/Emit
+use Buf = codegen/Buf
+use Trap = wasm/Trap
+use St = backend/State
+use Cg = codegen/State
+use Isa = rv32/Isa
+
+const T0: i32 = Isa.T0
+const T1: i32 = Isa.T1
+const T2: i32 = Isa.T2
+
+// 0xcf000000 当 i32 看（-2^31 的 f32 位型）
+const F32_MIN_INT: i32 = -822083584
+
+// clz（leading）和 ctz 同一套二分：每轮看一端的 n 位是否全零，是就累加 n 并把另一端移过来；输入 0 得 32
+fn scan(mut g: Cg.G, e: i32, leading: bool) {
+  let zero = Buf.newLabel(mut g.e)
+  Buf.place(mut g.e, e)
+  Emit.beqz(mut g.e, T0, zero)
+  Buf.li(mut g.e, T1, 0)
+  var n = 16
+  while n >= 2 {
+    let next = Buf.newLabel(mut g.e)
+    if leading {
+      Buf.ins(mut g.e, Isa.srli(T2, T0, 32 - n))
+    } else {
+      Buf.ins(mut g.e, Isa.slli(T2, T0, 32 - n))
+    }
+    Emit.bnez(mut g.e, T2, next)
+    Buf.ins(mut g.e, Isa.addi(T1, T1, n))
+    if leading {
+      Buf.ins(mut g.e, Isa.slli(T0, T0, n))
+    } else {
+      Buf.ins(mut g.e, Isa.srli(T0, T0, n))
+    }
+    Buf.place(mut g.e, next)
+    n = n / 2
+  }
+  let one = Buf.newLabel(mut g.e)
+  if leading {
+    Buf.ins(mut g.e, Isa.srli(T2, T0, 31))
+  } else {
+    Buf.ins(mut g.e, Isa.andi(T2, T0, 1))
+  }
+  Emit.bnez(mut g.e, T2, one)
+  Buf.ins(mut g.e, Isa.addi(T1, T1, 1))
+  Buf.place(mut g.e, one)
+  Buf.ins(mut g.e, Isa.mv(T0, T1))
+  Buf.ins(mut g.e, Isa.ret())
+  Buf.place(mut g.e, zero)
+  Buf.li(mut g.e, T0, 32)
+  Buf.ins(mut g.e, Isa.ret())
+}
+
+fn popcnt(mut g: Cg.G) {
+  Buf.place(mut g.e, g.rtLab[St.RT_POPCNT])
+  Buf.ins(mut g.e, Isa.srli(T1, T0, 1))
+  Buf.li(mut g.e, T2, 0x55555555)
+  Buf.ins(mut g.e, Isa.and(T1, T1, T2))
+  Buf.ins(mut g.e, Isa.sub(T0, T0, T1))
+  Buf.li(mut g.e, T2, 0x33333333)
+  Buf.ins(mut g.e, Isa.srli(T1, T0, 2))
+  Buf.ins(mut g.e, Isa.and(T1, T1, T2))
+  Buf.ins(mut g.e, Isa.and(T0, T0, T2))
+  Buf.ins(mut g.e, Isa.add(T0, T0, T1))
+  Buf.ins(mut g.e, Isa.srli(T1, T0, 4))
+  Buf.ins(mut g.e, Isa.add(T0, T0, T1))
+  Buf.li(mut g.e, T2, 0x0f0f0f0f)
+  Buf.ins(mut g.e, Isa.and(T0, T0, T2))
+  Buf.li(mut g.e, T2, 0x01010101)
+  Buf.ins(mut g.e, Isa.mul(T0, T0, T2))
+  Buf.ins(mut g.e, Isa.srli(T0, T0, 24))
+  Buf.ins(mut g.e, Isa.ret())
+}
+
+// 溢出：饱和版给极值并返回，陷阱版跳到 integer overflow 的公共陷阱
+fn over(mut g: Cg.G, unsigned: bool, sat: bool, neg: bool) {
+  if !sat {
+    Emit.j(mut g.e, g.trapLab[Trap.OVERFLOW])
+    return
+  }
+  if unsigned {
+    if neg {
+      Buf.li(mut g.e, T0, 0)
+    } else {
+      Buf.li(mut g.e, T0, -1)
+    }
+  } else {
+    if neg {
+      Buf.li(mut g.e, T0, 0 - 2147483647 - 1)
+    } else {
+      Buf.li(mut g.e, T0, 2147483647)
+    }
+  }
+  Buf.ins(mut g.e, Isa.ret())
+}
+
+fn trunc(mut g: Cg.G, which: i32, unsigned: bool, sat: bool) {
+  let num = Buf.newLabel(mut g.e)
+  let zero = Buf.newLabel(mut g.e)
+  let big = Buf.newLabel(mut g.e)
+  let neg = Buf.newLabel(mut g.e)
+  let min = Buf.newLabel(mut g.e)
+  let done = Buf.newLabel(mut g.e)
+  var top = 158
+  if unsigned { top = 159 }
+  Buf.place(mut g.e, g.rtLab[which])
+  Buf.ins(mut g.e, Isa.srli(T1, T0, 23))
+  Buf.ins(mut g.e, Isa.andi(T1, T1, 255))
+  Buf.li(mut g.e, T2, 255)
+  Emit.bne(mut g.e, T1, T2, num)
+  Buf.ins(mut g.e, Isa.slli(T2, T0, 9))
+  Emit.beqz(mut g.e, T2, big)
+  if sat {
+    Buf.li(mut g.e, T0, 0)
+    Buf.ins(mut g.e, Isa.ret())
+  } else {
+    Emit.j(mut g.e, g.trapLab[Trap.CONVERSION])
+  }
+  Buf.place(mut g.e, num)
+  Buf.li(mut g.e, T2, 127)
+  Emit.blt(mut g.e, T1, T2, zero)
+  if unsigned { Emit.bltz(mut g.e, T0, neg) }
+  Buf.li(mut g.e, T2, top)
+  Emit.bge(mut g.e, T1, T2, big)
+  Buf.li(mut g.e, T2, 158)
+  Buf.ins(mut g.e, Isa.sub(T1, T2, T1))
+  if !unsigned {
+    Buf.ins(mut g.e, Isa.srli(T2, T0, 31))
+    Buf.ins(mut g.e, Isa.slli(T2, T2, 31))
+    Buf.ins(mut g.e, Isa.or(T1, T1, T2))
+  }
+  Buf.ins(mut g.e, Isa.slli(T0, T0, 8))
+  Buf.ins(mut g.e, Isa.lui(T2, 0x80000))
+  Buf.ins(mut g.e, Isa.or(T0, T0, T2))
+  Buf.ins(mut g.e, Isa.srl(T0, T0, T1))
+  if !unsigned {
+    Emit.bgez(mut g.e, T1, done)
+    Buf.ins(mut g.e, Isa.neg(T0, T0))
+    Buf.place(mut g.e, done)
+  }
+  Buf.ins(mut g.e, Isa.ret())
+  Buf.place(mut g.e, zero)
+  Buf.li(mut g.e, T0, 0)
+  Buf.ins(mut g.e, Isa.ret())
+  Buf.place(mut g.e, big)
+  if unsigned {
+    Emit.bltz(mut g.e, T0, neg)
+    over(mut g, unsigned, sat, false)
+    Buf.place(mut g.e, neg)
+    over(mut g, unsigned, sat, true)
+  } else {
+    Buf.li(mut g.e, T2, F32_MIN_INT)
+    Emit.beq(mut g.e, T0, T2, min)
+    Emit.bltz(mut g.e, T0, neg)
+    over(mut g, unsigned, sat, false)
+    Buf.place(mut g.e, neg)
+    over(mut g, unsigned, sat, true)
+    Buf.place(mut g.e, min)
+    Buf.ins(mut g.e, Isa.lui(T0, 0x80000))
+    Buf.ins(mut g.e, Isa.ret())
+  }
+}
+
+// 例程编号 which（St.RT_*）的代码
+pub fn emit(mut g: Cg.G, which: i32) {
+  if which == St.RT_CLZ {
+    scan(mut g, g.rtLab[which], true)
+  } else if which == St.RT_CTZ {
+    scan(mut g, g.rtLab[which], false)
+  } else if which == St.RT_POPCNT {
+    popcnt(mut g)
+  } else if which == St.RT_SAT_S {
+    trunc(mut g, which, false, true)
+  } else if which == St.RT_SAT_U {
+    trunc(mut g, which, true, true)
+  } else if which == St.RT_TRUNC_S {
+    trunc(mut g, which, false, false)
+  } else {
+    trunc(mut g, which, true, false)
+  }
+}

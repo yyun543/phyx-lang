@@ -1,0 +1,17 @@
+/*
+ * Abi：RV64 目标的内存布局约定。平坦镜像的相对布局和 AArch64 完全一样（base/Layout），这里只加 RV64 自己的装载地址。
+ *
+ * QEMU `virt`（riscv64）的 RAM 从 0x80000000 起，-bios none 时第一条指令在那里。Linux 用户态用 base/Layout 的 LINUX_BASE。
+ * 注意 0x80000000 以上的地址放进 i32 是负数：RV64 的寄存器里 Wasm 的 i32 是符号扩展的，而地址要零扩展，
+ * 所以镜像里的绝对地址一律用 pc 相对的 auipc 取（rv64/State.laAbs），不用 li。
+ */
+use Layout = base/Layout
+
+pub const STACK_TOP: i32 = Layout.STACK_TOP
+pub const HOST_PAGE: i32 = Layout.HOST_PAGE
+pub const ARGS: i32 = Layout.ARGS
+pub const MEM_BASE: i32 = Layout.MEM_BASE
+pub const PAGE: i32 = Layout.PAGE
+pub const LINUX_BASE: i32 = Layout.LINUX_BASE
+pub const HOST_BELOW_MEM: i32 = Layout.HOST_BELOW_MEM
+pub const RAM_BASE: i32 = 0x80000000

@@ -1,0 +1,28 @@
+/*
+ * Multiboot：把一个平坦镜像交给 QEMU（`-kernel`）或任何 Multiboot 引导程序的容器头。与处理器无关（头里只有数字）。
+ *
+ *   let h = Multiboot.header(base, entryOff)     // 8 个 32 位字，放在镜像的最前面
+ *
+ * 用的是 a.out 变体（flags 第 16 位）：头里直接给装载地址，所以镜像不需要 ELF。引导程序把整个文件装在 base，
+ * 然后在 32 位保护模式（分页关、中断关、eax = 0x2badb002）跳到 base + entryOff。头必须在文件的前 8 KiB 里、4 字节对齐；
+ * 这里放在偏移 0，入口桩紧随其后（entryOff = 32）。
+ */
+
+pub const MAGIC: i32 = 0x1badb002
+// bit 16：地址字段有效（a.out 变体）
+pub const FLAGS: i32 = 0x10000
+pub const HEADER_BYTES: i32 = 32
+
+pub fn header(base: i32, entryOff: i32) [*]i32 {
+  var h: [*]i32 = []
+  vec.push(mut h, MAGIC)
+  vec.push(mut h, FLAGS)
+  vec.push(mut h, 0 - (MAGIC + FLAGS))
+  // header_addr、load_addr：头和文件起点都在 base；load_end_addr = 0 表示装到文件末尾；bss_end_addr = 0 表示没有 bss
+  vec.push(mut h, base)
+  vec.push(mut h, base)
+  vec.push(mut h, 0)
+  vec.push(mut h, 0)
+  vec.push(mut h, base + entryOff)
+  return h
+}

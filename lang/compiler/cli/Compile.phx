@@ -1,0 +1,41 @@
+/*
+ * Compile：把一个打开的项目编成 .wasm（phx check / build / run / test / prof 共用）。
+ * 选项来自清单：stackBytes 和 maxPages。失败时 text 是每条一行的诊断（文件:行: 信息），json 是同样内容的 JSON 数组。
+ */
+use Diag = base/Diag
+use R = base/R
+use State = sema/State
+use Pipeline = driver/Pipeline
+use Project = cli/Project
+
+// st：编完之后的状态；检查通过时 st.tir / st.tys / st.strs 就是参考解释器（ref/）要的程序，导出函数表也从这里查
+pub struct Built { ok: bool, wasm: [*]u8, text: [*]u8, json: [*]u8, st: State.State }
+
+// tests：连 test 块一起编；lines：带 phyx.lines 行号段（陷阱位置要用）
+pub fn compile(mut p: Project.Project, tests: bool, lines: bool) Built {
+  var opts = State.newOpts()
+  opts.tests = tests
+  opts.lines = lines
+  if p.manifest.stackBytes != 0 {
+    opts.hasStack = true
+    opts.stackBytes = p.manifest.stackBytes
+  }
+  if p.manifest.maxPages != 0 {
+    opts.hasMaxPages = true
+    opts.maxPages = p.manifest.maxPages
+  }
+  var st = State.new(opts)
+  var out: [*]u8 = []
+  let r = Pipeline.compile(mut st, mut p.files, mut out)
+  match move r {
+    R.R.Ok(v) => {
+      return Built{ok: true, wasm: move out, text: [], json: [], st: move st}
+    }
+    R.R.Err(list) => {
+      var errs = move list
+      var text = Diag.show(mut st.strs, mut errs)
+      var json = Diag.json(mut st.strs, mut errs)
+      return Built{ok: false, wasm: [], text: move text, json: move json, st: move st}
+    }
+  }
+}

@@ -1,0 +1,65 @@
+/*
+ * Os：AArch64 目标的运行环境分派。翻译器（a64/Translate）和 cli 只认这里，不认具体环境：
+ *
+ *   Env.BARE   没有操作系统：QEMU `virt` 上的裸机，宿主调用走 semihosting（a64/Bare）
+ *   Env.LINUX  Linux 用户态的静态 ELF，宿主调用走系统调用（a64/Linux）
+ *   Env.MACOS  macOS 用户态的 Mach-O，宿主调用经 libSystem（a64/Mac）；位置无关，可写区另放（见 a64/Abi）
+ *
+ * 一个环境决定四件事：镜像装在哪（base）、_start 开头怎么准备机器（prologue）、怎么结束进程（exit）、
+ * 以及 sys/Sys 四个 extern fn 的函数体（body：其中只有 call 随环境不同，另外三个在 a64/Sysimp）。
+ * 新增一个环境只加一个模块和这里的一个分支；翻译器只在“位置无关”这一点上区分（G.pic）。
+ */
+use St = a64/State
+use Cg = codegen/State
+use Abi = a64/Abi
+use Sysimp = a64/Sysimp
+use SysFns = base/SysFns
+use Bare = a64/Bare
+use Linux = a64/Linux
+use Mac = a64/Mac
+use Env = base/Env
+
+pub fn base(os: i32) i32 {
+  if os == Env.MACOS { return Abi.MAC_HEADER }
+  if os == Env.LINUX { return Abi.LINUX_BASE }
+  return Abi.RAM_BASE
+}
+
+pub fn prologue(mut g: Cg.G, os: i32, base: i32, sh: i32) {
+  if os == Env.MACOS {
+    Mac.prologue(mut g, base, sh)
+  } else if os == Env.LINUX {
+    Linux.prologue(mut g, base, sh)
+  } else {
+    Bare.prologue(mut g, base, sh)
+  }
+}
+
+pub fn exit(mut g: Cg.G, os: i32, code: i32, extra: i32) {
+  if os == Env.MACOS {
+    Mac.exit(mut g, code, extra)
+  } else if os == Env.LINUX {
+    Linux.exit(mut g, code, extra)
+  } else {
+    Bare.exit(mut g, code, extra)
+  }
+}
+
+// 第 k 个 Sys 函数（SysFns.CALL 等）的函数体
+pub fn body(os: i32, k: i32) [*]i32 {
+  if k != SysFns.CALL { return Sysimp.body(k, os) }
+  if os == Env.MACOS { return Mac.call() }
+  if os == Env.LINUX { return Linux.call() }
+  return Bare.call()
+}
+
+// 栈顶、入口参数、宿主页的位置（相对镜像起点，不含 shift）：macOS 的可写区另放，见 Abi
+pub fn stackTop(os: i32) i32 {
+  if os == Env.MACOS { return Abi.MAC_STACK_TOP }
+  return Abi.STACK_TOP
+}
+
+pub fn args(os: i32) i32 {
+  if os == Env.MACOS { return Abi.MAC_ARGS }
+  return Abi.ARGS
+}

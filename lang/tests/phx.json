@@ -1,0 +1,5 @@
+{
+  "stackBytes": 262144,
+  "maxPages": 256,
+  "note": "Phyx-native conformance tests. Run with: phx test lang/tests"
+}

@@ -1,0 +1,277 @@
+/*
+ * Exec：参考解释器的语句执行。
+ *
+ * 提前离开一串语句（break、continue、return）用 Vm.ctl 记：执行完一条语句看一眼 v.ctl，非零就不再往下走；
+ * 循环负责消化 break 和 continue，调用负责消化 return。陷阱同理看 v.trap。
+ * 每条语句开始时记下行号（陷阱的位置要用），结束时把栈顶退回开始时的位置（语句里的临时值不会越积越多）。
+ */
+use Vm = ref/Vm
+use Tir = ir/Tir
+use T = ir/Tys
+use L = ir/Layout
+use Interp = wasm/Interp
+use Trap = wasm/Trap
+use Eval = ref/Eval
+
+fn mark(mut v: Vm.Vm, line: i32) {
+  v.lineStack[v.depth - 1] = line
+}
+
+fn tick(mut v: Vm.Vm) bool {
+  v.steps += 1
+  if v.steps > v.maxSteps {
+    Vm.fail(mut v, Vm.TRAP_STEPS)
+    return false
+  }
+  return true
+}
+
+pub fn execList(mut v: Vm.Vm, mut p: Tir.Tir, mut t: T.Tys, start: i32, n: i32) {
+  for i in 0..n {
+    if v.trap != 0 || v.ctl != 0 { return }
+    execStmt(mut v, mut p, mut t, p.lists[start + i])
+  }
+}
+
+// 循环体跑完一遍之后：返回 false 表示要离开循环
+fn afterBody(mut v: Vm.Vm) bool {
+  if v.trap != 0 { return false }
+  if v.ctl == Vm.CTL_BREAK {
+    v.ctl = 0
+    return false
+  }
+  if v.ctl == Vm.CTL_CONT { v.ctl = 0 }
+  if v.ctl == Vm.CTL_RET { return false }
+  return true
+}
+
+// for x in 序列：每次把元素复制进循环变量，再跑循环体
+fn execEach(mut v: Vm.Vm, mut p: Tir.Tir, mut t: T.Tys, slot: i32, seq: i32, bs: i32, bn: i32) {
+  let vw = Eval.viewOf(mut v, mut p, mut t, seq)
+  let a = Eval.slotAddr(mut v, slot)
+  let w = Vm.sz(mut v, mut t, p.lists[p.fns[v.curFn].locals + slot])
+  var i = 0
+  while v.trap == 0 && i < vw.n {
+    Vm.copyW(mut v, a, vw.addr + i * w, w)
+    if !tick(mut v) { break }
+    execList(mut v, mut p, mut t, bs, bn)
+    if !afterBody(mut v) { break }
+    i += 1
+  }
+}
+
+// for ch in 字符串：按 UTF-8 解码出码点（非法字节得 U+FFFD），再跑循环体
+fn execChars(mut v: Vm.Vm, mut p: Tir.Tir, mut t: T.Tys, slot: i32, s: i32, bs: i32, bn: i32) {
+  let vw = Eval.viewOf(mut v, mut p, mut t, s)
+  let a = Eval.slotAddr(mut v, slot)
+  var i = 0
+  while v.trap == 0 && i < vw.n {
+    let b0 = Vm.rd(mut v, vw.addr + i) & 255
+    var cp = b0
+    var k = 1
+    if b0 >= 0xf0 && i + 3 < vw.n {
+      cp = ((b0 & 7) << 18) | ((Vm.rd(mut v, vw.addr + i + 1) & 63) << 12) | ((Vm.rd(mut v, vw.addr + i + 2) & 63) << 6) | (Vm.rd(mut v, vw.addr + i + 3) & 63)
+      k = 4
+    } else if b0 >= 0xe0 && b0 < 0xf0 && i + 2 < vw.n {
+      cp = ((b0 & 15) << 12) | ((Vm.rd(mut v, vw.addr + i + 1) & 63) << 6) | (Vm.rd(mut v, vw.addr + i + 2) & 63)
+      k = 3
+    } else if b0 >= 0xc0 && b0 < 0xe0 && i + 1 < vw.n {
+      cp = ((b0 & 31) << 6) | (Vm.rd(mut v, vw.addr + i + 1) & 63)
+      k = 2
+    } else if b0 >= 0x80 {
+      cp = 0xfffd
+    }
+    Vm.wr(mut v, a, cp)
+    if !tick(mut v) { break }
+    execList(mut v, mut p, mut t, bs, bn)
+    if !afterBody(mut v) { break }
+    i += k
+  }
+}
+
+// match 语句：按顺序试每个分支，第一个匹配的执行；都不匹配是陷阱
+fn execMatch(mut v: Vm.Vm, mut p: Tir.Tir, mut t: T.Tys, arg: i32, astart: i32, an: i32) {
+  let ty = Tir.tyOf(mut p, arg)
+  let a = Vm.bump(mut v, Vm.sz(mut v, mut t, ty))
+  Eval.evalInto(mut v, mut p, mut t, arg, a)
+  if v.trap == 0 {
+    var done = false
+    for q in 0..an {
+      if !done && v.trap == 0 {
+        let arm = p.arms[astart + q]
+        if testPat(mut v, mut p, mut t, arm.pat, a, ty) {
+          bindPat(mut v, mut p, mut t, arm.pat, a, ty)
+          execList(mut v, mut p, mut t, arm.body, arm.n)
+          done = true
+        }
+      }
+    }
+    if !done && v.trap == 0 {
+      Vm.failWith(mut v, Trap.UNREACHABLE, "no match arm matched")
+    }
+  }
+}
+
+fn execStmt(mut v: Vm.Vm, mut p: Tir.Tir, mut t: T.Tys, st: i32) {
+  let line = p.stmts[st].line
+  mark(mut v, line)
+  if !tick(mut v) { return }
+  let save = v.sp
+  match p.stmts[st].body {
+    Tir.StmtBody.Let(slot, init) => {
+      let a = Eval.slotAddr(mut v, slot)
+      Eval.evalInto(mut v, mut p, mut t, init, a)
+    }
+    Tir.StmtBody.Assign(target, value, op, w) => assign(mut v, mut p, mut t, target, value, op, w)
+    Tir.StmtBody.Expr(e) => {
+      let ty = Tir.tyOf(mut p, e)
+      if ty == T.UNIT || L.scalarLike(mut t, ty) {
+        let x = Eval.evalS(mut v, mut p, mut t, e)
+      } else {
+        let a = Vm.bump(mut v, Vm.sz(mut v, mut t, ty))
+        Eval.evalInto(mut v, mut p, mut t, e, a)
+      }
+    }
+    Tir.StmtBody.If(c, ts, tn, es, en) => {
+      let x = Eval.evalS(mut v, mut p, mut t, c)
+      if v.trap == 0 {
+        if x != 0 {
+          execList(mut v, mut p, mut t, ts, tn)
+        } else {
+          execList(mut v, mut p, mut t, es, en)
+        }
+      }
+    }
+    Tir.StmtBody.While(c, bs, bn) => {
+      while true {
+        v.sp = save
+        mark(mut v, line)
+        let x = Eval.evalS(mut v, mut p, mut t, c)
+        if v.trap != 0 || x == 0 { break }
+        if !tick(mut v) { break }
+        execList(mut v, mut p, mut t, bs, bn)
+        if !afterBody(mut v) { break }
+      }
+    }
+    Tir.StmtBody.Range(slot, lo, hi, signed, bs, bn) => {
+      var i = Eval.evalS(mut v, mut p, mut t, lo)
+      let h = Eval.evalS(mut v, mut p, mut t, hi)
+      let a = Eval.slotAddr(mut v, slot)
+      while v.trap == 0 {
+        var go = false
+        if signed { go = i < h } else { go = u32(i) < u32(h) }
+        if !go { break }
+        Vm.wr(mut v, a, i)
+        if !tick(mut v) { break }
+        execList(mut v, mut p, mut t, bs, bn)
+        if !afterBody(mut v) { break }
+        i += 1
+      }
+    }
+    Tir.StmtBody.Each(slot, seq, bs, bn) => execEach(mut v, mut p, mut t, slot, seq, bs, bn)
+    Tir.StmtBody.Chars(slot, s, bs, bn) => execChars(mut v, mut p, mut t, slot, s, bs, bn)
+    Tir.StmtBody.Match(arg, astart, an, _) => execMatch(mut v, mut p, mut t, arg, astart, an)
+    Tir.StmtBody.Return(e) => {
+      if e >= 0 {
+        let ty = Tir.tyOf(mut p, e)
+        if ty == T.UNIT {
+          let x = Eval.evalS(mut v, mut p, mut t, e)
+        } else {
+          Eval.evalInto(mut v, mut p, mut t, e, v.retAt)
+        }
+      }
+      if v.trap == 0 { v.ctl = Vm.CTL_RET }
+    }
+    Tir.StmtBody.Break => v.ctl = Vm.CTL_BREAK
+    Tir.StmtBody.Continue => v.ctl = Vm.CTL_CONT
+    Tir.StmtBody.Block(bs, bn) => execList(mut v, mut p, mut t, bs, bn)
+  }
+  v.sp = save
+}
+
+fn wrapIt(w: Tir.Wrap, r: i32) i32 {
+  match w {
+    Tir.Wrap.None => return r
+    Tir.Wrap.U8 => return r & 255
+    Tir.Wrap.U16 => return r & 65535
+    Tir.Wrap.I8 => return (r << 24) >> 24
+    Tir.Wrap.I16 => return (r << 16) >> 16
+  }
+  return r
+}
+
+// 赋值：先算左边的位置（含下标越界检查），再算右边
+fn assign(mut v: Vm.Vm, mut p: Tir.Tir, mut t: T.Tys, target: i32, value: i32, op: i32, w: Tir.Wrap) {
+  let a = Eval.addrOf(mut v, mut p, mut t, target)
+  if v.trap != 0 { return }
+  if op < 0 {
+    let ty = Tir.tyOf(mut p, target)
+    let size = Vm.sz(mut v, mut t, ty)
+    let tmp = Vm.bump(mut v, size)
+    Eval.evalInto(mut v, mut p, mut t, value, tmp)
+    if v.trap == 0 { Vm.copyW(mut v, a, tmp, size) }
+    return
+  }
+  let x = Eval.evalS(mut v, mut p, mut t, value)
+  if v.trap != 0 { return }
+  let r = Interp.evalOp(mut v.ni, op, Vm.rd(mut v, a), x)
+  if v.ni.trapKind != 0 {
+    let k = v.ni.trapKind
+    v.ni.trapKind = 0
+    Vm.fail(mut v, k)
+    return
+  }
+  Vm.wr(mut v, a, wrapIt(w, r))
+}
+
+// ---------------------------------------------------------------- 模式
+
+// addr 是被匹配的值（ty 类型）所在的地址；标量是一个字
+fn testPat(mut v: Vm.Vm, mut p: Tir.Tir, mut t: T.Tys, pat: i32, addr: i32, ty: i32) bool {
+  match p.pats[pat] {
+    Tir.Pat.Wild => return true
+    Tir.Pat.Bind(slot) => return true
+    Tir.Pat.Eq(bits) => return Vm.rd(mut v, addr) == bits
+    Tir.Pat.Range(lo, hi, signed) => {
+      let x = Vm.rd(mut v, addr)
+      if signed { return x >= lo && x <= hi }
+      return u32(x) >= u32(lo) && u32(x) <= u32(hi)
+    }
+    Tir.Pat.Or(start, n) => {
+      for i in 0..n {
+        if testPat(mut v, mut p, mut t, p.lists[start + i], addr, ty) { return true }
+      }
+      return false
+    }
+    Tir.Pat.Variant(tag, start, n) => {
+      if Vm.rd(mut v, addr) != tag { return false }
+      if L.scalarLike(mut t, ty) { return true }
+      for i in 0..n {
+        let f = T.variantFieldTy(mut t, ty, tag, i)
+        let off = Vm.payloadW(mut v, mut t, ty, tag, i)
+        if !testPat(mut v, mut p, mut t, p.lists[start + i], addr + off, f) { return false }
+      }
+      return true
+    }
+  }
+  return false
+}
+
+fn bindPat(mut v: Vm.Vm, mut p: Tir.Tir, mut t: T.Tys, pat: i32, addr: i32, ty: i32) {
+  match p.pats[pat] {
+    Tir.Pat.Bind(slot) => {
+      let size = Vm.sz(mut v, mut t, ty)
+      Vm.copyW(mut v, Eval.slotAddr(mut v, slot), addr, size)
+    }
+    Tir.Pat.Variant(tag, start, n) => {
+      if !L.scalarLike(mut t, ty) {
+        for i in 0..n {
+          let f = T.variantFieldTy(mut t, ty, tag, i)
+          let off = Vm.payloadW(mut v, mut t, ty, tag, i)
+          bindPat(mut v, mut p, mut t, p.lists[start + i], addr + off, f)
+        }
+      }
+    }
+    _ => {}
+  }
+}

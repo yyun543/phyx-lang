@@ -1,0 +1,12 @@
+struct Point { x: i32, y: i32 }
+
+fn bump(mut a: i32, mut b: i32) {
+  a += 1
+  b += 1
+}
+
+pub fn main() i32 {
+  var p = Point{x: 1, y: 2}
+  bump(mut p.x, mut p.x)
+  return p.x
+}

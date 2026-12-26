@@ -1,0 +1,27 @@
+/*
+ * phx lock [目录]：把 deps 里每个目录的哈希写回 phx.json，并逐行打印 `目录 哈希`。
+ */
+use Sys = sys/Sys
+use Args = cli/Args
+use Project = cli/Project
+use Report = cli/Report
+use Manifest = tool/Manifest
+use Common = cli/Common
+
+pub fn run(mut a: Args.Args) i32 {
+  // 哈希过期正是 lock 要修的，所以打开时不核对
+  var p = Common.open(mut a, false)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  var r = Manifest.relock(p.manifestText, mut p.files)
+  if len(r.err) > 0 {
+    if r.manifest {
+      Sys.errLine(r.err)
+      return Report.PROBLEM
+    }
+    return Report.usage(r.err)
+  }
+  let path = Sys.join(p.root, "phx.json")
+  if Sys.writeFile(path, r.text) < 0 { return Report.ioError("write", path) }
+  for i in 0..len(r.lines) { Sys.line(r.lines[i]) }
+  return Report.OK
+}

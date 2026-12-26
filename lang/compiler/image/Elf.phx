@@ -1,0 +1,67 @@
+/*
+ * Elf：把一个“平坦内存镜像”包成 Linux 能直接运行的静态 ELF64 可执行文件。
+ *
+ *   let file = Elf.wrap(Elf.AARCH64, base, flat, memBytes)
+ *
+ * 镜像 flat 被装在虚拟地址 base，程序从 base 的第一个字节开始执行；memBytes 是进程需要的连续内存总量
+ * （超出 flat 长度的部分由内核清零，相当于 .bss）。只有一个可读写可执行的 LOAD 段，没有节表、没有动态链接、
+ * 不依赖任何库：进程靠系统调用和内核打交道（这是 Linux 的稳定接口）。
+ *
+ * 文件布局：ELF 头 64 字节 + 程序头 56 字节，补零到 4096，然后是 flat。段的文件偏移 4096 与 base 同余 4096，
+ * 所以 base 只要 4 KiB 对齐就行；头部那一页不映射进进程。
+ * 这个模块与处理器无关（机器号由调用者给），x86-64 和 RISC-V 的 Linux 目标同样用它。
+ */
+use Bytes = std/Bytes
+
+pub const AARCH64: i32 = 183
+pub const X86_64: i32 = 62
+pub const RISCV: i32 = 243
+
+const HEADER_PAGE: i32 = 4096
+const EHDR_SIZE: i32 = 64
+const PHDR_SIZE: i32 = 56
+
+// ELF 类型 EXEC（固定地址）、段类型 LOAD、段权限 R|W|X
+const ET_EXEC: i32 = 2
+const PT_LOAD: i32 = 1
+const PF_RWX: i32 = 7
+
+pub fn wrap(machine: i32, base: i32, flat: []u8, memBytes: i32) [*]u8 {
+  var out: [*]u8 = []
+  // e_ident：魔数、64 位、小端、版本 1、System V ABI，其余补零到 16 字节
+  vec.push(mut out, 0x7f)
+  vec.push(mut out, 'E')
+  vec.push(mut out, 'L')
+  vec.push(mut out, 'F')
+  vec.push(mut out, 2)
+  vec.push(mut out, 1)
+  vec.push(mut out, 1)
+  for i in 7..16 { vec.push(mut out, 0) }
+  Bytes.put16(mut out, ET_EXEC)
+  Bytes.put16(mut out, machine)
+  Bytes.put32(mut out, 1)
+  Bytes.put64(mut out, base)
+  Bytes.put64(mut out, EHDR_SIZE)
+  Bytes.put64(mut out, 0)
+  Bytes.put32(mut out, 0)
+  Bytes.put16(mut out, EHDR_SIZE)
+  Bytes.put16(mut out, PHDR_SIZE)
+  Bytes.put16(mut out, 1)
+  Bytes.put16(mut out, 64)
+  Bytes.put16(mut out, 0)
+  Bytes.put16(mut out, 0)
+  // 程序头：一个 LOAD 段
+  Bytes.put32(mut out, PT_LOAD)
+  Bytes.put32(mut out, PF_RWX)
+  Bytes.put64(mut out, HEADER_PAGE)
+  Bytes.put64(mut out, base)
+  Bytes.put64(mut out, base)
+  Bytes.put64(mut out, len(flat))
+  var mem = memBytes
+  if mem < len(flat) { mem = len(flat) }
+  Bytes.put64(mut out, mem)
+  Bytes.put64(mut out, HEADER_PAGE)
+  while len(out) < HEADER_PAGE { vec.push(mut out, 0) }
+  for b in flat { vec.push(mut out, b) }
+  return out
+}

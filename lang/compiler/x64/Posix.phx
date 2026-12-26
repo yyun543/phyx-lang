@@ -1,0 +1,280 @@
+/*
+ * Posix：x86-64 上 Linux 和 macOS 共用的 Sys.call 函数体（和 a64/Posix 同一个结构）。两个系统的文件操作是同一组
+ * （open、close、read、write、lseek），把 sys/Sys 用的 semihosting 操作翻成它们的流程完全相同，差别收在这个文件里按环境分支：
+ *   invoke     怎么调一次系统功能：Linux 是系统调用号放 rax 加 `syscall`（内核只破坏 rax、rcx、r11）；
+ *              macOS 必须经 libSystem 的函数（系统调用号不是稳定接口），函数指针在宿主页的指针表里（由 dyld 绑定），
+ *              `call r11`，rax = 0（open 是变参函数），被调用的函数可以破坏所有调用者保存的寄存器
+ *   open       Linux 用 openat(AT_FDCWD, 路径, 标志, 权限)，参数在 rdi、rsi、rdx、r10；macOS 用 open(路径, 标志, 权限)，在 rdi、rsi、rdx；
+ *              标志的数值两边不同（base/Linux、base/Darwin）
+ *   指针       Linux 上块里的指针是绝对地址（镜像装在 4 GiB 以下，32 位字够用）；macOS 的地址在 4 GiB 以上，所以块里放线性内存的偏移，
+ *              这里加上基址寄存器 r15 变成地址（Sys.ptr 在 macOS 上原样返回偏移，见 x64/Sysimp）
+ *   读目录     READ_DIR：Linux 是 getdents64，macOS 是 __getdirentries64（多一个存目录位置的参数）
+ *   argv       Linux 从内核给的初始栈取（宿主页的 HOST_SP 里存着那个 rsp）；macOS 从入口寄存器取（序言存进宿主页：argv 数组和 argc）
+ * 调用约定：进来时 rsi = 操作号，rdi = 块在线性内存里的偏移，结果放回 rsi。要跨调用保留的值放在被调用者保存的寄存器 rbx（块的地址）、
+ * r12、r13 里；它们是 Wasm 局部变量寄存器，所以进出时 push/pop（三个，加上返回地址正好让 rsp 在调用 libSystem 时 16 字节对齐）。
+ * 栈槽寄存器 rsi、rdi、r8..r11 调用者已经保存，随便用；r14、r15 不能动。
+ */
+use Buf = codegen/Buf
+use Emit = x64/Emit
+use Isa = x64/Isa
+use Env = base/Env
+use Nr = base/Linux
+use X64 = base/LinuxX64
+use Darwin = base/Darwin
+use Semihost = base/Semihost
+use Abi = x64/Abi
+
+const RAX: i32 = Isa.RAX
+const RCX: i32 = Isa.RCX
+const RDX: i32 = Isa.RDX
+const RBX: i32 = Isa.RBX
+const RSI: i32 = Isa.RSI
+const RDI: i32 = Isa.RDI
+const R9: i32 = Isa.R9
+const R10: i32 = Isa.R10
+const R11: i32 = Isa.R11
+const R12: i32 = Isa.R12
+const R13: i32 = Isa.R13
+const R15: i32 = Isa.R15
+// 块的地址；跨调用要保留的两个值
+const BLK: i32 = Isa.RBX
+const K1: i32 = Isa.R12
+const K2: i32 = Isa.R13
+
+// 系统功能的编号（macOS 的指针表项按这个顺序，名字见 base/Darwin）
+pub const F_OPEN: i32 = Darwin.F_OPEN
+pub const F_CLOSE: i32 = Darwin.F_CLOSE
+pub const F_READ: i32 = Darwin.F_READ
+pub const F_WRITE: i32 = Darwin.F_WRITE
+pub const F_LSEEK: i32 = Darwin.F_LSEEK
+pub const F_EXIT: i32 = Darwin.F_EXIT
+pub const F_DENTS: i32 = Darwin.F_GETDIRENTRIES
+
+fn linuxNr(which: i32) i32 {
+  if which == F_DENTS { return X64.SYS_GETDENTS64 }
+  if which == F_OPEN { return X64.SYS_OPENAT }
+  if which == F_CLOSE { return X64.SYS_CLOSE }
+  if which == F_READ { return X64.SYS_READ }
+  if which == F_WRITE { return X64.SYS_WRITE }
+  if which == F_LSEEK { return X64.SYS_LSEEK }
+  return X64.SYS_EXIT_GROUP
+}
+
+// 调一次系统功能 which（F_*）；参数已经放在 rdi、rsi、rdx（Linux 的 open 还有 r10），结果在 rax
+pub fn invoke(mut e: Buf.E, env: i32, which: i32) {
+  if env == Env.MACOS {
+    Emit.ins(mut e, Isa.ldr64(R11, R15, -1, 1, Abi.MAC_GOT + 8 * which))
+    Emit.ins(mut e, Isa.xorRR(RAX, RAX))
+    Emit.ins(mut e, Isa.callR(R11))
+    return
+  }
+  Buf.li(mut e, RAX, linuxNr(which))
+  Emit.ins(mut e, Isa.syscall())
+}
+
+// 块的第 idx 个字零扩展放进 reg（整数）
+fn field(mut e: Buf.E, reg: i32, idx: i32) {
+  Emit.ins(mut e, Isa.ldr32(reg, BLK, -1, 1, 4 * idx))
+}
+
+// 块里的指针字：Linux 上就是地址；macOS 上是线性内存的偏移，加基址
+fn ptrField(mut e: Buf.E, env: i32, reg: i32, idx: i32) {
+  field(mut e, reg, idx)
+  if env == Env.MACOS { Emit.ins(mut e, Isa.add64(reg, R15)) }
+}
+
+fn onOp(mut e: Buf.E, op: i32, target: i32) {
+  Emit.ins(mut e, Isa.cmpRI(RSI, op))
+  Emit.jcc(mut e, Isa.CC_E, target)
+}
+
+// 模式在 rcx，结果在 rsi：是 ":tt" 的两个模式直接得文件号 1、2
+fn ttyMode(mut e: Buf.E, mode: i32, fd: i32, done: i32) {
+  Emit.ins(mut e, Isa.cmpRI(RCX, mode))
+  Buf.li(mut e, RSI, fd)
+  Emit.jcc(mut e, Isa.CC_E, done)
+}
+
+fn openOp(mut e: Buf.E, env: i32, done: i32) {
+  let go = Buf.newLabel(mut e)
+  var wflags = Nr.O_WRONLY_CREAT_TRUNC
+  if env == Env.MACOS { wflags = Darwin.O_WRONLY_CREAT_TRUNC }
+  field(mut e, RCX, 1)
+  ttyMode(mut e, Semihost.MODE_STDOUT, 1, done)
+  ttyMode(mut e, Semihost.MODE_STDERR, 2, done)
+  Buf.li(mut e, RDX, 0)
+  Emit.ins(mut e, Isa.cmpRI(RCX, Semihost.MODE_RB))
+  Emit.jcc(mut e, Isa.CC_E, go)
+  Buf.li(mut e, RDX, wflags)
+  Emit.ins(mut e, Isa.cmpRI(RCX, Semihost.MODE_WB))
+  Emit.jcc(mut e, Isa.CC_E, go)
+  Buf.li(mut e, RSI, -1)
+  Emit.jmp(mut e, done)
+  Buf.place(mut e, go)
+  if env == Env.MACOS {
+    // open(路径, 标志, 权限)：标志现在在 rdx，换到 rsi
+    ptrField(mut e, env, RDI, 0)
+    Emit.ins(mut e, Isa.movRR(RSI, RDX))
+    Buf.li(mut e, RDX, Nr.FILE_MODE)
+  } else {
+    // openat(AT_FDCWD, 路径, 标志, 权限)；dirfd 是 int，内核只看低 32 位
+    field(mut e, RSI, 0)
+    Buf.li(mut e, RDI, Nr.AT_FDCWD)
+    Buf.li(mut e, R10, Nr.FILE_MODE)
+  }
+  invoke(mut e, env, F_OPEN)
+  Emit.ins(mut e, Isa.movRR(RSI, RAX))
+  Emit.jmp(mut e, done)
+}
+
+// write / read：返回没传完的字节数，出错当作全没传
+fn transferOp(mut e: Buf.E, env: i32, which: i32, done: i32) {
+  let failed = Buf.newLabel(mut e)
+  field(mut e, RDI, 0)
+  ptrField(mut e, env, RSI, 1)
+  field(mut e, RDX, 2)
+  Emit.ins(mut e, Isa.movRR(K1, RDX))
+  invoke(mut e, env, which)
+  Emit.ins(mut e, Isa.test64(RAX, RAX))
+  Emit.jcc(mut e, Isa.CC_S, failed)
+  Emit.ins(mut e, Isa.movRR(RSI, K1))
+  Emit.ins(mut e, Isa.subRR(RSI, RAX))
+  Emit.jmp(mut e, done)
+  Buf.place(mut e, failed)
+  Emit.ins(mut e, Isa.movRR(RSI, K1))
+  Emit.jmp(mut e, done)
+}
+
+// READ_DIR：块是（文件号，缓冲区，字节数，8 字节暂存）；getdents64(fd, buf, n) 或 __getdirentries64(fd, buf, n, &位置)，
+// 结果原样返回（字节数或负数）。macOS 的第四个参数在 rcx，指向块里第 3、4 个字
+fn dirOp(mut e: Buf.E, env: i32, done: i32) {
+  field(mut e, RDI, 0)
+  ptrField(mut e, env, RSI, 1)
+  field(mut e, RDX, 2)
+  if env == Env.MACOS { Emit.ins(mut e, Isa.lea64(RCX, BLK, -1, 1, 12)) }
+  invoke(mut e, env, F_DENTS)
+  Emit.ins(mut e, Isa.movRR(RSI, RAX))
+  Emit.jmp(mut e, done)
+}
+
+fn lengthOp(mut e: Buf.E, env: i32, done: i32) {
+  field(mut e, K1, 0)
+  Emit.ins(mut e, Isa.movRR(RDI, K1))
+  Buf.li(mut e, RSI, 0)
+  Buf.li(mut e, RDX, Nr.SEEK_END)
+  invoke(mut e, env, F_LSEEK)
+  Emit.ins(mut e, Isa.movRR(K2, RAX))
+  Emit.ins(mut e, Isa.movRR(RDI, K1))
+  Buf.li(mut e, RSI, 0)
+  Buf.li(mut e, RDX, Nr.SEEK_SET)
+  invoke(mut e, env, F_LSEEK)
+  Emit.ins(mut e, Isa.movRR(RSI, K2))
+  Emit.jmp(mut e, done)
+}
+
+// argv：r9 = argv[1] 的地址，r10 = 还剩几个参数（argc - 1）
+fn loadArgs(mut e: Buf.E, env: i32) {
+  if env == Env.MACOS {
+    Emit.ins(mut e, Isa.ldr64(R10, R15, -1, 1, Abi.MAC_ARGC))
+    Emit.ins(mut e, Isa.ldr64(RAX, R15, -1, 1, Abi.MAC_ARGV))
+    Emit.ins(mut e, Isa.lea64(R9, RAX, -1, 1, 8))
+  } else {
+    // 内核初始栈：[sp] = argc，[sp + 8] 起是 argv 指针
+    Emit.ins(mut e, Isa.ldr64(RAX, R15, -1, 1, Abi.HOST_SP))
+    Emit.ins(mut e, Isa.ldr64(R10, RAX, -1, 1, 0))
+    Emit.ins(mut e, Isa.lea64(R9, RAX, -1, 1, 16))
+  }
+  Emit.ins(mut e, Isa.subRI(R10, 1))
+}
+
+// 命令行：rdi = 缓冲区，rdx = 容量，r9 = 下一个 argv 指针，r10 = 还剩几个参数，rsi = 已写的长度
+fn cmdlineOp(mut e: Buf.E, env: i32, done: i32) {
+  let loop = Buf.newLabel(mut e)
+  let noSep = Buf.newLabel(mut e)
+  let chars = Buf.newLabel(mut e)
+  let next = Buf.newLabel(mut e)
+  let end = Buf.newLabel(mut e)
+  ptrField(mut e, env, RDI, 0)
+  field(mut e, RDX, 1)
+  loadArgs(mut e, env)
+  Emit.ins(mut e, Isa.xorRR(RSI, RSI))
+  Buf.place(mut e, loop)
+  Emit.ins(mut e, Isa.cmp64I(R10, 0))
+  Emit.jcc(mut e, Isa.CC_LE, end)
+  Emit.ins(mut e, Isa.testRR(RSI, RSI))
+  Emit.jcc(mut e, Isa.CC_E, noSep)
+  Emit.ins(mut e, Isa.cmpRR(RSI, RDX))
+  Emit.jcc(mut e, Isa.CC_AE, end)
+  Buf.li(mut e, RCX, 32)
+  Emit.ins(mut e, Isa.str8(RCX, RDI, RSI, 1, 0))
+  Emit.ins(mut e, Isa.addRI(RSI, 1))
+  Buf.place(mut e, noSep)
+  Emit.ins(mut e, Isa.ldr64(RAX, R9, -1, 1, 0))
+  Emit.ins(mut e, Isa.add64I(R9, 8))
+  Buf.place(mut e, chars)
+  Emit.ins(mut e, Isa.ldzxB(RCX, RAX, -1, 1, 0))
+  Emit.ins(mut e, Isa.add64I(RAX, 1))
+  Emit.ins(mut e, Isa.testRR(RCX, RCX))
+  Emit.jcc(mut e, Isa.CC_E, next)
+  Emit.ins(mut e, Isa.cmpRR(RSI, RDX))
+  Emit.jcc(mut e, Isa.CC_AE, end)
+  Emit.ins(mut e, Isa.str8(RCX, RDI, RSI, 1, 0))
+  Emit.ins(mut e, Isa.addRI(RSI, 1))
+  Emit.jmp(mut e, chars)
+  Buf.place(mut e, next)
+  Emit.ins(mut e, Isa.sub64I(R10, 1))
+  Emit.jmp(mut e, loop)
+  Buf.place(mut e, end)
+  Emit.ins(mut e, Isa.str32(RSI, BLK, -1, 1, 4))
+  Buf.li(mut e, RSI, 0)
+  Emit.jmp(mut e, done)
+}
+
+// Sys.call 的函数体：rsi = 操作号，rdi = 块在线性内存里的偏移；结果放回 rsi
+pub fn call(env: i32) [*]i32 {
+  var e = Buf.new()
+  let open = Buf.newLabel(mut e)
+  let close = Buf.newLabel(mut e)
+  let write = Buf.newLabel(mut e)
+  let read = Buf.newLabel(mut e)
+  let flen = Buf.newLabel(mut e)
+  let cmd = Buf.newLabel(mut e)
+  let dir = Buf.newLabel(mut e)
+  let done = Buf.newLabel(mut e)
+  Emit.ins(mut e, Isa.pushR(RBX))
+  Emit.ins(mut e, Isa.pushR(K1))
+  Emit.ins(mut e, Isa.pushR(K2))
+  Emit.ins(mut e, Isa.lea64(BLK, R15, RDI, 1, 0))
+  onOp(mut e, Semihost.OPEN, open)
+  onOp(mut e, Semihost.CLOSE, close)
+  onOp(mut e, Semihost.WRITE, write)
+  onOp(mut e, Semihost.READ, read)
+  onOp(mut e, Semihost.FLEN, flen)
+  onOp(mut e, Semihost.GET_CMDLINE, cmd)
+  onOp(mut e, Semihost.READ_DIR, dir)
+  Buf.li(mut e, RSI, -1)
+  Emit.jmp(mut e, done)
+  Buf.place(mut e, open)
+  openOp(mut e, env, done)
+  Buf.place(mut e, close)
+  field(mut e, RDI, 0)
+  invoke(mut e, env, F_CLOSE)
+  Buf.li(mut e, RSI, 0)
+  Emit.jmp(mut e, done)
+  Buf.place(mut e, write)
+  transferOp(mut e, env, F_WRITE, done)
+  Buf.place(mut e, read)
+  transferOp(mut e, env, F_READ, done)
+  Buf.place(mut e, flen)
+  lengthOp(mut e, env, done)
+  Buf.place(mut e, cmd)
+  cmdlineOp(mut e, env, done)
+  Buf.place(mut e, dir)
+  dirOp(mut e, env, done)
+  Buf.place(mut e, done)
+  Emit.ins(mut e, Isa.popR(K2))
+  Emit.ins(mut e, Isa.popR(K1))
+  Emit.ins(mut e, Isa.popR(RBX))
+  Emit.ins(mut e, Isa.ret())
+  return Emit.code(mut e)
+}

@@ -1,0 +1,33 @@
+/*
+ * Sysimp：RV32 目标上 sys/Sys 三个 extern fn 的函数体（宿主边界在 RV32 上的样子）。
+ *
+ * Wasm 目标里它们是导入函数（host.sys/Sys.call 之类）；翻译到 RV32 时，导入函数体由调用者给（Translate 的 impWords）。
+ * 这里给出这三个：
+ *
+ *   call(op, blk, len)   a0 = 操作号，a1 = 块在线性内存里的地址（a2 是切片长度，用不到）。semihosting 要的是绝对地址，
+ *                        所以 a1 先加上线性内存基址 s11，再执行 slli x0,x0,0x1f / ebreak / srai x0,x0,7，结果在 a0
+ *   ptr(buf, len)        a0 = buf 的绝对地址 = a0 + s11
+ *   dirent()             这个宿主（QEMU 的 semihosting）不能列目录：返回 -1
+ *
+ * 其余的 Sys（open/read/write/参数/文件）都是 sys/Sys.phx 里的 Phyx 代码，用这几个调用搭出来；
+ * 所以同一份 Phyx 源码既能跑在 Wasm 宿主上（宿主实现 call 和 ptr），也能原样跑在 QEMU 里（`-semihosting`）。
+ * 函数体与位置无关、以 ret 结束（Translate 的要求）。
+ */
+use Isa = rv32/Isa
+use SysFns = base/SysFns
+
+// 序号 k 的函数体：机器字，以 ret 结束
+pub fn body(k: i32) [*]i32 {
+  var w: [*]i32 = []
+  if k == SysFns.CALL {
+    vec.push(mut w, Isa.add(Isa.A1, Isa.A1, Isa.S11))
+    let sh = Isa.semihost()
+    for q in 0..len(sh) { vec.push(mut w, sh[q]) }
+  } else if k == SysFns.PTR {
+    vec.push(mut w, Isa.add(Isa.A0, Isa.A0, Isa.S11))
+  } else {
+    vec.push(mut w, Isa.addi(Isa.A0, Isa.ZERO, -1))
+  }
+  vec.push(mut w, Isa.ret())
+  return w
+}

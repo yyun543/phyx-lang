@@ -1,0 +1,33 @@
+/*
+ * SysFns：sys/Sys 的三个 extern fn 是哪一个。每个处理器后端给这三个导入各写一段机器码（函数体与处理器和运行环境有关），
+ * 但“导入的名字对应第几个”与处理器无关，只写这一处；目录记录的布局随操作系统不同，也只写这一处（direntType）。
+ *
+ *   SysFns.which("sys/Sys.call")     // CALL；不是 Sys 的导入返回 -1
+ */
+use Env = base/Env
+use Linux = base/Linux
+use Darwin = base/Darwin
+
+pub const CALL: i32 = 0
+pub const PTR: i32 = 1
+pub const DIRENT: i32 = 2
+
+pub fn which(name: []u8) i32 {
+  if eq(name, "sys/Sys.call") { return CALL }
+  if eq(name, "sys/Sys.ptr") { return PTR }
+  if eq(name, "sys/Sys.dirent") { return DIRENT }
+  return -1
+}
+
+// Sys.dirent 的值：目录记录里“类型字节”的偏移（名字紧跟在它后面）；这个环境列不了目录（裸机）返回 -1
+pub fn direntType(os: i32) i32 {
+  if os == Env.LINUX { return Linux.DIRENT_TYPE }
+  if os == Env.MACOS { return Darwin.DIRENT_TYPE }
+  return -1
+}
+
+fn eq(a: []u8, b: []u8) bool {
+  if len(a) != len(b) { return false }
+  for i in 0..len(a) { if a[i] != b[i] { return false } }
+  return true
+}

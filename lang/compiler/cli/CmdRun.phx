@@ -1,0 +1,48 @@
+/*
+ * phx run [目录] [--entry 名字] [--backend phyx|interp|engine|rv32] [整数参数…]：运行一个函数，只输出结果。
+ * 陷阱：stderr 写 `trap: 种类 | 位置`，退出码 1。入口缺省取 phx.json 的 entry；--backend 缺省 engine。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Args = cli/Args
+use Project = cli/Project
+use Report = cli/Report
+use Common = cli/Common
+use Exec = cli/Exec
+
+pub fn run(mut a: Args.Args) i32 {
+  var p = Common.open(mut a, true)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  let e = Common.entryOf(mut p, mut a)
+  if len(e.err) > 0 { return Report.usage(e.err) }
+  var b = Common.compile(mut a, mut p, false, true)
+  if !b.ok { return Report.PROBLEM }
+  let bad = Common.checkEntry(mut b.st, e.name)
+  if len(bad) > 0 { return Report.usage(bad) }
+  let ch = Common.backend(mut a, Exec.B_INTERP)
+  if ch.backend < 0 { return Report.usage(ch.msg) }
+  let fl = Exec.floatEntry(mut b.st, e.name)
+  if len(fl) > 0 { return Report.usage(fl) }
+  let o = Exec.run(mut b.st, b.wasm, ch.backend, e.name, e.args)
+  if len(o.err) > 0 {
+    Sys.errLine(o.err)
+    return Report.PROBLEM
+  }
+  if len(o.trap) > 0 {
+    var t = vec.copy("trap: ")
+    Text.append(mut t, o.trap)
+    if len(o.trapAt) > 0 {
+      Text.append(mut t, " | ")
+      Text.append(mut t, o.trapAt)
+    }
+    Sys.errLine(t)
+    return Report.PROBLEM
+  }
+  if o.hasValue {
+    let v = Text.fromInt(o.value)
+    Sys.line(v)
+  } else {
+    Sys.line("")
+  }
+  return Report.OK
+}

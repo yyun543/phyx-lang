@@ -1,0 +1,9 @@
+enum E { A, B }
+
+pure fn f(e: E) i32 {
+  match e {
+    E.A => return 1
+  }
+}
+
+pub fn main() i32 { return f(E.A) }

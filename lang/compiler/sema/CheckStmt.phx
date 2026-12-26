@@ -1,0 +1,1270 @@
+/*
+ * CheckStmt：函数体、语句、try、for、match 与模式、搬走（move）的流分析。
+ * 对应 参考实现的 body / block / stmt / tryStmt / mergeMoved / carried / inLoop / storedTypeIn /
+ * cond / forStmt / matchStmt / pattern，逐分支移植，报错文本与参考实现逐字相同。
+ *
+ * 语句块在 Tir 里是 st.tir.lists 的 (start, n)，元素是 st.tir.stmts 的下标（见 ir/Tir.phx 的字段注释）。
+ * 子语句总是先于父语句写进 stmts（嵌套的块在 stmts 里不连续，所以必须走 lists）；函数体也是这样的一个块
+ * （Tir.Fn.body 的注释）。Tir.Stmt.line 为 0 表示 参考实现 里没有 line 字段的那些内部语句
+ * （try 拆出来的 let/match、match 的隐藏 let）——它们不经过 block 的盖行号。
+ *
+ * 依赖的别的实现者的函数（这里的调用形状就是接口）：
+ *   CheckExpr.expr/coerce/isPlace/isMutPlace/describe/rootName/seq/ownedSource
+ *   CheckCall.resolvePath、Numeric.arith/op64/opF64、Decls.storedType、Show.showTy/showCond
+ *   ConstEval.constValue、Flow.*、Cover.*
+ */
+use Strs = base/Strs
+use R = base/R
+use Text = std/Text
+use Ast = syntax/Ast
+use Tys = ir/Tys
+use Tir = ir/Tir
+use State = sema/State
+use Flow = sema/Flow
+use Cover = sema/Cover
+use CE = sema/CheckExpr
+use Num = sema/Numeric
+use Decls = sema/Decls
+use Show = sema/Show
+use ConstEval = sema/ConstEval
+use CheckCall = sema/CheckCall
+
+// ---------------------------------------------------------------- 拼报错信息的片段
+
+// 一个符号
+fn sym(mut st: State.State, mut out: [*]u8, s: i32) {
+  Strs.append(mut st.strs, s, mut out)
+}
+
+// 一个十进制整数
+fn num(mut out: [*]u8, n: i32) {
+  let t = Text.fromInt(n)
+  Text.append(mut out, t)
+}
+
+// 类型号的源码写法（参考实现的 showTy）
+fn tyText(mut st: State.State, mut out: [*]u8, ty: i32) {
+  Show.showTy(mut st.tys, mut st.strs, ty, mut out)
+}
+
+// 不能当 mut 用的位置的说明（参考实现的 describe）
+fn descText(mut st: State.State, c: i32, mut out: [*]u8, e: i32) {
+  let s = CE.describe(mut st, c, e)
+  Strs.append(mut st.strs, s, mut out)
+}
+
+// 路径的源码写法 a.b.c（参考实现的 path.join('.')）
+fn joinPath(mut st: State.State, mut out: [*]u8, path: i32, n: i32) {
+  for i in 0..n {
+    if i > 0 { Text.append(mut out, ".") }
+    Strs.append(mut st.strs, st.ast.lists[path + i], mut out)
+  }
+}
+
+// 函数名的最后一段（参考实现的 name.split('.').pop()）：按 '.' 切，不是按 '/'。
+fn shortText(mut st: State.State, mut out: [*]u8, s: i32) {
+  let b = Strs.copy(mut st.strs, s)
+  var at = -1
+  for i in 0..len(b) {
+    if b[i] == '.' { at = i }
+  }
+  Text.append(mut out, b[at + 1:len(b)])
+}
+
+// 前缀 + 类型 + 后缀
+fn tyMsg(mut st: State.State, pre: []u8, ty: i32, post: []u8) [*]u8 {
+  var out: [*]u8 = vec.copy(pre)
+  tyText(mut st, mut out, ty)
+  Text.append(mut out, post)
+  return out
+}
+
+// 前缀 + 符号 + 后缀
+fn symMsg(mut st: State.State, pre: []u8, s: i32, post: []u8) [*]u8 {
+  var out: [*]u8 = vec.copy(pre)
+  Strs.append(mut st.strs, s, mut out)
+  Text.append(mut out, post)
+  return out
+}
+
+// 拼好消息再报错（消息缓冲先绑定到变量，Phyx 不允许把返回 [*]T 的调用直接当实参）
+fn errTy(
+  mut st: State.State,
+  c: i32,
+  line: i32,
+  pre: []u8,
+  ty: i32,
+  post: []u8,
+) R.R {
+  let m = tyMsg(mut st, pre, ty, post)
+  return State.err(mut st, c, line, m)
+}
+
+fn errSym(
+  mut st: State.State,
+  c: i32,
+  line: i32,
+  pre: []u8,
+  s: i32,
+  post: []u8,
+) R.R {
+  let m = symMsg(mut st, pre, s, post)
+  return State.err(mut st, c, line, m)
+}
+
+// 把一个号推进 tir.lists，返回起点（单元素列表）
+fn pushOne(mut st: State.State, x: i32) i32 {
+  vec.push(mut st.tir.lists, x)
+  return len(st.tir.lists) - 1
+}
+
+// 常量值的位模式（CVal 不是 Num 时按 0——类型检查已经保证只有整数类能走到这里）
+// 常量表达式求值（参考实现的 Checker.constValue）：ConstEval 只返回“哪种错 + 参数”，
+// 这里拼出与参考实现逐字相同的消息并定位
+fn constVal(mut st: State.State, c: i32, e: i32, line: i32) R.R {
+  let ce = ConstEval.constValue(mut st.tir, mut st.tys, mut st.globalReadonly, e)
+  if !ce.ok {
+    var m: [*]u8 = []
+    ConstEval.appendMessage(ce, mut m)
+    return State.err(mut st, c, line, m)
+  }
+  return R.R.Ok(ce.value)
+}
+
+fn cvalNum(mut st: State.State, cv: i32) i32 {
+  match st.tir.cvals[cv] {
+    Tir.CVal.Num(b) => { return b }
+    _ => { return 0 }
+  }
+}
+
+// ---------------------------------------------------------------- 类型的几个判定（参考实现的同名函数）
+
+// i64、u64（结构体 Int64.I64 / Int64.U64）
+fn is64Ty(mut st: State.State, ty: i32) bool {
+  if Tys.kind(mut st.tys, ty) != Tys.K_STRUCT { return false }
+  let nm = Tys.nameOf(mut st.tys, ty)
+  if Strs.eq(mut st.strs, nm, "Int64.I64") { return true }
+  return Strs.eq(mut st.strs, nm, "Int64.U64")
+}
+
+// f64（结构体 Float64.F64）
+fn isF64Ty(mut st: State.State, ty: i32) bool {
+  if Tys.kind(mut st.tys, ty) != Tys.K_STRUCT { return false }
+  return Strs.eq(mut st.strs, Tys.nameOf(mut st.tys, ty), "Float64.F64")
+}
+
+// 窄整数：算术结果要截回自己的宽度（参考实现的 narrowOf）
+fn wrapOf(mut st: State.State, ty: i32) Tir.Wrap {
+  let k = Tys.kind(mut st.tys, ty)
+  if k == Tys.K_U8 { return Tir.Wrap.U8 }
+  if k == Tys.K_I8 { return Tir.Wrap.I8 }
+  if k == Tys.K_U16 { return Tir.Wrap.U16 }
+  if k == Tys.K_I16 { return Tir.Wrap.I16 }
+  return Tir.Wrap.None
+}
+
+// 字面量表达式（参考实现的 isLiteral：只有整数和浮点）
+fn isLiteral(mut st: State.State, e: i32) bool {
+  match st.ast.exprs[e] {
+    Ast.Expr.Int(_, _, _, _, _, _, _) => { return true }
+    Ast.Expr.Float(_, _, _, _) => { return true }
+    _ => {}
+  }
+  return false
+}
+
+// ---------------------------------------------------------------- 局部变量
+
+// 新局部变量（参考实现的 newLocal）：重名报错在这里，然后分配下一个槽号
+fn newLocal(
+  mut st: State.State,
+  c: i32,
+  name: i32,
+  ty: i32,
+  assignable: bool,
+  line: i32,
+) R.R {
+  if State.inCurrentScope(mut st, c, name) {
+    return errSym(mut st, c, line, "", name, " is already defined in this block")
+  }
+  return R.R.Ok(State.addLocal(mut st, c, name, ty, assignable))
+}
+
+// 检查器自己用的隐藏局部变量：名字是 前缀 + 当前的槽号（参考实现的 `%try${c.fn.locals.length}`）
+fn hiddenLocal(mut st: State.State, c: i32, pre: []u8, ty: i32, line: i32) R.R {
+  var nm: [*]u8 = vec.copy(pre)
+  num(mut nm, len(st.ctxs[c].slotTys))
+  return newLocal(mut st, c, Strs.intern(mut st.strs, nm), ty, false, line)
+}
+
+// 能存进字段、数组元素、变量的类型（参考实现的 storedTypeIn → Decls.storedType）
+fn storedTypeIn(mut st: State.State, c: i32, te: i32) R.R {
+  return Decls.storedType(mut st, st.ctxs[c].mod, te, true)
+}
+
+// ---------------------------------------------------------------- 函数体
+
+// 检查一个函数体：建 Ctx、登记参数、检查语句、写 Tir.Fn 的 body。
+// 每个函数体至多返回一条错误（与参考实现每个函数体一个 try/catch 相同）。
+pub fn body(mut st: State.State, mod: i32, fnId: i32) R.R {
+  let c = State.newCtx(mut st, mod, fnId)
+  while len(st.fnCtx) <= fnId { vec.push(mut st.fnCtx, -1) }
+  st.fnCtx[fnId] = c
+  let fd = st.ast.fns[st.decls[fnId].fnDecl]
+  // 参数占前几个槽号，登记在最外层作用域里
+  State.pushScope(mut st, c)
+  let p0 = st.tir.fns[fnId].params
+  var i = 0
+  while i < fd.nparams {
+    State.addLocal(
+      mut st,
+      c,
+      st.ast.params[fd.params + i].name,
+      st.tir.params[p0 + i].ty,
+      st.tir.params[p0 + i].isMut,
+    )
+    i += 1
+  }
+  if !fd.hasBody { return R.R.Ok(0) }
+  let start = try block(mut st, c, fd.body, fd.nbody)
+  st.tir.fns[fnId].body = start
+  st.tir.fns[fnId].nbody = fd.nbody
+  let ret = st.tir.fns[fnId].ret
+  if ret != Tys.UNIT {
+    if !Flow.terminates(mut st.tir, start, fd.nbody) {
+      return errSym(
+        mut st, c, fd.line, "", st.tir.fns[fnId].name,
+        " can reach the end without returning a value",
+      )
+    }
+  }
+  return R.R.Ok(0)
+}
+
+// 一个语句块：新作用域，返回这一块在 tir.lists 里的起点（个数就是 AST 的个数——
+// 每条 AST 语句正好写出一条 Tir 语句，而且它是这条语句写出的最后一条，try 和 assert 的展开都包在自己的那一条里）
+fn block(mut st: State.State, c: i32, astStart: i32, n: i32) R.R {
+  State.pushScope(mut st, c)
+  var ids: [*]i32 = []
+  var i = 0
+  while i < n {
+    try stmt(mut st, c, st.ast.lists[astStart + i])
+    vec.push(mut ids, len(st.tir.stmts) - 1)
+    i += 1
+  }
+  State.popScope(mut st, c)
+  return R.R.Ok(State.pushList(mut st, ids))
+}
+
+// ---------------------------------------------------------------- 语句
+
+// let name[: 类型] = 初值
+fn letStmt(mut st: State.State, c: i32, s: i32, name: i32, isMut: bool, te: i32, init: i32, line: i32) R.R {
+  match st.ast.exprs[init] {
+    Ast.Expr.Try(_, _) => { return tryStmt(mut st, c, init, line, 0, s) }
+    _ => {}
+  }
+  var want = -1
+  if te >= 0 { want = try storedTypeIn(mut st, c, te) }
+  var iv = try CE.expr(mut st, c, init, want)
+  if want >= 0 { iv = try CE.coerce(mut st, c, iv, want, line) }
+  let ity = State.tyOf(mut st, iv)
+  if Tys.isView(mut st.tys, ity) {
+    return errTy(
+      mut st, c, line, "", ity,
+      " values can only be passed as arguments; copy into an array instead",
+    )
+  }
+  if ity == Tys.UNIT {
+    return State.err(mut st, c, line, "this expression has no value")
+  }
+  if Flow.hasVec(mut st.tys, ity) { try CE.ownedSource(mut st, c, iv, line) }
+  let slot = try newLocal(mut st, c, name, ity, isMut, line)
+  State.mkStmt(mut st, line, Tir.StmtBody.Let(slot, iv))
+  return R.R.Ok(0)
+}
+
+// 赋值和复合赋值
+fn assignStmt(mut st: State.State, c: i32, s: i32, aop: Ast.AssignOp, target: i32, value: i32, line: i32) R.R {
+  var plain = false
+  var op = Ast.Op.Add
+  match aop {
+    Ast.AssignOp.Assign => { plain = true }
+    Ast.AssignOp.Compound(o) => { op = o }
+  }
+  var reinit = -1
+  if plain {
+    match st.ast.exprs[value] {
+      Ast.Expr.Try(_, _) => { return tryStmt(mut st, c, value, line, 1, s) }
+      _ => {}
+    }
+    // x = ... 对已经搬走的整个变量赋值：目标本身可以解析，右边仍然不能用 x；写完以后 x 重新可用
+    match st.ast.exprs[target] {
+      Ast.Expr.Path(ps, pn, _) => {
+        if pn == 1 {
+          let li = State.lookupLocal(mut st, c, st.ast.lists[ps])
+          if li >= 0 {
+            let slot = st.ctxs[c].locals[li].slot
+            if State.setHas(st.ctxs[c].moved, slot) {
+              State.setDelete(mut st.ctxs[c].moved, slot)
+              reinit = slot
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  let t = try CE.expr(mut st, c, target, -1)
+  if reinit >= 0 { State.setAdd(mut st.ctxs[c].moved, reinit) }
+  let tty = State.tyOf(mut st, t)
+  if !CE.isPlace(mut st, t) {
+    return State.err(
+      mut st,
+      c,
+      line,
+      "the left side of an assignment must be a variable, field or element",
+    )
+  }
+  if !CE.isMutPlace(mut st, c, t, false) {
+    var msg: [*]u8 = vec.copy("cannot assign to ")
+    descText(mut st, c, mut msg, t)
+    return State.err(mut st, c, line, msg)
+  }
+  if Tys.isView(mut st.tys, tty) {
+    return errTy(mut st, c, line, "cannot assign a whole ", tty, "")
+  }
+  // 目标的地址穿过的动态数组：右边如果会让其中一个搬家或被替换，算好的地址就失效了
+  var stale: [*]i32 = []
+  Flow.crossed(mut st.tir, mut st.tys, t, mut stale)
+  if plain {
+    let v0 = try CE.expr(mut st, c, value, tty)
+    let v = try CE.coerce(mut st, c, v0, tty, line)
+    if Flow.hasVec(mut st.tys, tty) { try CE.ownedSource(mut st, c, v, line) }
+    try staleRhs(mut st, c, stale, v, line)
+    if reinit >= 0 { State.setDelete(mut st.ctxs[c].moved, reinit) }
+    State.mkStmt(mut st, line, Tir.StmtBody.Assign(t, v, -1, Tir.Wrap.None))
+    return R.R.Ok(0)
+  }
+  var shifting = false
+  match op {
+    Ast.Op.Shl => { shifting = true }
+    Ast.Op.Shr => { shifting = true }
+    _ => {}
+  }
+  if is64Ty(mut st, tty) || isF64Ty(mut st, tty) {
+    // x op= y 对 i64、u64、f64 展开成 x = x op y；目标是位置，读一次写一次，所以目标里不能有调用
+    if Flow.hasCall(mut st.tir, t) {
+      return errTy(
+        mut st, c, line, "the target of a compound assignment on ", tty,
+        " cannot contain a call (write x = x op y)",
+      )
+    }
+    var rhs = 0
+    if shifting {
+      rhs = try CE.expr(mut st, c, value, Tys.I32)
+    } else {
+      let r0 = try CE.expr(mut st, c, value, tty)
+      rhs = try CE.coerce(mut st, c, r0, tty, line)
+    }
+    if shifting {
+      if !Tys.isInt(mut st.tys, State.tyOf(mut st, rhs)) {
+        return State.err(mut st, c, line, "shift count must be an integer")
+      }
+    }
+    var v = 0
+    if isF64Ty(mut st, tty) {
+      v = try Num.opF64(mut st, c, op, t, rhs, line)
+    } else {
+      v = try Num.op64(mut st, c, op, t, rhs, line)
+    }
+    try staleRhs(mut st, c, stale, v, line)
+    State.mkStmt(mut st, line, Tir.StmtBody.Assign(t, v, -1, Tir.Wrap.None))
+    return R.R.Ok(0)
+  }
+  var v = 0
+  if shifting {
+    v = try CE.expr(mut st, c, value, Tys.I32)
+  } else {
+    let r0 = try CE.expr(mut st, c, value, tty)
+    v = try CE.coerce(mut st, c, r0, tty, line)
+  }
+  if shifting {
+    if !Tys.isInt(mut st.tys, State.tyOf(mut st, v)) {
+      return State.err(mut st, c, line, "shift count must be an integer")
+    }
+  }
+  let chosen = try Num.arith(mut st, c, op, tty, line)
+  try staleRhs(mut st, c, stale, v, line)
+  State.mkStmt(mut st, line, Tir.StmtBody.Assign(t, v, chosen, wrapOf(mut st, tty)))
+  return R.R.Ok(0)
+}
+
+// assert(条件[, "消息"])：展开成 if !条件 { trap() }；astart、an 是实参在 Ast.args 里的起点和个数
+fn assertStmt(mut st: State.State, c: i32, astart: i32, an: i32, line: i32) R.R {
+  var bad = an == 0 || an > 2
+  var i = 0
+  while i < an {
+    if st.ast.args[astart + i].isMut { bad = true }
+    i += 1
+  }
+  if bad {
+    return State.err(
+      mut st,
+      c,
+      line,
+      "assert takes a condition and an optional message: assert(x > 0, \"x must be positive\")",
+    )
+  }
+  let condArg = st.ast.args[astart].value
+  var msgArg = -1
+  if an == 2 { msgArg = st.ast.args[astart + 1].value }
+  if msgArg >= 0 {
+    match st.ast.exprs[msgArg] {
+      Ast.Expr.Str(_, _) => {}
+      _ => {
+        return State.err(mut st, c, line, "the message of assert must be a string literal")
+      }
+    }
+  }
+  let cd = try cond(mut st, c, condArg, line)
+  var text: [*]u8 = vec.copy("assert ")
+  Show.showCond(mut st.ast, mut st.strs, condArg, mut text)
+  if msgArg >= 0 {
+    Text.append(mut text, ": ")
+    match st.ast.exprs[msgArg] {
+      Ast.Expr.Str(v, _) => { Strs.append(mut st.strs, v, mut text) }
+      _ => {}
+    }
+  }
+  let msgSym = Strs.intern(mut st.strs, text)
+  let nt = State.mk(mut st, Tir.Expr.Not(Tys.BOOL, cd))
+  let trap = State.mk(mut st, Tir.Expr.Trap(Tys.UNIT, msgSym))
+  let tsId = State.mkStmt(mut st, line, Tir.StmtBody.Expr(trap))
+  let ts = pushOne(mut st, tsId)
+  let es = len(st.tir.lists)
+  State.mkStmt(mut st, line, Tir.StmtBody.If(nt, ts, 1, es, 0))
+  return R.R.Ok(0)
+}
+
+// 表达式语句：只有调用可以
+fn exprStmt(mut st: State.State, c: i32, s: i32, ex: i32, line: i32) R.R {
+  match st.ast.exprs[ex] {
+    Ast.Expr.Try(_, _) => { return tryStmt(mut st, c, ex, line, 2, s) }
+    _ => {}
+  }
+  // assert(条件)：条件为假就陷阱（unreachable）。只能做语句，展开成 if !条件 { trap() }
+  var isAssert = false
+  var astart = 0
+  var an = 0
+  match st.ast.exprs[ex] {
+    Ast.Expr.Call(callee, a0, a1, _) => {
+      match st.ast.exprs[callee] {
+        Ast.Expr.Path(ps, pn, _) => {
+          if pn == 1 {
+            let first = st.ast.lists[ps]
+            if Strs.eq(mut st.strs, first, "assert") {
+              if State.lookupLocal(mut st, c, first) < 0 {
+                isAssert = true
+                astart = a0
+                an = a1
+              }
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    _ => {}
+  }
+  if isAssert { return assertStmt(mut st, c, astart, an, line) }
+  let e = try CE.expr(mut st, c, ex, -1)
+  var callLike = false
+  match st.tir.exprs[e] {
+    Tir.Expr.Call(_, _, _, _) => { callLike = true }
+    Tir.Expr.CallI(_, _, _, _) => { callLike = true }
+    Tir.Expr.Trap(_, _) => { callLike = true }
+    Tir.Expr.VecPush(_, _, _) => { callLike = true }
+    Tir.Expr.VecPop(_, _) => { callLike = true }
+    _ => {}
+  }
+  if !callLike {
+    return State.err(mut st, c, line, "only a call can be used as a statement")
+  }
+  let ety = State.tyOf(mut st, e)
+  if Flow.hasVec(mut st.tys, ety) {
+    var msg: [*]u8 = vec.copy("the ")
+    tyText(mut st, mut msg, ety)
+    Text.append(
+      mut msg,
+      " this call returns owns a [*]T and must be bound to a variable (let v = ...), not dropped",
+    )
+    return State.err(mut st, c, line, msg)
+  }
+  State.mkStmt(mut st, line, Tir.StmtBody.Expr(e))
+  return R.R.Ok(0)
+}
+
+fn ifStmt(mut st: State.State, c: i32, condE: i32, tstart: i32, tn: i32, hasElse: bool, estart: i32, en: i32, line: i32) R.R {
+  let cd = try cond(mut st, c, condE, line)
+  let before = vec.copy(st.ctxs[c].moved)
+  let ts = try block(mut st, c, tstart, tn)
+  let afterT = vec.copy(st.ctxs[c].moved)
+  st.ctxs[c].moved = vec.copy(before)
+  var es = len(st.tir.lists)
+  var en2 = 0
+  if hasElse {
+    es = try block(mut st, c, estart, en)
+    en2 = en
+  }
+  let afterE = vec.copy(st.ctxs[c].moved)
+  // 分支汇合：走到汇合点的分支（不以 return / break / continue 结尾）的已搬走集合取并集
+  var out: [*]i32 = []
+  var anyLive = false
+  if mergeBranch(mut st, ts, tn, afterT, mut out) { anyLive = true }
+  if mergeBranch(mut st, es, en2, afterE, mut out) { anyLive = true }
+  if anyLive {
+    st.ctxs[c].moved = move out
+  } else {
+    st.ctxs[c].moved = vec.copy(before)
+  }
+  State.mkStmt(mut st, line, Tir.StmtBody.If(cd, ts, tn, es, en2))
+  return R.R.Ok(0)
+}
+
+fn returnStmt(mut st: State.State, c: i32, value: i32, line: i32) R.R {
+  let f = st.tir.fns[st.ctxs[c].fnId]
+  if value < 0 {
+    if f.ret != Tys.UNIT {
+      var msg: [*]u8 = []
+      sym(mut st, mut msg, f.name)
+      Text.append(mut msg, " must return a ")
+      tyText(mut st, mut msg, f.ret)
+      return State.err(mut st, c, line, msg)
+    }
+    State.mkStmt(mut st, line, Tir.StmtBody.Return(-1))
+    return R.R.Ok(0)
+  }
+  if f.ret == Tys.UNIT {
+    var msg: [*]u8 = []
+    sym(mut st, mut msg, f.name)
+    Text.append(mut msg, " does not return a value: declare a return type (fn ")
+    shortText(mut st, mut msg, f.name)
+    Text.append(mut msg, "(...) i32) or write return with no value")
+    return State.err(mut st, c, line, msg)
+  }
+  let r0 = try CE.expr(mut st, c, value, f.ret)
+  let rv = try CE.coerce(mut st, c, r0, f.ret, line)
+  if Flow.hasVec(mut st.tys, State.tyOf(mut st, rv)) {
+    // return v 把局部变量（整个）搬给调用者；参数是调用者的，不能搬走
+    var moved = false
+    match st.tir.exprs[rv] {
+      Tir.Expr.Local(_, slot) => {
+        if slot >= st.tir.fns[st.ctxs[c].fnId].nparams { moved = true }
+      }
+      _ => {}
+    }
+    if !moved { try CE.ownedSource(mut st, c, rv, line) }
+  }
+  State.mkStmt(mut st, line, Tir.StmtBody.Return(rv))
+  return R.R.Ok(0)
+}
+
+fn stmt(mut st: State.State, c: i32, s: i32) R.R {
+  match st.ast.stmts[s] {
+    Ast.Stmt.Let(name, isMut, te, init, line) => { return letStmt(mut st, c, s, name, isMut, te, init, line) }
+    Ast.Stmt.Assign(aop, target, value, line) => { return assignStmt(mut st, c, s, aop, target, value, line) }
+    Ast.Stmt.Expr(ex, line) => { return exprStmt(mut st, c, s, ex, line) }
+    Ast.Stmt.If(condE, tstart, tn, hasElse, estart, en, line) => {
+      return ifStmt(mut st, c, condE, tstart, tn, hasElse, estart, en, line)
+    }
+    Ast.Stmt.While(condE, bstart, bn, line) => {
+      let cd = try cond(mut st, c, condE, line)
+      let bs = try inLoop(mut st, c, line, bstart, bn)
+      State.mkStmt(mut st, line, Tir.StmtBody.While(cd, bs, bn))
+      return R.R.Ok(0)
+    }
+    Ast.Stmt.For(_, _, _, _, _, _) => { return forStmt(mut st, c, s) }
+    Ast.Stmt.Match(_, _, _, _) => { return matchStmt(mut st, c, s) }
+    Ast.Stmt.Return(value, line) => { return returnStmt(mut st, c, value, line) }
+    Ast.Stmt.Break(line) => {
+      if st.ctxs[c].loops == 0 { return State.err(mut st, c, line, "break outside a loop") }
+      let nf = len(st.ctxs[c].frames)
+      if nf > 0 {
+        vec.push(mut st.ctxs[c].frames[nf - 1].breaks, vec.copy(st.ctxs[c].moved))
+      }
+      State.mkStmt(mut st, line, Tir.StmtBody.Break)
+      return R.R.Ok(0)
+    }
+    Ast.Stmt.Continue(line) => {
+      if st.ctxs[c].loops == 0 { return State.err(mut st, c, line, "continue outside a loop") }
+      let nf = len(st.ctxs[c].frames)
+      if nf > 0 {
+        let ent = vec.copy(st.ctxs[c].frames[nf - 1].entry)
+        let fi = st.ctxs[c].frames[nf - 1].firstInner
+        try carried(mut st, c, ent, fi, line)
+      }
+      State.mkStmt(mut st, line, Tir.StmtBody.Continue)
+      return R.R.Ok(0)
+    }
+    Ast.Stmt.Block(bstart, bn, line) => {
+      let bs = try block(mut st, c, bstart, bn)
+      State.mkStmt(mut st, line, Tir.StmtBody.Block(bs, bn))
+      return R.R.Ok(0)
+    }
+  }
+  return R.R.Ok(0)
+}
+
+// 右边如果会让目标地址穿过的某个 [*]T 搬家或被替换，算好的地址就失效了
+fn staleRhs(mut st: State.State, c: i32, stale: []i32, value: i32, line: i32) R.R {
+  for i in 0..len(stale) {
+    if Flow.mutatesVec(mut st.tir, mut st.tys, value, stale[i]) {
+      return State.err(
+        mut st, c, line, "the right side changes the [*]T that is being written to",
+      )
+    }
+  }
+  return R.R.Ok(0)
+}
+
+// ---------------------------------------------------------------- try
+
+// try e：e 是一个 Result，即有且只有 Ok(T) 和 Err(E) 两个变体的枚举。成功时取出 Ok 的载荷，
+// 失败时用同一个 E 构造当前函数返回类型里的 Err 并 return。检查器直接生成：
+//   let tmp = e; match tmp { Ok(v) => <目标> = v, Err(x) => return Ret.Err(x) }
+// 拥有缓冲区的载荷用 move 搬走，tmp 里没搬走的部分在函数出口释放。
+// dest：0 = let，1 = assign，2 = 只求值；s 是那条 AST 语句（取 let / assign 的字段用）
+fn tryStmt(
+  mut st: State.State,
+  c: i32,
+  tArg: i32,
+  line: i32,
+  dest: i32,
+  s: i32,
+) R.R {
+  if st.ctxs[c].fnId < 0 {
+    return State.err(mut st, c, line, "try can only be used inside a function")
+  }
+  if st.ctxs[c].tab > 0 {
+    return State.err(mut st, c, line, "a par body cannot use try")
+  }
+  // tArg 是整个 try 节点（和 参考实现 一样），操作数是它的参数
+  var inner = tArg
+  match st.ast.exprs[tArg] {
+    Ast.Expr.Try(a, _) => { inner = a }
+    _ => {}
+  }
+  let operand = try CE.expr(mut st, c, inner, -1)
+  let ty = State.tyOf(mut st, operand)
+  // Result 的形状：两个变体，Ok(T) 与 Err(E) 各带一个字段
+  var shaped = false
+  var okTag = 0
+  var erTag = 0
+  var okTy = 0
+  var errT = 0
+  if Tys.kind(mut st.tys, ty) == Tys.K_ENUM {
+    if Tys.variantCount(mut st.tys, ty) == 2 {
+      var okk = -1
+      let o0 = Tys.variantIndex(mut st.tys, ty, st.symOk)
+      if o0 >= 0 {
+        if Tys.variantFieldCount(mut st.tys, ty, o0) == 1 { okk = o0 }
+      }
+      var erk = -1
+      let e0 = Tys.variantIndex(mut st.tys, ty, st.symErr)
+      if e0 >= 0 {
+        if Tys.variantFieldCount(mut st.tys, ty, e0) == 1 { erk = e0 }
+      }
+      if okk >= 0 {
+        if erk >= 0 {
+          shaped = true
+          okTag = okk
+          erTag = erk
+          okTy = Tys.variantFieldTy(mut st.tys, ty, okk, 0)
+          errT = Tys.variantFieldTy(mut st.tys, ty, erk, 0)
+        }
+      }
+    }
+  }
+  if !shaped {
+    return errTy(
+      mut st, c, line,
+      "try needs a Result: an enum with exactly two variants, Ok(T) and Err(E); ",
+      ty, " is not",
+    )
+  }
+  // 当前函数的返回类型里必须有 Err(E)
+  let ret = st.tir.fns[st.ctxs[c].fnId].ret
+  var rs = -1
+  if Tys.kind(mut st.tys, ret) == Tys.K_ENUM {
+    let r0 = Tys.variantIndex(mut st.tys, ret, st.symErr)
+    if r0 >= 0 {
+      if Tys.variantFieldCount(mut st.tys, ret, r0) == 1 { rs = r0 }
+    }
+  }
+  var retOk = false
+  if rs >= 0 {
+    if Tys.variantFieldTy(mut st.tys, ret, rs, 0) == errT { retOk = true }
+  }
+  if !retOk {
+    let fnName = st.tir.fns[st.ctxs[c].fnId].name
+    var msg: [*]u8 = vec.copy("try returns the error from ")
+    sym(mut st, mut msg, fnName)
+    Text.append(mut msg, ", so ")
+    sym(mut st, mut msg, fnName)
+    Text.append(mut msg, " must return an enum with a variant Err(")
+    tyText(mut st, mut msg, errT)
+    Text.append(mut msg, ")")
+    return State.err(mut st, c, line, msg)
+  }
+  if Flow.hasVec(mut st.tys, ty) { try CE.ownedSource(mut st, c, operand, line) }
+  // 目标：let / assign / 只求值
+  var bindOk = true
+  var letSlot = -1
+  var asgTarget = -1
+  if dest == 0 {
+    var name = 0
+    var isMut = false
+    var te = -1
+    var sline = 0
+    match st.ast.stmts[s] {
+      Ast.Stmt.Let(nm, m, t, _, ln) => {
+        name = nm
+        isMut = m
+        te = t
+        sline = ln
+      }
+      _ => {}
+    }
+    if te >= 0 {
+      let dt = try storedTypeIn(mut st, c, te)
+      if dt != okTy {
+        var msg: [*]u8 = vec.copy("try gives a ")
+        tyText(mut st, mut msg, okTy)
+        Text.append(mut msg, ", not ")
+        tyText(mut st, mut msg, dt)
+        return State.err(mut st, c, line, msg)
+      }
+    }
+    letSlot = try newLocal(mut st, c, name, okTy, isMut, sline)
+  } else if dest == 1 {
+    var tg = 0
+    match st.ast.stmts[s] {
+      Ast.Stmt.Assign(_, t, _, _) => { tg = t }
+      _ => {}
+    }
+    var lslot = -1
+    match st.ast.exprs[tg] {
+      Ast.Expr.Path(ps, pn, _) => {
+        if pn == 1 {
+          let li = State.lookupLocal(mut st, c, st.ast.lists[ps])
+          if li >= 0 { lslot = st.ctxs[c].locals[li].slot }
+        }
+      }
+      _ => {}
+    }
+    if lslot >= 0 { State.setDelete(mut st.ctxs[c].moved, lslot) }
+    let t = try CE.expr(mut st, c, tg, -1)
+    if !CE.isPlace(mut st, t) {
+      return State.err(
+        mut st,
+        c,
+        line,
+        "the left side of an assignment must be a variable, field or element",
+      )
+    }
+    if !CE.isMutPlace(mut st, c, t, false) {
+      var msg: [*]u8 = vec.copy("cannot assign to ")
+      descText(mut st, c, mut msg, t)
+      return State.err(mut st, c, line, msg)
+    }
+    let tt = State.tyOf(mut st, t)
+    if tt != okTy {
+      var msg: [*]u8 = vec.copy("try gives a ")
+      tyText(mut st, mut msg, okTy)
+      Text.append(mut msg, ", but the left side is a ")
+      tyText(mut st, mut msg, tt)
+      return State.err(mut st, c, line, msg)
+    }
+    asgTarget = t
+  } else {
+    bindOk = false
+  }
+  let tmp = try hiddenLocal(mut st, c, "%try", ty, line)
+  let vslot = try hiddenLocal(mut st, c, "%ok", okTy, line)
+  let eslot = try hiddenLocal(mut st, c, "%err", errT, line)
+  // Ok 分支的语句
+  let valOk = typedVal(mut st, vslot, okTy)
+  var okStart = 0
+  var okN = 0
+  if dest == 0 {
+    let okId = State.mkStmt(mut st, 0, Tir.StmtBody.Let(letSlot, valOk))
+    okStart = pushOne(mut st, okId)
+    okN = 1
+  } else if dest == 1 {
+    let okId = State.mkStmt(mut st, 0, Tir.StmtBody.Assign(asgTarget, valOk, -1, Tir.Wrap.None))
+    okStart = pushOne(mut st, okId)
+    okN = 1
+  }
+  // Err 分支：return Ret.Err(x)
+  let valErr = typedVal(mut st, eslot, errT)
+  let vargs = pushOne(mut st, valErr)
+  let verr = State.mk(mut st, Tir.Expr.Variant(ret, rs, vargs, 1))
+  let errId = State.mkStmt(mut st, 0, Tir.StmtBody.Return(verr))
+  let errStart = pushOne(mut st, errId)
+  // 两个模式：Ok(绑定或 _)、Err(绑定)
+  let inner1 = patBindOrWild(mut st, vslot, bindOk)
+  let a1 = pushOne(mut st, inner1)
+  vec.push(mut st.tir.pats, Tir.Pat.Variant(okTag, a1, 1))
+  let pat1 = len(st.tir.pats) - 1
+  vec.push(mut st.tir.pats, Tir.Pat.Bind(eslot))
+  let inner2 = len(st.tir.pats) - 1
+  let a2 = pushOne(mut st, inner2)
+  vec.push(mut st.tir.pats, Tir.Pat.Variant(erTag, a2, 1))
+  let pat2 = len(st.tir.pats) - 1
+  let armsStart = len(st.tir.arms)
+  vec.push(mut st.tir.arms, Tir.Arm{pat: pat1, body: okStart, n: okN})
+  vec.push(mut st.tir.arms, Tir.Arm{pat: pat2, body: errStart, n: 1})
+  let letId = State.mkStmt(mut st, 0, Tir.StmtBody.Let(tmp, operand))
+  let larg = State.mk(mut st, Tir.Expr.Local(ty, tmp))
+  let matchId = State.mkStmt(mut st, 0, Tir.StmtBody.Match(larg, armsStart, 2, true))
+  var pair: [*]i32 = []
+  vec.push(mut pair, letId)
+  vec.push(mut pair, matchId)
+  State.mkStmt(mut st, line, Tir.StmtBody.Block(State.pushList(mut st, pair), 2))
+  return R.R.Ok(0)
+}
+
+// 拥有缓冲区的载荷用 move 搬走，标量用 local（参考实现的 val）
+fn typedVal(mut st: State.State, slot: i32, ty: i32) i32 {
+  if Flow.hasVec(mut st.tys, ty) { return State.mk(mut st, Tir.Expr.Move(ty, slot)) }
+  return State.mk(mut st, Tir.Expr.Local(ty, slot))
+}
+
+// Ok(_) 或 Ok(v)
+fn patBindOrWild(mut st: State.State, slot: i32, bind: bool) i32 {
+  if bind {
+    vec.push(mut st.tir.pats, Tir.Pat.Bind(slot))
+  } else {
+    vec.push(mut st.tir.pats, Tir.Pat.Wild)
+  }
+  return len(st.tir.pats) - 1
+}
+
+// ---------------------------------------------------------------- 循环与流分析
+
+// 一条分支并进 out；分支走不到结尾（活的分支）时返回 true
+fn mergeBranch(mut st: State.State, start: i32, n: i32, after: []i32, mut out: [*]i32) bool {
+  if Flow.leaves(mut st.tir, start, n) { return false }
+  for x in after {
+    State.setAdd(mut out, x)
+  }
+  return true
+}
+
+// 到达下一轮迭代（循环体结尾或 continue）时，循环外的变量不能处于“本轮新搬走”的状态
+fn carried(mut st: State.State, c: i32, entry: []i32, firstInner: i32, line: i32) R.R {
+  let cur = vec.copy(st.ctxs[c].moved)
+  for slot in cur {
+    if slot < firstInner {
+      if !State.setHas(entry, slot) {
+        let nm = CE.rootName(mut st, c, Flow.Root{ok: true, isGlobal: false, id: slot})
+        var msg: [*]u8 = []
+        sym(mut st, mut msg, nm)
+        Text.append(mut msg, " is moved inside the loop and not assigned again before the next iteration")
+        return State.err(mut st, c, line, msg)
+      }
+    }
+  }
+  return R.R.Ok(0)
+}
+
+// 检查一个循环体，返回它的语句起点。循环之后的已搬走集合是进入时、体尾和各个 break 处的并集。
+fn inLoop(mut st: State.State, c: i32, line: i32, astStart: i32, astN: i32) R.R {
+  let firstInner = len(st.ctxs[c].slotTys)
+  var fr0: State.Frame = State.Frame{
+    entry: vec.copy(st.ctxs[c].moved), firstInner: firstInner, breaks: [],
+  }
+  vec.push(mut st.ctxs[c].frames, move fr0)
+  st.ctxs[c].loops += 1
+  let body = try block(mut st, c, astStart, astN)
+  st.ctxs[c].loops -= 1
+  var fr = vec.pop(mut st.ctxs[c].frames)
+  var out = vec.copy(fr.entry)
+  if !Flow.leaves(mut st.tir, body, astN) {
+    try carried(mut st, c, fr.entry, fr.firstInner, line)
+    let now = vec.copy(st.ctxs[c].moved)
+    for x in now {
+      State.setAdd(mut out, x)
+    }
+  }
+  for bi in 0..len(fr.breaks) {
+    for x in fr.breaks[bi] {
+      State.setAdd(mut out, x)
+    }
+  }
+  st.ctxs[c].moved = move out
+  return R.R.Ok(body)
+}
+
+// ---------------------------------------------------------------- 条件、for、match
+
+fn cond(mut st: State.State, c: i32, e: i32, line: i32) R.R {
+  let t = try CE.expr(mut st, c, e, Tys.BOOL)
+  let ty = State.tyOf(mut st, t)
+  if Tys.kind(mut st.tys, ty) != Tys.K_BOOL {
+    var msg: [*]u8 = vec.copy("condition must be bool, not ")
+    tyText(mut st, mut msg, ty)
+    if Tys.isInt(mut st.tys, ty) {
+      Text.append(mut msg, " (there is no truthiness: compare explicitly, for example x != 0)")
+    }
+    return State.err(mut st, c, line, msg)
+  }
+  return R.R.Ok(t)
+}
+
+fn forStmt(mut st: State.State, c: i32, s: i32) R.R {
+  var name = 0
+  var loE = 0
+  var hiE = -1
+  var bstart = 0
+  var bn = 0
+  var line = 0
+  match st.ast.stmts[s] {
+    Ast.Stmt.For(nm, lo, hi, bs, n2, ln) => {
+      name = nm
+      loE = lo
+      hiE = hi
+      bstart = bs
+      bn = n2
+      line = ln
+    }
+    _ => {}
+  }
+  State.pushScope(mut st, c)
+  if hiE >= 0 {
+    let lov = try CE.expr(mut st, c, loE, -1)
+    let lty = State.tyOf(mut st, lov)
+    var lo2 = lov
+    var hiv = 0
+    if isLiteral(mut st, loE) && !isLiteral(mut st, hiE) {
+      hiv = try CE.expr(mut st, c, hiE, -1)
+      let hty = State.tyOf(mut st, hiv)
+      let lo0 = try CE.expr(mut st, c, loE, hty)
+      lo2 = try CE.coerce(mut st, c, lo0, hty, line)
+    } else {
+      let hi0 = try CE.expr(mut st, c, hiE, lty)
+      hiv = try CE.coerce(mut st, c, hi0, lty, line)
+    }
+    let rty = State.tyOf(mut st, lo2)
+    if !Tys.isInt(mut st.tys, rty) {
+      return errTy(mut st, c, line, "a range must be over integers, not ", rty, "")
+    }
+    let slot = try newLocal(mut st, c, name, rty, false, line)
+    let body = try inLoop(mut st, c, line, bstart, bn)
+    State.mkStmt(mut st, line, Tir.StmtBody.Range(
+        slot, lo2, hiv, Tys.isSigned(mut st.tys, rty), body, bn,
+    ))
+    State.popScope(mut st, c)
+    return R.R.Ok(0)
+  }
+  let seq = try CE.expr(mut st, c, loE, -1)
+  let sty = State.tyOf(mut st, seq)
+  let k = Tys.kind(mut st.tys, sty)
+  if k == Tys.K_STR {
+    let slot = try newLocal(mut st, c, name, Tys.CHAR, false, line)
+    let body = try inLoop(mut st, c, line, bstart, bn)
+    State.mkStmt(mut st, line, Tir.StmtBody.Chars(slot, seq, body, bn))
+    State.popScope(mut st, c)
+    return R.R.Ok(0)
+  }
+  if k == Tys.K_ARRAY || k == Tys.K_SLICE || k == Tys.K_VEC {
+    let elem = Tys.elem(mut st.tys, sty)
+    if Flow.hasVec(mut st.tys, elem) {
+      return errTy(
+        mut st, c, line, "the loop variable would be a copy of a ", elem,
+        ", which owns a [*]T; loop over the indexes and use v[i] instead",
+      )
+    }
+    var noOthers: [*]i32 = []
+    var view = seq
+    if k != Tys.K_SLICE { view = try CE.seq(mut st, c, seq, line, noOthers) }
+    let slot = try newLocal(mut st, c, name, elem, false, line)
+    let body = try inLoop(mut st, c, line, bstart, bn)
+    // 循环持有的是进入循环时的缓冲区；循环体里 push / pop / 整体赋值 / 当 mut 实参都会让它失效
+    if k == Tys.K_VEC {
+      if Flow.stmtsMutateVec(mut st.tir, mut st.tys, body, bn, seq) {
+        return State.err(
+          mut st,
+          c,
+          line,
+          "the loop body changes the [*]T it is iterating over; collect the changes and apply them after the loop",
+        )
+      }
+    }
+    State.mkStmt(mut st, line, Tir.StmtBody.Each(slot, view, body, bn))
+    State.popScope(mut st, c)
+    return R.R.Ok(0)
+  }
+  return errTy(mut st, c, line, "cannot iterate over ", sty, "")
+}
+
+// 正在检查的 match 是不是“消费”式的：被匹配的值是临时值，绑定拥有 [*]T 的字段时可以把它搬走
+fn matchStmt(mut st: State.State, c: i32, s: i32) R.R {
+  var argE = 0
+  var armsStart = 0
+  var armsN = 0
+  var line = 0
+  match st.ast.stmts[s] {
+    Ast.Stmt.Match(a, as, an, ln) => {
+      argE = a
+      armsStart = as
+      armsN = an
+      line = ln
+    }
+    _ => {}
+  }
+  let arg0 = try CE.expr(mut st, c, argE, -1)
+  let ty = State.tyOf(mut st, arg0)
+  let k = Tys.kind(mut st.tys, ty)
+  var kindOk = Tys.isInt(mut st.tys, ty)
+  if k == Tys.K_CHAR { kindOk = true }
+  if k == Tys.K_BOOL { kindOk = true }
+  if k == Tys.K_ENUM { kindOk = true }
+  if !kindOk {
+    return errTy(mut st, c, line, "cannot match on ", ty, "")
+  }
+  // 拥有 [*]T 的值：move x、调用结果、vec.pop 先放进一个隐藏局部变量（出口统一释放没被绑走的部分），
+  // 再对它做 match；普通位置只能绑定可复制的字段
+  var consume = false
+  if Flow.hasVec(mut st.tys, ty) {
+    match st.tir.exprs[arg0] {
+      Tir.Expr.Move(_, _) => { consume = true }
+      Tir.Expr.Call(_, _, _, _) => { consume = true }
+      Tir.Expr.VecPop(_, _) => { consume = true }
+      _ => {}
+    }
+  }
+  var arg = arg0
+  var preSlot = -1
+  if consume {
+    preSlot = try hiddenLocal(mut st, c, "%match", ty, line)
+    arg = State.mk(mut st, Tir.Expr.Local(ty, preSlot))
+  } else {
+    if Flow.hasVec(mut st.tys, ty) {
+      if !CE.isPlace(mut st, arg) {
+        return errTy(
+          mut st, c, line, "a ", ty,
+          " that owns a [*]T must be a variable, a call result or move x before it is matched",
+        )
+      }
+    }
+  }
+  var pool = Cover.new()
+  let covId = Cover.cov(mut pool, mut st.tys, ty)
+  let before = vec.copy(st.ctxs[c].moved)
+  var out: [*]i32 = []
+  var anyLive = false
+  // 分支体里还可能嵌套 match，它们往 tir.arms 里加自己的分支；所以先收集，最后整块追加，(armsAt, n) 才连续
+  var armList: [*]Tir.Arm = []
+  var i = 0
+  while i < armsN {
+    let a = st.ast.arms[armsStart + i]
+    if Cover.full(mut pool, mut st.tys, covId) {
+      return State.err(
+        mut st, c, a.line, "this arm can never be reached (earlier arms cover every value)",
+      )
+    }
+    State.pushScope(mut st, c)
+    st.ctxs[c].moved = vec.copy(before)
+    st.consuming = consume
+    let pat = try pattern(mut st, c, a.pat, ty, true)
+    Cover.add(mut pool, mut st.tys, mut st.tir, covId, pat)
+    let bs = try block(mut st, c, a.body, a.n)
+    State.popScope(mut st, c)
+    vec.push(mut armList, Tir.Arm{pat: pat, body: bs, n: a.n})
+    let after = vec.copy(st.ctxs[c].moved)
+    if mergeBranch(mut st, bs, a.n, after, mut out) { anyLive = true }
+    i += 1
+  }
+  if anyLive {
+    st.ctxs[c].moved = move out
+  } else {
+    st.ctxs[c].moved = vec.copy(before)
+  }
+  if !Cover.full(mut pool, mut st.tys, covId) {
+    var miss: [*]u8 = []
+    Cover.missing(mut pool, mut st.tys, mut st.strs, covId, mut miss)
+    var msg: [*]u8 = vec.copy("match is not exhaustive: ")
+    Text.append(mut msg, miss)
+    Text.append(mut msg, " (add the missing arms or _ =>)")
+    return State.err(mut st, c, line, msg)
+  }
+  let armsAt = len(st.tir.arms)
+  for k in 0..len(armList) { vec.push(mut st.tir.arms, armList[k]) }
+  if preSlot >= 0 {
+    let pre = State.mkStmt(mut st, 0, Tir.StmtBody.Let(preSlot, arg0))
+    let preMatch = State.mkStmt(mut st, 0, Tir.StmtBody.Match(arg, armsAt, armsN, consume))
+    var pair: [*]i32 = []
+    vec.push(mut pair, pre)
+    vec.push(mut pair, preMatch)
+    State.mkStmt(mut st, line, Tir.StmtBody.Block(State.pushList(mut st, pair), 2))
+    return R.R.Ok(0)
+  }
+  State.mkStmt(mut st, line, Tir.StmtBody.Match(arg, armsAt, armsN, consume))
+  return R.R.Ok(0)
+}
+
+// ---------------------------------------------------------------- 模式
+
+fn pattern(mut st: State.State, c: i32, p: i32, ty: i32, top: bool) R.R {
+  match st.ast.pats[p] {
+    Ast.Pattern.Wild(_) => {
+      vec.push(mut st.tir.pats, Tir.Pat.Wild)
+      return R.R.Ok(len(st.tir.pats) - 1)
+    }
+    Ast.Pattern.Bind(name, line) => {
+      if Flow.hasVec(mut st.tys, ty) {
+        if top {
+          var msg: [*]u8 = []
+          sym(mut st, mut msg, name)
+          Text.append(mut msg, " would bind a whole ")
+          tyText(mut st, mut msg, ty)
+          Text.append(mut msg, ", which owns a [*]T; bind its fields instead")
+          return State.err(mut st, c, line, msg)
+        }
+        if !st.consuming {
+          var msg: [*]u8 = vec.copy("binding ")
+          sym(mut st, mut msg, name)
+          Text.append(mut msg, " would copy a ")
+          tyText(mut st, mut msg, ty)
+          Text.append(
+            mut msg,
+            ", which owns a [*]T; match a value you move (match move x { ... }), a call result or vec.pop",
+          )
+          return State.err(mut st, c, line, msg)
+        }
+      }
+      let slot = try newLocal(mut st, c, name, ty, false, line)
+      vec.push(mut st.tir.pats, Tir.Pat.Bind(slot))
+      return R.R.Ok(len(st.tir.pats) - 1)
+    }
+    Ast.Pattern.Or(astart, an, line) => {
+      // 子模式的下标要连成一段：先收到一个临时数组，最后整段追加（子模式自己还会往 lists 里写）
+      var subs: [*]i32 = []
+      var i = 0
+      while i < an {
+        let alt = st.ast.lists[astart + i]
+        match st.ast.pats[alt] {
+          Ast.Pattern.Bind(_, _) => {
+            return State.err(mut st, c, line, "an alternative (|) cannot bind a name")
+          }
+          _ => {}
+        }
+        let t = try pattern(mut st, c, alt, ty, top)
+        if Cover.hasBind(mut st.tir, t) {
+          return State.err(mut st, c, line, "an alternative (|) cannot bind a name")
+        }
+        vec.push(mut subs, t)
+        i += 1
+      }
+      let start = State.pushList(mut st, subs)
+      vec.push(mut st.tir.pats, Tir.Pat.Or(start, an))
+      return R.R.Ok(len(st.tir.pats) - 1)
+    }
+    Ast.Pattern.Lit(value, line) => {
+      let v0 = try CE.expr(mut st, c, value, ty)
+      let v = try CE.coerce(mut st, c, v0, ty, line)
+      let k = Tys.kind(mut st.tys, ty)
+      var litOk = Tys.isInt(mut st.tys, ty)
+      if k == Tys.K_CHAR { litOk = true }
+      if k == Tys.K_BOOL { litOk = true }
+      if !litOk {
+        return errTy(mut st, c, line, "a literal pattern cannot match ", ty, "")
+      }
+      let cv = try constVal(mut st, c, v, line)
+      vec.push(mut st.tir.pats, Tir.Pat.Eq(cvalNum(mut st, cv)))
+      return R.R.Ok(len(st.tir.pats) - 1)
+    }
+    Ast.Pattern.Range(loE, hiE, line) => {
+      let k = Tys.kind(mut st.tys, ty)
+      var intOk = Tys.isInt(mut st.tys, ty)
+      if k == Tys.K_CHAR { intOk = true }
+      if !intOk {
+        return State.err(mut st, c, line, "a range pattern needs an integer or a char")
+      }
+      let lo0 = try CE.expr(mut st, c, loE, ty)
+      let lo1 = try CE.coerce(mut st, c, lo0, ty, line)
+      let loCv = try constVal(mut st, c, lo1, line)
+      let lo = cvalNum(mut st, loCv)
+      let hi0 = try CE.expr(mut st, c, hiE, ty)
+      let hi1 = try CE.coerce(mut st, c, hi0, ty, line)
+      let hiCv = try constVal(mut st, c, hi1, line)
+      let hi = cvalNum(mut st, hiCv)
+      let signed = Tys.isSigned(mut st.tys, ty)
+      // 无符号时按位模式比较（参考实现的 lo >>> 0 > hi >>> 0）
+      var empty = false
+      if signed {
+        if lo > hi { empty = true }
+      } else if lo < 0 {
+        if hi >= 0 { empty = true }
+      } else if hi >= 0 {
+        if lo > hi { empty = true }
+      }
+      if empty { return State.err(mut st, c, line, "empty range pattern") }
+      vec.push(mut st.tir.pats, Tir.Pat.Range(lo, hi, signed))
+      return R.R.Ok(len(st.tir.pats) - 1)
+    }
+    Ast.Pattern.Variant(ps, pn, as, an, line) => {
+      if Tys.kind(mut st.tys, ty) != Tys.K_ENUM {
+        var msg: [*]u8 = []
+        joinPath(mut st, mut msg, ps, pn)
+        Text.append(mut msg, " is not a value of ")
+        tyText(mut st, mut msg, ty)
+        return State.err(mut st, c, line, msg)
+      }
+      let r = try CheckCall.resolvePath(mut st, c, ps, pn, line)
+      var isVar = false
+      var ety = 0
+      var tag = 0
+      match st.resolved[r] {
+        State.Resolved.Variant(a, b) => {
+          isVar = true
+          ety = a
+          tag = b
+        }
+        _ => {}
+      }
+      if !isVar || ety != ty {
+        var msg: [*]u8 = []
+        joinPath(mut st, mut msg, ps, pn)
+        Text.append(mut msg, " is not a variant of ")
+        sym(mut st, mut msg, Tys.nameOf(mut st.tys, ty))
+        return State.err(mut st, c, line, msg)
+      }
+      let nf = Tys.variantFieldCount(mut st.tys, ty, tag)
+      if an != nf {
+        var msg: [*]u8 = []
+        joinPath(mut st, mut msg, ps, pn)
+        Text.append(mut msg, " has ")
+        num(mut msg, nf)
+        Text.append(mut msg, " field(s), the pattern has ")
+        num(mut msg, an)
+        return State.err(mut st, c, line, msg)
+      }
+      var subs: [*]i32 = []
+      var i = 0
+      while i < an {
+        let ft = Tys.variantFieldTy(mut st.tys, ty, tag, i)
+        let sub = try pattern(mut st, c, st.ast.lists[as + i], ft, false)
+        vec.push(mut subs, sub)
+        i += 1
+      }
+      let start = State.pushList(mut st, subs)
+      vec.push(mut st.tir.pats, Tir.Pat.Variant(tag, start, an))
+      return R.R.Ok(len(st.tir.pats) - 1)
+    }
+  }
+  return R.R.Ok(0)
+}

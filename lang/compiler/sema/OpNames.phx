@@ -1,0 +1,90 @@
+/*
+ * OpNames：Wasm 操作码 → 名字（名字与参考实现的 SIMPLE_OPS / MEM_OPS 相同）。
+ *
+ * 操作码用 ir/Ops.phx 的常量（Tir 的 Op 就存操作码）；只列编译器会生成的指令。
+ * 0xFC 前缀的两条饱和转换写成 0xFC00 | 子操作码，名字也照 参考实现。
+ * 名字只用于报错（例如 constant expression traps (i32.div_s)）。
+ */
+use Ops = ir/Ops
+use Text = std/Text
+
+/** 把操作码的名字接在 out 后面；不认识的操作码写成 opN（N 是十进制操作码）。 */
+pub fn name(op: i32, mut out: [*]u8) {
+  if op == Ops.UNREACHABLE { Text.append(mut out, "unreachable"); return }
+  if op == Ops.NOP { Text.append(mut out, "nop"); return }
+  if op == Ops.RETURN { Text.append(mut out, "return"); return }
+  if op == Ops.DROP { Text.append(mut out, "drop"); return }
+  if op == Ops.SELECT { Text.append(mut out, "select"); return }
+  if op == Ops.I32_EQZ { Text.append(mut out, "i32.eqz"); return }
+  if op == Ops.I32_EQ { Text.append(mut out, "i32.eq"); return }
+  if op == Ops.I32_NE { Text.append(mut out, "i32.ne"); return }
+  if op == Ops.I32_LT_S { Text.append(mut out, "i32.lt_s"); return }
+  if op == Ops.I32_LT_U { Text.append(mut out, "i32.lt_u"); return }
+  if op == Ops.I32_GT_S { Text.append(mut out, "i32.gt_s"); return }
+  if op == Ops.I32_GT_U { Text.append(mut out, "i32.gt_u"); return }
+  if op == Ops.I32_LE_S { Text.append(mut out, "i32.le_s"); return }
+  if op == Ops.I32_LE_U { Text.append(mut out, "i32.le_u"); return }
+  if op == Ops.I32_GE_S { Text.append(mut out, "i32.ge_s"); return }
+  if op == Ops.I32_GE_U { Text.append(mut out, "i32.ge_u"); return }
+  if op == Ops.F32_EQ { Text.append(mut out, "f32.eq"); return }
+  if op == Ops.F32_NE { Text.append(mut out, "f32.ne"); return }
+  if op == Ops.F32_LT { Text.append(mut out, "f32.lt"); return }
+  if op == Ops.F32_GT { Text.append(mut out, "f32.gt"); return }
+  if op == Ops.F32_LE { Text.append(mut out, "f32.le"); return }
+  if op == Ops.F32_GE { Text.append(mut out, "f32.ge"); return }
+  if op == Ops.I32_CLZ { Text.append(mut out, "i32.clz"); return }
+  if op == Ops.I32_CTZ { Text.append(mut out, "i32.ctz"); return }
+  if op == Ops.I32_POPCNT { Text.append(mut out, "i32.popcnt"); return }
+  if op == Ops.I32_ADD { Text.append(mut out, "i32.add"); return }
+  if op == Ops.I32_SUB { Text.append(mut out, "i32.sub"); return }
+  if op == Ops.I32_MUL { Text.append(mut out, "i32.mul"); return }
+  if op == Ops.I32_DIV_S { Text.append(mut out, "i32.div_s"); return }
+  if op == Ops.I32_DIV_U { Text.append(mut out, "i32.div_u"); return }
+  if op == Ops.I32_REM_S { Text.append(mut out, "i32.rem_s"); return }
+  if op == Ops.I32_REM_U { Text.append(mut out, "i32.rem_u"); return }
+  if op == Ops.I32_AND { Text.append(mut out, "i32.and"); return }
+  if op == Ops.I32_OR { Text.append(mut out, "i32.or"); return }
+  if op == Ops.I32_XOR { Text.append(mut out, "i32.xor"); return }
+  if op == Ops.I32_SHL { Text.append(mut out, "i32.shl"); return }
+  if op == Ops.I32_SHR_S { Text.append(mut out, "i32.shr_s"); return }
+  if op == Ops.I32_SHR_U { Text.append(mut out, "i32.shr_u"); return }
+  if op == Ops.I32_ROTL { Text.append(mut out, "i32.rotl"); return }
+  if op == Ops.I32_ROTR { Text.append(mut out, "i32.rotr"); return }
+  if op == Ops.F32_ABS { Text.append(mut out, "f32.abs"); return }
+  if op == Ops.F32_NEG { Text.append(mut out, "f32.neg"); return }
+  if op == Ops.F32_CEIL { Text.append(mut out, "f32.ceil"); return }
+  if op == Ops.F32_FLOOR { Text.append(mut out, "f32.floor"); return }
+  if op == Ops.F32_TRUNC { Text.append(mut out, "f32.trunc"); return }
+  if op == Ops.F32_NEAREST { Text.append(mut out, "f32.nearest"); return }
+  if op == Ops.F32_SQRT { Text.append(mut out, "f32.sqrt"); return }
+  if op == Ops.F32_ADD { Text.append(mut out, "f32.add"); return }
+  if op == Ops.F32_SUB { Text.append(mut out, "f32.sub"); return }
+  if op == Ops.F32_MUL { Text.append(mut out, "f32.mul"); return }
+  if op == Ops.F32_DIV { Text.append(mut out, "f32.div"); return }
+  if op == Ops.F32_MIN { Text.append(mut out, "f32.min"); return }
+  if op == Ops.F32_MAX { Text.append(mut out, "f32.max"); return }
+  if op == Ops.F32_COPYSIGN { Text.append(mut out, "f32.copysign"); return }
+  if op == Ops.I32_TRUNC_F32_S { Text.append(mut out, "i32.trunc_f32_s"); return }
+  if op == Ops.I32_TRUNC_F32_U { Text.append(mut out, "i32.trunc_f32_u"); return }
+  if op == Ops.F32_CONVERT_I32_S { Text.append(mut out, "f32.convert_i32_s"); return }
+  if op == Ops.F32_CONVERT_I32_U { Text.append(mut out, "f32.convert_i32_u"); return }
+  if op == Ops.I32_REINTERPRET_F32 { Text.append(mut out, "i32.reinterpret_f32"); return }
+  if op == Ops.F32_REINTERPRET_I32 { Text.append(mut out, "f32.reinterpret_i32"); return }
+  if op == Ops.I32_EXTEND8_S { Text.append(mut out, "i32.extend8_s"); return }
+  if op == Ops.I32_EXTEND16_S { Text.append(mut out, "i32.extend16_s"); return }
+  if op == Ops.I32_TRUNC_SAT_F32_S { Text.append(mut out, "i32.trunc_sat_f32_s"); return }
+  if op == Ops.I32_TRUNC_SAT_F32_U { Text.append(mut out, "i32.trunc_sat_f32_u"); return }
+  if op == Ops.I32_LOAD { Text.append(mut out, "i32.load"); return }
+  if op == Ops.F32_LOAD { Text.append(mut out, "f32.load"); return }
+  if op == Ops.I32_LOAD8_S { Text.append(mut out, "i32.load8_s"); return }
+  if op == Ops.I32_LOAD8_U { Text.append(mut out, "i32.load8_u"); return }
+  if op == Ops.I32_LOAD16_S { Text.append(mut out, "i32.load16_s"); return }
+  if op == Ops.I32_LOAD16_U { Text.append(mut out, "i32.load16_u"); return }
+  if op == Ops.I32_STORE { Text.append(mut out, "i32.store"); return }
+  if op == Ops.F32_STORE { Text.append(mut out, "f32.store"); return }
+  if op == Ops.I32_STORE8 { Text.append(mut out, "i32.store8"); return }
+  if op == Ops.I32_STORE16 { Text.append(mut out, "i32.store16"); return }
+  Text.append(mut out, "op")
+  let t = Text.fromInt(op)
+  Text.append(mut out, t)
+}

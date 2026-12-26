@@ -1,0 +1,12 @@
+/*
+ * LinuxX64：x86-64 Linux 的系统调用号（asm/unistd_64.h，和 arm64、riscv64 用的通用表不同，见 base/Linux）。
+ * 打开标志、AT_FDCWD、SEEK_* 各处理器相同，仍在 base/Linux。
+ */
+
+pub const SYS_READ: i32 = 0
+pub const SYS_WRITE: i32 = 1
+pub const SYS_CLOSE: i32 = 3
+pub const SYS_GETDENTS64: i32 = 217
+pub const SYS_LSEEK: i32 = 8
+pub const SYS_EXIT_GROUP: i32 = 231
+pub const SYS_OPENAT: i32 = 257

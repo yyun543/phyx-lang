@@ -1,0 +1,68 @@
+/*
+ * Target：`phx build --target` 的目标名 = 处理器 + 运行环境。名字和这张表是唯一的来源：
+ * 命令行解析、用法说明、测试都从这里取，不各抄一份。
+ *
+ *   let t = Target.parse("aarch64-linux")      // t.cpu < 0 表示不认识
+ *   Target.nameOf(t)                            // "aarch64-linux"
+ *   Target.listing()                            // "rv32, aarch64, aarch64-linux, aarch64-macos, rv64, rv64-linux, x86_64-linux, x86_64, x86_64-macos"（给用法说明）
+ *
+ * 新增一个目标：在 at() 里加一行，COUNT 加一；cli/Exec 里按 cpu 和 env 分派的地方各加一个分支。
+ */
+use Env = base/Env
+use Text = std/Text
+
+pub const RV32: i32 = 0
+pub const A64: i32 = 1
+pub const RV64: i32 = 2
+pub const X64: i32 = 3
+
+const COUNT: i32 = 9
+
+pub struct Target { cpu: i32, env: i32 }
+
+fn at(i: i32) Target {
+  if i == 0 { return Target{cpu: RV32, env: Env.BARE} }
+  if i == 1 { return Target{cpu: A64, env: Env.BARE} }
+  if i == 2 { return Target{cpu: A64, env: Env.LINUX} }
+  if i == 3 { return Target{cpu: A64, env: Env.MACOS} }
+  if i == 4 { return Target{cpu: RV64, env: Env.BARE} }
+  if i == 5 { return Target{cpu: RV64, env: Env.LINUX} }
+  if i == 6 { return Target{cpu: X64, env: Env.LINUX} }
+  if i == 7 { return Target{cpu: X64, env: Env.BARE} }
+  return Target{cpu: X64, env: Env.MACOS}
+}
+
+pub fn nameOf(t: Target) [*]u8 {
+  if t.cpu == RV32 { return vec.copy("rv32") }
+  if t.cpu == X64 {
+    if t.env == Env.LINUX { return vec.copy("x86_64-linux") }
+    if t.env == Env.MACOS { return vec.copy("x86_64-macos") }
+    return vec.copy("x86_64")
+  }
+  if t.cpu == RV64 {
+    if t.env == Env.LINUX { return vec.copy("rv64-linux") }
+    return vec.copy("rv64")
+  }
+  if t.env == Env.LINUX { return vec.copy("aarch64-linux") }
+  if t.env == Env.MACOS { return vec.copy("aarch64-macos") }
+  return vec.copy("aarch64")
+}
+
+pub fn parse(name: []u8) Target {
+  for i in 0..COUNT {
+    let t = at(i)
+    let n = nameOf(t)
+    if Text.eq(name, n) { return t }
+  }
+  return Target{cpu: -1, env: -1}
+}
+
+pub fn listing() [*]u8 {
+  var out: [*]u8 = []
+  for i in 0..COUNT {
+    if i > 0 { Text.append(mut out, ", ") }
+    let n = nameOf(at(i))
+    Text.append(mut out, n)
+  }
+  return out
+}

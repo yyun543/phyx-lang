@@ -1,0 +1,682 @@
+/*
+ * Flow：只读 Tir 的流分析（对应 参考实现 末尾的自由函数）。
+ *
+ * 检查器主体（sema/Check*.phx）在赋值、实参、for、return 里用这些函数回答四类问题：
+ *   - 这个位置表达式的根变量是什么（rootOf、pathOf）；
+ *   - 取地址时穿过了哪些动态数组（crossed）；
+ *   - 某个表达式 / 语句会不会改动一个动态数组位置（mutatesVecHere、mutatesVec、stmtsMutateVec）；
+ *   - 一段语句是不是一定“走到结尾”（terminates）或“顺着走”（leaves、breaks），以及里面有没有调用（hasCall）。
+ *
+ * 与参考实现的差别只在表示：Tir 的表达式、语句、模式都在池里，节点用整数下标；参考实现的“路径”是
+ * {root, steps: string[]}，这里换成 Root + Path（根 + arena 里的一串 (kind, bits) 步）。
+ * 语义逐条对照 参考实现，包括：
+ *   - 变量下标和变量切片记作“通配步”（kind = STEP_ANY），和任何步算相同；
+ *   - field 步是 (STEP_FIELD, 字段号)，常量下标步是 (STEP_INDEX, 下标位模式)；
+ *   - covers 要求同一根、a 的步是 b 的前缀；overlaps 要求同一根、公共前缀里每一步相同或通配。
+ *
+ * 路径的步放在调用者给的 arena（[*]i32，每个步两个整数）里，Path 只记 (start, n)：
+ * 这样 Path 是可复制的值，covers/overlaps 不需要拥有缓冲区，也不用为每次 pathOf 分配。
+ * 递归深度 = 表达式/语句的嵌套深度，与参考实现相同。
+ */
+use Tys = ir/Tys
+use Tir = ir/Tir
+
+// 路径的一步：kind 是下面三个常量之一，bits 是字段号或常量下标的位模式（通配步不看 bits）
+pub const STEP_FIELD: i32 = 0
+pub const STEP_INDEX: i32 = 1
+pub const STEP_ANY: i32 = 2
+
+// rootOf 的结果：ok 为 false 表示不是位置（临时值）
+pub struct Root { ok: bool, isGlobal: bool, id: i32 }
+
+// 路径：根 + arena 里 [start, start + 2*n) 的 n 个步（每步 kind、bits 两个整数）
+pub struct Path { ok: bool, isGlobal: bool, rootId: i32, start: i32, n: i32 }
+
+// 位置的根变量；不是位置返回 ok = false（对应 rootOf 返回 null）
+pub fn rootOf(mut t: Tir.Tir, e: i32) Root {
+  match t.exprs[e] {
+    Tir.Expr.Local(_, slot) => return Root{ok: true, isGlobal: false, id: slot}
+    Tir.Expr.Global(_, id) => return Root{ok: true, isGlobal: true, id: id}
+    Tir.Expr.Field(_, base, _) => return rootOf(mut t, base)
+    Tir.Expr.Index(_, base, _) => return rootOf(mut t, base)
+    Tir.Expr.Slice(_, base, _, _) => return rootOf(mut t, base)
+    Tir.Expr.View(_, base) => return rootOf(mut t, base)
+    _ => return Root{ok: false, isGlobal: false, id: 0}
+  }
+}
+
+// 表达式的直接子表达式（先父后子地遍历时用），顺序与参考实现的 childExprs 相同。
+// 一串子节点在 Tir.lists 里，实参在 Tir.args 里。
+pub fn childExprs(mut t: Tir.Tir, e: i32, mut out: [*]i32) {
+  match t.exprs[e] {
+    Tir.Expr.Field(_, base, _) => vec.push(mut out, base)
+    Tir.Expr.View(_, base) => vec.push(mut out, base)
+    Tir.Expr.Len(_, base) => vec.push(mut out, base)
+    Tir.Expr.Index(_, base, index) => {
+      vec.push(mut out, base)
+      vec.push(mut out, index)
+    }
+    Tir.Expr.Slice(_, base, lo, hi) => {
+      vec.push(mut out, base)
+      if lo >= 0 { vec.push(mut out, lo) }
+      if hi >= 0 { vec.push(mut out, hi) }
+    }
+    Tir.Expr.Op(_, _, start, n, _) => {
+      for i in 0..n { vec.push(mut out, t.lists[start + i]) }
+    }
+    Tir.Expr.Same(_, arg) => vec.push(mut out, arg)
+    Tir.Expr.Not(_, arg) => vec.push(mut out, arg)
+    Tir.Expr.And(_, a, b) => {
+      vec.push(mut out, a)
+      vec.push(mut out, b)
+    }
+    Tir.Expr.Or(_, a, b) => {
+      vec.push(mut out, a)
+      vec.push(mut out, b)
+    }
+    Tir.Expr.Call(_, _, start, n) => {
+      for i in 0..n { vec.push(mut out, t.args[start + i].e) }
+    }
+    Tir.Expr.CallI(_, f, start, n) => {
+      vec.push(mut out, f)
+      for i in 0..n { vec.push(mut out, t.args[start + i].e) }
+    }
+    Tir.Expr.Struct(_, start, n) => {
+      for i in 0..n { vec.push(mut out, t.lists[start + i]) }
+    }
+    Tir.Expr.Array(_, start, n) => {
+      for i in 0..n { vec.push(mut out, t.lists[start + i]) }
+    }
+    Tir.Expr.Repeat(_, value, _) => vec.push(mut out, value)
+    Tir.Expr.Tab(_, _, _, _, body) => vec.push(mut out, body)
+    Tir.Expr.VecPush(_, v, x) => {
+      vec.push(mut out, v)
+      vec.push(mut out, x)
+    }
+    Tir.Expr.VecPop(_, v) => vec.push(mut out, v)
+    Tir.Expr.VecCopy(_, src) => vec.push(mut out, src)
+    Tir.Expr.Variant(_, _, start, n) => {
+      for i in 0..n { vec.push(mut out, t.lists[start + i]) }
+    }
+    _ => {}
+  }
+}
+
+// 表达式取地址时穿过的动态数组位置：v[i].items 穿过 v，v[i].items[j] 穿过 v[i].items 和 v。
+pub fn crossed(mut t: Tir.Tir, mut tys: Tys.Tys, e: i32, mut out: [*]i32) {
+  match t.exprs[e] {
+    Tir.Expr.View(_, base) => {
+      if Tys.kind(mut tys, Tir.tyOf(mut t, base)) == Tys.K_VEC {
+        vec.push(mut out, base)
+        crossed(mut t, mut tys, base, mut out)
+      } else {
+        crossed(mut t, mut tys, base, mut out)
+      }
+    }
+    Tir.Expr.Field(_, base, _) => crossed(mut t, mut tys, base, mut out)
+    Tir.Expr.Index(_, base, _) => crossed(mut t, mut tys, base, mut out)
+    Tir.Expr.Slice(_, base, _, _) => crossed(mut t, mut tys, base, mut out)
+    _ => {}
+  }
+}
+
+// 这个类型的值是不是拥有某个 [*]T 的缓冲区（参考实现的 hasVec）。
+// 结构体、枚举的字段在 Tys 的 fieldTys 里；类型不会经过 [*] 包含自己，所以不会递归不终止。
+pub fn hasVec(mut tys: Tys.Tys, ty: i32) bool {
+  let k = Tys.kind(mut tys, ty)
+  if k == Tys.K_VEC { return true }
+  if k == Tys.K_ARRAY { return hasVec(mut tys, Tys.elem(mut tys, ty)) }
+  if k == Tys.K_STRUCT {
+    let d = tys.structs[tys.tys[ty].a]
+    for i in 0..d.n {
+      if hasVec(mut tys, tys.fieldTys[d.start + i]) { return true }
+    }
+    return false
+  }
+  if k == Tys.K_ENUM {
+    let e = tys.enums[tys.tys[ty].a]
+    for i in 0..e.n {
+      let v = tys.variants[e.start + i]
+      for j in 0..v.n {
+        if hasVec(mut tys, tys.fieldTys[v.start + j]) { return true }
+      }
+    }
+    return false
+  }
+  return false
+}
+
+// 同一根：都是同一个局部变量号，或都是同一个模块变量号
+pub fn sameRoot(a: Path, b: Path) bool {
+  if !a.ok || !b.ok { return false }
+  if a.isGlobal != b.isGlobal { return false }
+  return a.rootId == b.rootId
+}
+
+// arena 里 a 的第 i 步和 b 的第 i 步相同（通配步和任何步相同）
+fn stepSame(mut arena: [*]i32, a: Path, b: Path, i: i32) bool {
+  let ka = arena[a.start + 2 * i]
+  let kb = arena[b.start + 2 * i]
+  if ka == STEP_ANY || kb == STEP_ANY { return true }
+  return ka == kb && arena[a.start + 2 * i + 1] == arena[b.start + 2 * i + 1]
+}
+
+// a 是 b 的前缀或与 b 相同：a 所在的区域包含 b
+pub fn covers(mut arena: [*]i32, a: Path, b: Path) bool {
+  if !sameRoot(a, b) || a.n > b.n { return false }
+  for i in 0..a.n {
+    if !stepSame(mut arena, a, b, i) { return false }
+  }
+  return true
+}
+
+// 两个位置重叠：同一个根，并且一条路径是另一条的前缀（公共前缀里每一步相同或通配）
+pub fn overlaps(mut arena: [*]i32, a: Path, b: Path) bool {
+  if !sameRoot(a, b) { return false }
+  var n = a.n
+  if b.n < n { n = b.n }
+  for i in 0..n {
+    if !stepSame(mut arena, a, b, i) { return false }
+  }
+  return true
+}
+
+// 把一步追加到 arena，路径 p 延长一步
+fn pushStep(mut arena: [*]i32, p: Path, kind: i32, bits: i32) Path {
+  vec.push(mut arena, kind)
+  vec.push(mut arena, bits)
+  return Path{ok: p.ok, isGlobal: p.isGlobal, rootId: p.rootId, start: p.start, n: p.n + 1}
+}
+
+// 位置的访问路径：根变量 + 一串步（字段号、常量下标；变量下标和切片记作通配步）。
+// 不是位置（临时值）返回 ok = false。步按根到叶的顺序追加进 arena，所以子路径的步是连续的。
+pub fn pathOf(mut t: Tir.Tir, mut arena: [*]i32, e: i32) Path {
+  match t.exprs[e] {
+    Tir.Expr.Local(_, slot) => {
+      return Path{ok: true, isGlobal: false, rootId: slot, start: len(arena), n: 0}
+    }
+    Tir.Expr.Global(_, id) => {
+      return Path{ok: true, isGlobal: true, rootId: id, start: len(arena), n: 0}
+    }
+    Tir.Expr.View(_, base) => return pathOf(mut t, mut arena, base)
+    Tir.Expr.Field(_, base, index) => {
+      let p = pathOf(mut t, mut arena, base)
+      if !p.ok { return p }
+      return pushStep(mut arena, p, STEP_FIELD, index)
+    }
+    Tir.Expr.Index(_, base, index) => {
+      let p = pathOf(mut t, mut arena, base)
+      if !p.ok { return p }
+      match t.exprs[index] {
+        Tir.Expr.Const(_, bits) => return pushStep(mut arena, p, STEP_INDEX, bits)
+        _ => return pushStep(mut arena, p, STEP_ANY, 0)
+      }
+    }
+    Tir.Expr.Slice(_, base, _, _) => {
+      let p = pathOf(mut t, mut arena, base)
+      if !p.ok { return p }
+      return pushStep(mut arena, p, STEP_ANY, 0)
+    }
+    _ => return Path{ok: false, isGlobal: false, rootId: 0, start: 0, n: 0}
+  }
+}
+
+// 这个节点本身（不含子表达式）会不会改动动态数组位置 P 的缓冲区（搬家、替换、释放）：
+//   - 对 P 本身，或包含 P 的外层动态数组 push / pop；
+//   - 把 P 或者包含 P 的位置当 mut 实参（被调用者可以 push）。mut 切片的元素不含 [*]T 时不能改长度，不算。
+pub fn mutatesVecHere(
+  mut t: Tir.Tir,
+  mut tys: Tys.Tys,
+  e: i32,
+  mut arena: [*]i32,
+  p: Path,
+) bool {
+  match t.exprs[e] {
+    Tir.Expr.Move(_, slot) => {
+      let q = Path{ok: true, isGlobal: false, rootId: slot, start: 0, n: 0}
+      return covers(mut arena, q, p)
+    }
+    Tir.Expr.VecPush(_, v, _) => {
+      let q = pathOf(mut t, mut arena, v)
+      return q.ok && covers(mut arena, q, p)
+    }
+    Tir.Expr.VecPop(_, v) => {
+      let q = pathOf(mut t, mut arena, v)
+      return q.ok && covers(mut arena, q, p)
+    }
+    Tir.Expr.Call(_, _, start, n) => return callMutates(mut t, mut tys, start, n, mut arena, p)
+    Tir.Expr.CallI(_, _, start, n) => return callMutates(mut t, mut tys, start, n, mut arena, p)
+    _ => return false
+  }
+}
+
+fn callMutates(
+  mut t: Tir.Tir,
+  mut tys: Tys.Tys,
+  start: i32,
+  n: i32,
+  mut arena: [*]i32,
+  p: Path,
+) bool {
+  for i in 0..n {
+    let a = t.args[start + i]
+    if !a.isMut { continue }
+    let aty = Tir.tyOf(mut t, a.e)
+    if Tys.kind(mut tys, aty) == Tys.K_SLICE && !hasVec(mut tys, Tys.elem(mut tys, aty)) {
+      continue
+    }
+    let m = pathOf(mut t, mut arena, a.e)
+    if m.ok && covers(mut arena, m, p) { return true }
+  }
+  return false
+}
+
+// 表达式（含子表达式）里有没有改动动态数组位置 P。
+fn mutatesExpr(mut t: Tir.Tir, mut tys: Tys.Tys, e: i32, mut arena: [*]i32, p: Path) bool {
+  if mutatesVecHere(mut t, mut tys, e, mut arena, p) { return true }
+  match t.exprs[e] {
+    Tir.Expr.Field(_, base, _) => return mutatesExpr(mut t, mut tys, base, mut arena, p)
+    Tir.Expr.View(_, base) => return mutatesExpr(mut t, mut tys, base, mut arena, p)
+    Tir.Expr.Len(_, base) => return mutatesExpr(mut t, mut tys, base, mut arena, p)
+    Tir.Expr.Index(_, base, index) => {
+      if mutatesExpr(mut t, mut tys, base, mut arena, p) { return true }
+      return mutatesExpr(mut t, mut tys, index, mut arena, p)
+    }
+    Tir.Expr.Slice(_, base, lo, hi) => {
+      if mutatesExpr(mut t, mut tys, base, mut arena, p) { return true }
+      if lo >= 0 && mutatesExpr(mut t, mut tys, lo, mut arena, p) { return true }
+      if hi >= 0 && mutatesExpr(mut t, mut tys, hi, mut arena, p) { return true }
+      return false
+    }
+    Tir.Expr.Op(_, _, start, n, _) => return listMutates(mut t, mut tys, start, n, mut arena, p)
+    Tir.Expr.Same(_, arg) => return mutatesExpr(mut t, mut tys, arg, mut arena, p)
+    Tir.Expr.Not(_, arg) => return mutatesExpr(mut t, mut tys, arg, mut arena, p)
+    Tir.Expr.And(_, a, b) => {
+      if mutatesExpr(mut t, mut tys, a, mut arena, p) { return true }
+      return mutatesExpr(mut t, mut tys, b, mut arena, p)
+    }
+    Tir.Expr.Or(_, a, b) => {
+      if mutatesExpr(mut t, mut tys, a, mut arena, p) { return true }
+      return mutatesExpr(mut t, mut tys, b, mut arena, p)
+    }
+    Tir.Expr.Call(_, _, start, n) => return argsMutate(mut t, mut tys, start, n, mut arena, p)
+    Tir.Expr.CallI(_, f, start, n) => {
+      if mutatesExpr(mut t, mut tys, f, mut arena, p) { return true }
+      return argsMutate(mut t, mut tys, start, n, mut arena, p)
+    }
+    Tir.Expr.Struct(_, start, n) => return listMutates(mut t, mut tys, start, n, mut arena, p)
+    Tir.Expr.Array(_, start, n) => return listMutates(mut t, mut tys, start, n, mut arena, p)
+    Tir.Expr.Repeat(_, value, _) => return mutatesExpr(mut t, mut tys, value, mut arena, p)
+    Tir.Expr.Tab(_, _, _, _, body) => return mutatesExpr(mut t, mut tys, body, mut arena, p)
+    Tir.Expr.VecPush(_, v, x) => {
+      if mutatesExpr(mut t, mut tys, v, mut arena, p) { return true }
+      return mutatesExpr(mut t, mut tys, x, mut arena, p)
+    }
+    Tir.Expr.VecPop(_, v) => return mutatesExpr(mut t, mut tys, v, mut arena, p)
+    Tir.Expr.VecCopy(_, src) => return mutatesExpr(mut t, mut tys, src, mut arena, p)
+    Tir.Expr.Variant(_, _, start, n) => return listMutates(mut t, mut tys, start, n, mut arena, p)
+    _ => return false
+  }
+}
+
+fn listMutates(mut t: Tir.Tir, mut tys: Tys.Tys, start: i32, n: i32, mut arena: [*]i32, p: Path) bool {
+  for i in 0..n {
+    if mutatesExpr(mut t, mut tys, t.lists[start + i], mut arena, p) { return true }
+  }
+  return false
+}
+
+fn argsMutate(mut t: Tir.Tir, mut tys: Tys.Tys, start: i32, n: i32, mut arena: [*]i32, p: Path) bool {
+  for i in 0..n {
+    if mutatesExpr(mut t, mut tys, t.args[start + i].e, mut arena, p) { return true }
+  }
+  return false
+}
+
+// 表达式（含子表达式）里有没有改动动态数组位置 P（P 是表达式，必须是位置）。
+pub fn mutatesVec(mut t: Tir.Tir, mut tys: Tys.Tys, e: i32, p: i32) bool {
+  var arena: [*]i32 = []
+  let pp = pathOf(mut t, mut arena, p)
+  if !pp.ok { return false }
+  return mutatesExpr(mut t, mut tys, e, mut arena, pp)
+}
+
+// 语句里的表达式有没有改动动态数组位置 p（p 已经解析成路径）
+fn stmtExprsMutate(mut t: Tir.Tir, mut tys: Tys.Tys, start: i32, n: i32, mut arena: [*]i32, p: Path) bool {
+  for i in 0..n {
+    if stmtMutates(mut t, mut tys, t.lists[start + i], mut arena, p) { return true }
+  }
+  return false
+}
+
+fn stmtMutates(mut t: Tir.Tir, mut tys: Tys.Tys, s: i32, mut arena: [*]i32, p: Path) bool {
+  match t.stmts[s].body {
+    Tir.StmtBody.Let(_, init) => return mutatesExpr(mut t, mut tys, init, mut arena, p)
+    Tir.StmtBody.Assign(target, value, _, _) => {
+      if mutatesExpr(mut t, mut tys, target, mut arena, p) { return true }
+      return mutatesExpr(mut t, mut tys, value, mut arena, p)
+    }
+    Tir.StmtBody.Expr(e) => return mutatesExpr(mut t, mut tys, e, mut arena, p)
+    Tir.StmtBody.If(c, ts, tn, es, en) => {
+      if mutatesExpr(mut t, mut tys, c, mut arena, p) { return true }
+      if stmtExprsMutate(mut t, mut tys, ts, tn, mut arena, p) { return true }
+      return stmtExprsMutate(mut t, mut tys, es, en, mut arena, p)
+    }
+    Tir.StmtBody.While(c, bs, bn) => {
+      if mutatesExpr(mut t, mut tys, c, mut arena, p) { return true }
+      return stmtExprsMutate(mut t, mut tys, bs, bn, mut arena, p)
+    }
+    Tir.StmtBody.Range(_, lo, hi, _, bs, bn) => {
+      if mutatesExpr(mut t, mut tys, lo, mut arena, p) { return true }
+      if mutatesExpr(mut t, mut tys, hi, mut arena, p) { return true }
+      return stmtExprsMutate(mut t, mut tys, bs, bn, mut arena, p)
+    }
+    Tir.StmtBody.Each(_, seq, bs, bn) => {
+      if mutatesExpr(mut t, mut tys, seq, mut arena, p) { return true }
+      return stmtExprsMutate(mut t, mut tys, bs, bn, mut arena, p)
+    }
+    Tir.StmtBody.Chars(_, str, bs, bn) => {
+      if mutatesExpr(mut t, mut tys, str, mut arena, p) { return true }
+      return stmtExprsMutate(mut t, mut tys, bs, bn, mut arena, p)
+    }
+    Tir.StmtBody.Match(arg, astart, an, _) => {
+      if mutatesExpr(mut t, mut tys, arg, mut arena, p) { return true }
+      for i in 0..an {
+        let arm = t.arms[astart + i]
+        if stmtExprsMutate(mut t, mut tys, arm.body, arm.n, mut arena, p) { return true }
+      }
+      return false
+    }
+    Tir.StmtBody.Return(e) => {
+      if e < 0 { return false }
+      return mutatesExpr(mut t, mut tys, e, mut arena, p)
+    }
+    Tir.StmtBody.Block(bs, bn) => return stmtExprsMutate(mut t, mut tys, bs, bn, mut arena, p)
+    _ => return false
+  }
+}
+
+// 对 P（或包含 P 的位置）整体赋值
+fn stmtAssigns(mut t: Tir.Tir, mut tys: Tys.Tys, start: i32, n: i32, mut arena: [*]i32, p: Path) bool {
+  for i in 0..n {
+    let s = t.lists[start + i]
+    match t.stmts[s].body {
+      Tir.StmtBody.Assign(target, _, _, _) => {
+        let tp = pathOf(mut t, mut arena, target)
+        if tp.ok {
+          let ty = Tir.tyOf(mut t, target)
+          if Tys.kind(mut tys, ty) != Tys.K_SLICE && hasVec(mut tys, ty) && covers(mut arena, tp, p) {
+            return true
+          }
+        }
+      }
+      Tir.StmtBody.If(_, ts, tn, es, en) => {
+        if stmtAssigns(mut t, mut tys, ts, tn, mut arena, p) { return true }
+        if stmtAssigns(mut t, mut tys, es, en, mut arena, p) { return true }
+      }
+      Tir.StmtBody.While(_, bs, bn) => {
+        if stmtAssigns(mut t, mut tys, bs, bn, mut arena, p) { return true }
+      }
+      Tir.StmtBody.Range(_, _, _, _, bs, bn) => {
+        if stmtAssigns(mut t, mut tys, bs, bn, mut arena, p) { return true }
+      }
+      Tir.StmtBody.Each(_, _, bs, bn) => {
+        if stmtAssigns(mut t, mut tys, bs, bn, mut arena, p) { return true }
+      }
+      Tir.StmtBody.Chars(_, _, bs, bn) => {
+        if stmtAssigns(mut t, mut tys, bs, bn, mut arena, p) { return true }
+      }
+      Tir.StmtBody.Match(_, astart, an, _) => {
+        for k in 0..an {
+          let arm = t.arms[astart + k]
+          if stmtAssigns(mut t, mut tys, arm.body, arm.n, mut arena, p) { return true }
+        }
+      }
+      Tir.StmtBody.Block(bs, bn) => {
+        if stmtAssigns(mut t, mut tys, bs, bn, mut arena, p) { return true }
+      }
+      _ => {}
+    }
+  }
+  return false
+}
+
+// 语句里有没有改动动态数组位置 P：表达式里的 push / pop / mut 实参，或者对 P（或包含 P 的位置）整体赋值。
+pub fn stmtsMutateVec(mut t: Tir.Tir, mut tys: Tys.Tys, start: i32, n: i32, p: i32) bool {
+  var arena: [*]i32 = []
+  let pp = pathOf(mut t, mut arena, p)
+  if !pp.ok { return false }
+  if stmtExprsMutate(mut t, mut tys, start, n, mut arena, pp) { return true }
+  return stmtAssigns(mut t, mut tys, start, n, mut arena, pp)
+}
+
+// 语句里有没有 break（只下钻 if / match / block：嵌套循环里的 break 不算）
+pub fn breaks(mut t: Tir.Tir, start: i32, n: i32) bool {
+  for i in 0..n {
+    match t.stmts[t.lists[start + i]].body {
+      Tir.StmtBody.Break => return true
+      Tir.StmtBody.If(_, ts, tn, es, en) => {
+        if breaks(mut t, ts, tn) || breaks(mut t, es, en) { return true }
+      }
+      Tir.StmtBody.Match(_, astart, an, _) => {
+        for k in 0..an {
+          let arm = t.arms[astart + k]
+          if breaks(mut t, arm.body, arm.n) { return true }
+        }
+      }
+      Tir.StmtBody.Block(bs, bn) => {
+        if breaks(mut t, bs, bn) { return true }
+      }
+      _ => {}
+    }
+  }
+  return false
+}
+
+// 语句序列是不是一定不会“走到结尾”（return、trap、死循环）
+pub fn terminates(mut t: Tir.Tir, start: i32, n: i32) bool {
+  if n == 0 { return false }
+  match t.stmts[t.lists[start + n - 1]].body {
+    Tir.StmtBody.Return(_) => return true
+    Tir.StmtBody.Expr(e) => {
+      match t.exprs[e] {
+        Tir.Expr.Trap(_, _) => return true
+        _ => return false
+      }
+    }
+    Tir.StmtBody.If(_, ts, tn, es, en) => {
+      return terminates(mut t, ts, tn) && terminates(mut t, es, en)
+    }
+    Tir.StmtBody.Match(_, astart, an, _) => {
+      for i in 0..an {
+        let arm = t.arms[astart + i]
+        if !terminates(mut t, arm.body, arm.n) { return false }
+      }
+      return true
+    }
+    Tir.StmtBody.Block(bs, bn) => return terminates(mut t, bs, bn)
+    Tir.StmtBody.While(c, bs, bn) => {
+      match t.exprs[c] {
+        Tir.Expr.Const(_, bits) => {
+          if bits != 1 { return false }
+          return !breaks(mut t, bs, bn)
+        }
+        _ => return false
+      }
+    }
+    _ => return false
+  }
+}
+
+// 语句序列是不是一定不会“顺着走到后面”：以 return、break、continue、trap 结尾，或所有分支都这样
+pub fn leaves(mut t: Tir.Tir, start: i32, n: i32) bool {
+  if n == 0 { return false }
+  match t.stmts[t.lists[start + n - 1]].body {
+    Tir.StmtBody.Return(_) => return true
+    Tir.StmtBody.Break => return true
+    Tir.StmtBody.Continue => return true
+    Tir.StmtBody.Expr(e) => {
+      match t.exprs[e] {
+        Tir.Expr.Trap(_, _) => return true
+        _ => return false
+      }
+    }
+    Tir.StmtBody.If(_, ts, tn, es, en) => {
+      return leaves(mut t, ts, tn) && leaves(mut t, es, en)
+    }
+    Tir.StmtBody.Match(_, astart, an, _) => {
+      for i in 0..an {
+        let arm = t.arms[astart + i]
+        if !leaves(mut t, arm.body, arm.n) { return false }
+      }
+      return true
+    }
+    Tir.StmtBody.Block(bs, bn) => return leaves(mut t, bs, bn)
+    _ => return false
+  }
+}
+
+// 表达式（含子表达式）里有没有调用（call、calli、vec.push、vec.pop）
+pub fn hasCall(mut t: Tir.Tir, e: i32) bool {
+  match t.exprs[e] {
+    Tir.Expr.Call(_, _, _, _) => return true
+    Tir.Expr.CallI(_, _, _, _) => return true
+    Tir.Expr.VecPush(_, _, _) => return true
+    Tir.Expr.VecPop(_, _) => return true
+    Tir.Expr.Field(_, base, _) => return hasCall(mut t, base)
+    Tir.Expr.View(_, base) => return hasCall(mut t, base)
+    Tir.Expr.Len(_, base) => return hasCall(mut t, base)
+    Tir.Expr.Index(_, base, index) => {
+      return hasCall(mut t, base) || hasCall(mut t, index)
+    }
+    Tir.Expr.Slice(_, base, lo, hi) => {
+      if hasCall(mut t, base) { return true }
+      if lo >= 0 && hasCall(mut t, lo) { return true }
+      if hi >= 0 && hasCall(mut t, hi) { return true }
+      return false
+    }
+    Tir.Expr.Op(_, _, start, n, _) => return hasCallList(mut t, start, n)
+    Tir.Expr.Same(_, arg) => return hasCall(mut t, arg)
+    Tir.Expr.Not(_, arg) => return hasCall(mut t, arg)
+    Tir.Expr.And(_, a, b) => return hasCall(mut t, a) || hasCall(mut t, b)
+    Tir.Expr.Or(_, a, b) => return hasCall(mut t, a) || hasCall(mut t, b)
+    Tir.Expr.Struct(_, start, n) => return hasCallList(mut t, start, n)
+    Tir.Expr.Array(_, start, n) => return hasCallList(mut t, start, n)
+    Tir.Expr.Repeat(_, value, _) => return hasCall(mut t, value)
+    Tir.Expr.Tab(_, _, _, _, body) => return hasCall(mut t, body)
+    Tir.Expr.VecPush(_, v, x) => return hasCall(mut t, v) || hasCall(mut t, x)
+    Tir.Expr.VecPop(_, v) => return hasCall(mut t, v)
+    Tir.Expr.VecCopy(_, src) => return hasCall(mut t, src)
+    Tir.Expr.Variant(_, _, start, n) => return hasCallList(mut t, start, n)
+    _ => return false
+  }
+}
+
+fn hasCallList(mut t: Tir.Tir, start: i32, n: i32) bool {
+  for i in 0..n {
+    if hasCall(mut t, t.lists[start + i]) { return true }
+  }
+  return false
+}
+
+// 遍历语句里出现的每个表达式（先父后子），按 参考实现 walkStmts 的顺序追加到 out
+pub fn walkStmts(mut t: Tir.Tir, start: i32, n: i32, mut out: [*]i32) {
+  for i in 0..n {
+    match t.stmts[t.lists[start + i]].body {
+      Tir.StmtBody.Let(_, init) => walkExpr(mut t, init, mut out)
+      Tir.StmtBody.Assign(target, value, _, _) => {
+        walkExpr(mut t, target, mut out)
+        walkExpr(mut t, value, mut out)
+      }
+      Tir.StmtBody.Expr(e) => walkExpr(mut t, e, mut out)
+      Tir.StmtBody.If(c, ts, tn, es, en) => {
+        walkExpr(mut t, c, mut out)
+        walkStmts(mut t, ts, tn, mut out)
+        walkStmts(mut t, es, en, mut out)
+      }
+      Tir.StmtBody.While(c, bs, bn) => {
+        walkExpr(mut t, c, mut out)
+        walkStmts(mut t, bs, bn, mut out)
+      }
+      Tir.StmtBody.Range(_, lo, hi, _, bs, bn) => {
+        walkExpr(mut t, lo, mut out)
+        walkExpr(mut t, hi, mut out)
+        walkStmts(mut t, bs, bn, mut out)
+      }
+      Tir.StmtBody.Each(_, seq, bs, bn) => {
+        walkExpr(mut t, seq, mut out)
+        walkStmts(mut t, bs, bn, mut out)
+      }
+      Tir.StmtBody.Chars(_, str, bs, bn) => {
+        walkExpr(mut t, str, mut out)
+        walkStmts(mut t, bs, bn, mut out)
+      }
+      Tir.StmtBody.Match(arg, astart, an, _) => {
+        walkExpr(mut t, arg, mut out)
+        for k in 0..an {
+          let arm = t.arms[astart + k]
+          walkStmts(mut t, arm.body, arm.n, mut out)
+        }
+      }
+      Tir.StmtBody.Return(e) => {
+        if e >= 0 { walkExpr(mut t, e, mut out) }
+      }
+      Tir.StmtBody.Block(bs, bn) => walkStmts(mut t, bs, bn, mut out)
+      _ => {}
+    }
+  }
+}
+
+fn walkExpr(mut t: Tir.Tir, e: i32, mut out: [*]i32) {
+  vec.push(mut out, e)
+  match t.exprs[e] {
+    Tir.Expr.Field(_, base, _) => walkExpr(mut t, base, mut out)
+    Tir.Expr.View(_, base) => walkExpr(mut t, base, mut out)
+    Tir.Expr.Len(_, base) => walkExpr(mut t, base, mut out)
+    Tir.Expr.Index(_, base, index) => {
+      walkExpr(mut t, base, mut out)
+      walkExpr(mut t, index, mut out)
+    }
+    Tir.Expr.Slice(_, base, lo, hi) => {
+      walkExpr(mut t, base, mut out)
+      if lo >= 0 { walkExpr(mut t, lo, mut out) }
+      if hi >= 0 { walkExpr(mut t, hi, mut out) }
+    }
+    Tir.Expr.Op(_, _, start, n, _) => walkList(mut t, start, n, mut out)
+    Tir.Expr.Same(_, arg) => walkExpr(mut t, arg, mut out)
+    Tir.Expr.Not(_, arg) => walkExpr(mut t, arg, mut out)
+    Tir.Expr.And(_, a, b) => {
+      walkExpr(mut t, a, mut out)
+      walkExpr(mut t, b, mut out)
+    }
+    Tir.Expr.Or(_, a, b) => {
+      walkExpr(mut t, a, mut out)
+      walkExpr(mut t, b, mut out)
+    }
+    Tir.Expr.Call(_, _, start, n) => walkArgs(mut t, start, n, mut out)
+    Tir.Expr.CallI(_, f, start, n) => {
+      walkExpr(mut t, f, mut out)
+      walkArgs(mut t, start, n, mut out)
+    }
+    Tir.Expr.Struct(_, start, n) => walkList(mut t, start, n, mut out)
+    Tir.Expr.Array(_, start, n) => walkList(mut t, start, n, mut out)
+    Tir.Expr.Repeat(_, value, _) => walkExpr(mut t, value, mut out)
+    Tir.Expr.Tab(_, _, _, _, body) => walkExpr(mut t, body, mut out)
+    Tir.Expr.VecPush(_, v, x) => {
+      walkExpr(mut t, v, mut out)
+      walkExpr(mut t, x, mut out)
+    }
+    Tir.Expr.VecPop(_, v) => walkExpr(mut t, v, mut out)
+    Tir.Expr.VecCopy(_, src) => walkExpr(mut t, src, mut out)
+    Tir.Expr.Variant(_, _, start, n) => walkList(mut t, start, n, mut out)
+    _ => {}
+  }
+}
+
+fn walkList(mut t: Tir.Tir, start: i32, n: i32, mut out: [*]i32) {
+  for i in 0..n { walkExpr(mut t, t.lists[start + i], mut out) }
+}
+
+fn walkArgs(mut t: Tir.Tir, start: i32, n: i32, mut out: [*]i32) {
+  for i in 0..n { walkExpr(mut t, t.args[start + i].e, mut out) }
+}

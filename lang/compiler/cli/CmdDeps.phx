@@ -1,0 +1,25 @@
+/*
+ * phx deps [目录] [--json]：列出模块之间的依赖（stdout），报告环（stderr，有环退出码 1）。
+ */
+use Sys = sys/Sys
+use Args = cli/Args
+use Project = cli/Project
+use Report = cli/Report
+use Graph = tool/Graph
+use Common = cli/Common
+
+pub fn run(mut a: Args.Args) i32 {
+  var p = Common.open(mut a, true)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  var g = Graph.parseAll(mut p.files)
+  if len(g.err) > 0 {
+    Sys.errLine(g.err)
+    return Report.PROBLEM
+  }
+  let json = Args.has(mut a, "--json")
+  let d = Graph.deps(mut g, json)
+  Sys.line(d.out)
+  if !json && d.cycles > 0 { Sys.errLine(d.err) }
+  if d.cycles > 0 { return Report.PROBLEM }
+  return Report.OK
+}

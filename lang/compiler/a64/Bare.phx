@@ -1,0 +1,108 @@
+/*
+ * Bare：没有操作系统的运行环境（QEMU `virt` 上的裸机，宿主调用走 semihosting）。
+ * 一个运行环境要回答三件事，Linux 是另一个答案（见 a64/Linux），分派在 a64/Os：
+ *   prologue   _start 开头要把机器准备成什么样
+ *   exit       怎么结束进程、把退出码交给宿主
+ *   call       Sys.call 的函数体（其余三个 Sys 函数和环境无关，见 a64/Sysimp）
+ *
+ * 为什么要开 MMU：关着 MMU 时所有访存是设备内存，不允许非对齐访问，而 Wasm 的 i32.load 可以在任意地址。
+ * 页表只有两项：1 GiB 块，把 0x40000000..0xbfffffff 恒等映射成可缓存的普通内存（QEMU virt 的 RAM 在这里）。
+ * 页表放在宿主页（Abi.HOST_PAGE，4 KiB 对齐，内容全 0 = 无效项，所以只需要写两项）。
+ *
+ * Sys.call 在 AArch64 上的特殊处理：Arm 的半主机规范里，AArch64 的参数块每个字段是 64 位，而 sys/Sys.phx 按 32 位字搭块
+ * （RISC-V 32 位的布局）。所以 call 把块里的 n = len / 4 个 32 位字零扩展成 n 个 64 位字放在栈上，
+ * 用栈上的块调用宿主，回来再把每个字的低 32 位写回原块（GET_CMDLINE 会把命令行长度写回字段 1）。
+ * 最多 8 个字段（栈上 64 字节）；Sys 用到的块最长 3 个字段。函数体位置无关、以 ret 结束；只破坏 x0..x6。
+ */
+use Emit = a64/Emit
+use Buf = codegen/Buf
+use Isa = a64/Isa
+use St = a64/State
+use Cg = codegen/State
+use Abi = a64/Abi
+use Frame = a64/Frame
+use Semihost = base/Semihost
+
+const T0: i32 = Frame.T0
+const T1: i32 = Frame.T1
+const T2: i32 = Frame.T2
+
+// 页表项：块描述符（bit0 = 1，bit1 = 0）| AttrIndx 0 | SH = inner shareable | AF
+const BLOCK_ATTR: i32 = 0x701
+
+// 开 MMU、缓存和浮点单元。用到 x13..x15，之后这些寄存器都可以重用
+pub fn prologue(mut g: Cg.G, base: i32, sh: i32) {
+  // 页表：索引 1、2 是 0x40000000 和 0x80000000 起的 1 GiB 块
+  Buf.li(mut g.e, T0, base + Abi.HOST_PAGE + sh)
+  Buf.li(mut g.e, T1, 0x40000000 | BLOCK_ATTR)
+  Buf.ins(mut g.e, Isa.strx(T1, 8, T0))
+  Buf.li(mut g.e, T1, 0x80000000 | BLOCK_ATTR)
+  Buf.ins(mut g.e, Isa.strx(T1, 16, T0))
+  // MAIR：属性 0 = 普通内存，回写
+  Buf.li(mut g.e, T1, 0xff)
+  Buf.ins(mut g.e, Isa.msr(Isa.MAIR_EL1, T1))
+  // TCR：T0SZ = 25（39 位地址，从第 1 级查起），内外缓存回写，内部共享，4 KiB 粒度，物理地址 36 位
+  Buf.li(mut g.e, T1, 0x3519)
+  Buf.ins(mut g.e, Isa.movkX(T1, 1, 2))
+  Buf.ins(mut g.e, Isa.msr(Isa.TCR_EL1, T1))
+  Buf.ins(mut g.e, Isa.msr(Isa.TTBR0_EL1, T0))
+  Buf.ins(mut g.e, Isa.isb())
+  // 浮点和向量单元可用；NaN 一律是默认 NaN（FPCR.DN），和软件浮点库的结果一致
+  Buf.li(mut g.e, T1, 0x300000)
+  Buf.ins(mut g.e, Isa.msr(Isa.CPACR_EL1, T1))
+  Buf.ins(mut g.e, Isa.isb())
+  Buf.li(mut g.e, T1, 0x2000000)
+  Buf.ins(mut g.e, Isa.msr(Isa.FPCR, T1))
+  // SCTLR：M（MMU）、C（数据缓存）、I（指令缓存）
+  Buf.ins(mut g.e, Isa.mrs(T1, Isa.SCTLR_EL1))
+  Buf.li(mut g.e, T2, 0x1005)
+  Buf.ins(mut g.e, Isa.orrX(T1, T1, T2))
+  Buf.ins(mut g.e, Isa.msr(Isa.SCTLR_EL1, T1))
+  Buf.ins(mut g.e, Isa.isb())
+}
+
+// 用半主机退出，退出码在 code 寄存器里（W 形式写入，高 32 位为 0），再加 extra。退出块 {EXIT_REASON, 退出码} 放在栈上，
+// 之后不会回来，补一条死循环兜底
+pub fn exit(mut g: Cg.G, code: i32, extra: i32) {
+  Buf.ins(mut g.e, Isa.subiX(Isa.SP, Isa.SP, 16))
+  Buf.li(mut g.e, T1, Semihost.EXIT_REASON)
+  Buf.ins(mut g.e, Isa.strx(T1, 0, Isa.SP))
+  if extra != 0 { Buf.ins(mut g.e, Isa.addi(code, code, extra)) }
+  Buf.ins(mut g.e, Isa.strx(code, 8, Isa.SP))
+  Buf.li(mut g.e, Frame.A0, Semihost.EXIT_EXTENDED)
+  Buf.ins(mut g.e, Isa.addiX(Frame.A1, Isa.SP, 0))
+  Buf.ins(mut g.e, Isa.semihost())
+  Buf.ins(mut g.e, Isa.halt())
+}
+
+// Sys.call 的函数体：x0 = 操作号，x1 = 块在线性内存里的地址，x2 = 块的字节数
+pub fn call() [*]i32 {
+  var w: [*]i32 = []
+  // 0..3：腾出 64 字节，x3 = 块的绝对地址，w4 = 字段数，w5 = 0
+  vec.push(mut w, Isa.subiX(Isa.SP, Isa.SP, 64))
+  vec.push(mut w, Isa.addUxtw(3, Frame.MEMBASE, 1))
+  vec.push(mut w, Isa.lsri(4, 2, 2))
+  vec.push(mut w, Isa.movz(5, 0, 0))
+  // 4..9：把字段零扩展到栈上
+  vec.push(mut w, Isa.cmp(5, 4))
+  vec.push(mut w, Isa.bcond(20, Isa.HS))
+  vec.push(mut w, Isa.ldrwIdx(6, 3, 5))
+  vec.push(mut w, Isa.strxIdx(6, Isa.SP, 5))
+  vec.push(mut w, Isa.addi(5, 5, 1))
+  vec.push(mut w, Isa.b(-20))
+  // 10..11：x1 = 栈上的块，调用宿主，结果在 x0
+  vec.push(mut w, Isa.addiX(1, Isa.SP, 0))
+  vec.push(mut w, Isa.semihost())
+  // 12..18：把每个字段的低 32 位写回
+  vec.push(mut w, Isa.movz(5, 0, 0))
+  vec.push(mut w, Isa.cmp(5, 4))
+  vec.push(mut w, Isa.bcond(20, Isa.HS))
+  vec.push(mut w, Isa.ldrxIdx(6, Isa.SP, 5))
+  vec.push(mut w, Isa.strwIdx(6, 3, 5))
+  vec.push(mut w, Isa.addi(5, 5, 1))
+  vec.push(mut w, Isa.b(-20))
+  // 19..20
+  vec.push(mut w, Isa.addiX(Isa.SP, Isa.SP, 64))
+  vec.push(mut w, Isa.ret())
+  return w
+}

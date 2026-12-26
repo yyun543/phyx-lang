@@ -1,0 +1,173 @@
+/*
+ * Ctl：一个 Wasm 函数的控制骨架，各处理器后端共用（和处理器无关的那 84%）。
+ *
+ * 函数体是扁平字序列（wasm/Model.phx），所以不递归：一个标号栈（G 的 lbl* 数组）跟着 block/loop/if/else/end 走。
+ * 遇到无条件跳转（br、return、unreachable、br_table）后面到本层 end/else 之前都是死代码，不生成（skipDead）。
+ * 第一遍只为量出最大栈高度和出参区大小：后端的 generate 在同一个 Buf 上跑一遍，然后 rewind 丢掉；第二遍才是真的。
+ * 这里只放算法；每条指令怎么编码、栈槽放在哪个寄存器，由后端的 Func/State/Isa 回答。
+ *
+ * 栈帧（sp 16 字节对齐）：低地址起 出参区 | 栈槽溢出区 | 局部变量溢出区 | 被调用者保存寄存器 | 返回地址（retBytes 字节）。
+ */
+use Buf = codegen/Buf
+use Cg = codegen/State
+use Code = wasm/Code
+use Text = std/Text
+
+pub const K_BLOCK: i32 = 0
+pub const K_LOOP: i32 = 1
+pub const K_IF: i32 = 2
+pub const K_IFELSE: i32 = 3
+
+// 帧字节数上限：只为挡住荒谬的输入
+const MAX_FRAME: i32 = 16777216
+
+// 开始生成函数 index：重置“当前函数”那一组字段
+pub fn begin(mut g: Cg.G, index: i32, nExtra: i32) {
+  let ty = g.funcTy[index]
+  g.index = index
+  g.h = 0
+  g.maxH = 0
+  g.maxOut = 0
+  g.nParams = g.typeNP[ty]
+  g.nResults = g.typeNR[ty]
+  g.nLocals = g.nParams + nExtra
+  g.fnTrap = []
+  for c in 0..9 { vec.push(mut g.fnTrap, -1) }
+  g.lbl = []
+  g.lblH = []
+  g.lblA = []
+  g.lblK = []
+  g.lblE = []
+  g.lblR = []
+}
+
+// 定帧：known 为真时按第一遍量出的 kH/kO，否则按 0（第一遍）。nLocalRegs 是放寄存器的局部变量个数，
+// retBytes 是返回地址占的字节数（放在帧最高处，按自己的大小对齐）
+pub fn layoutFrame(mut g: Cg.G, known: bool, kH: i32, kO: i32, nLocalRegs: i32, retBytes: i32) {
+  var out = 0
+  var hh = 0
+  if known {
+    out = 4 * kO
+    hh = kH
+  }
+  g.spill = out
+  g.localMem = g.spill + 4 * hh
+  var extra = g.nLocals - nLocalRegs
+  if extra < 0 { extra = 0 }
+  g.saveArea = g.localMem + 4 * extra
+  var saved = g.nLocals
+  if saved > nLocalRegs { saved = nLocalRegs }
+  let ret = (g.saveArea + 4 * saved + retBytes - 1) & (0 - retBytes)
+  g.frame = (ret + retBytes + 15) & -16
+  if known && g.frame > MAX_FRAME {
+    var t = vec.copy("function ")
+    let a = Text.fromInt(g.index)
+    Text.append(mut t, a)
+    let b = vec.copy(": stack frame too large (")
+    Text.append(mut t, b)
+    let c = Text.fromInt(g.frame)
+    Text.append(mut t, c)
+    let d = vec.copy(" bytes)")
+    Text.append(mut t, d)
+    Cg.fail(mut g, t)
+  }
+}
+
+pub fn pushLabel(mut g: Cg.G, id: i32, h: i32, arity: i32, kind: i32, endArity: i32, els: i32) {
+  vec.push(mut g.lbl, id)
+  vec.push(mut g.lblH, h)
+  vec.push(mut g.lblA, arity)
+  vec.push(mut g.lblK, kind)
+  vec.push(mut g.lblE, endArity)
+  vec.push(mut g.lblR, els)
+}
+
+pub fn popLabel(mut g: Cg.G) {
+  let a = vec.pop(mut g.lbl)
+  let b = vec.pop(mut g.lblH)
+  let c = vec.pop(mut g.lblA)
+  let d = vec.pop(mut g.lblK)
+  let e = vec.pop(mut g.lblE)
+  let f = vec.pop(mut g.lblR)
+}
+
+// 第 depth 层外的标号在栈里的下标
+pub fn labelAt(mut g: Cg.G, depth: i32) i32 {
+  return len(g.lbl) - 1 - depth
+}
+
+// 位置 pos 开始的死代码跳到本层的 end / else（返回它的位置）。嵌套的块整个跳过
+pub fn skipDead(body: []i32, pos: i32) i32 {
+  var i = pos
+  var depth = 0
+  while i < len(body) {
+    let op = body[i]
+    if op == 0x02 || op == 0x03 || op == 0x04 {
+      depth += 1
+    } else if op == 0x0b {
+      if depth == 0 { return i }
+      depth -= 1
+    } else if op == 0x05 {
+      if depth == 0 { return i }
+    }
+    i += 1 + Code.immWords(body, i, op)
+  }
+  return i
+}
+
+// block / loop / if 的开头：压标号；loop 的标号落在这里（往回跳），其余落在 end
+pub fn opBlock(mut g: Cg.G, op: i32, ty: i32, ifLabel: i32) {
+  var arity = 0
+  if ty != 0x40 { arity = 1 }
+  var kind = K_BLOCK
+  if op == 0x03 { kind = K_LOOP }
+  if op == 0x04 { kind = K_IF }
+  let id = Buf.newLabel(mut g.e)
+  var branchArity = arity
+  if kind == K_LOOP { branchArity = 0 }
+  if kind == K_LOOP { Buf.place(mut g.e, id) }
+  pushLabel(mut g, id, g.h, branchArity, kind, arity, ifLabel)
+}
+
+pub fn opEnd(mut g: Cg.G) {
+  let at = len(g.lbl) - 1
+  let kind = g.lblK[at]
+  if kind == K_IF { Buf.place(mut g.e, g.lblR[at]) }
+  let id = g.lbl[at]
+  let h = g.lblH[at]
+  let endArity = g.lblE[at]
+  popLabel(mut g)
+  if kind != K_LOOP { Buf.place(mut g.e, id) }
+  g.h = h + endArity
+  if g.h > g.maxH { g.maxH = g.h }
+}
+
+// else：先由后端发“跳到 end”，再调这个落 else 标号、恢复栈高度
+pub fn opElse(mut g: Cg.G) {
+  let at = len(g.lbl) - 1
+  Buf.place(mut g.e, g.lblR[at])
+  g.h = g.lblH[at]
+  g.lblK[at] = K_IFELSE
+}
+
+// br_table 的跳板：每个不同的深度一个标号
+pub fn padFor(mut g: Cg.G, mut padDepth: [*]i32, mut padLab: [*]i32, depth: i32) i32 {
+  for q in 0..len(padDepth) {
+    if padDepth[q] == depth { return padLab[q] }
+  }
+  let id = Buf.newLabel(mut g.e)
+  vec.push(mut padDepth, depth)
+  vec.push(mut padLab, id)
+  return id
+}
+
+// 行号记录是（字位置，行号）对；死代码被跳过时，落在其中的记录也跳过。返回下一个要看的记录下标
+pub fn lineStep(mut g: Cg.G, lines: []i32, li: i32, i: i32) i32 {
+  var q = li
+  while q < len(lines) && lines[q] < i { q += 2 }
+  if q < len(lines) && lines[q] == i {
+    Buf.loc(mut g.e, lines[q + 1])
+    q += 2
+  }
+  return q
+}

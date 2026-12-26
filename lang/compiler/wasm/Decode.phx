@@ -1,0 +1,739 @@
+/*
+ * Decode：Wasm 二进制 → Wasm.Module。
+ *
+ * 解出来的是 wasm/Model.phx 的 Module：指令不建树，一个函数体是一串 32 位字（操作码，后面每个立即数一个字），
+ * 块用 0x02 0x03 0x04 0x05 0x0b 自己带着。这正是 Encode.encode 的输入格式，所以往返是：
+ *
+ *   var s = Strs.new()
+ *   var m = Wasm.newModule()
+ *   let err = Decode.decode(mut m, mut s, bytes)          // 空 = 成功，否则是一句话
+ *   let again = Encode.encode(Wasm.wordsToBytes(Wasm.flatten(mut m, mut s)))   // 与 bytes 逐字节相同
+ *
+ * 没有异常：读取状态 Rd 记着位置和第一个错误，出错后所有读取返回 0 且不再动位置，调用者在循环条件里查 st.bad。
+ * 只记第一个错误，所以报出来的就是出事的那一处。报错文字与参考实现相同（后面带 " at byte N"）。
+ *
+ * 子集同参考实现：只有 i32 和 f32；只有函数导入；一张表、一块内存；名字段只读函数名，别的自定义段跳过。
+ * 可观测性：错误带字节偏移；name 段的函数名进 Func.name，供陷阱位置使用。
+ */
+use Wasm = wasm/Model
+use Strs = base/Strs
+use Text = std/Text
+use Bytes = std/Bytes
+use Code = wasm/Code
+
+struct Rd { pos: i32, end: i32, bad: bool, msg: [*]u8 }
+
+// 一次解码里跨段攒下来的东西，到最后才能用：函数段的类型号、元素段、名字
+struct Pending {
+  funcTypes: [*]i32,
+  elemOff: [*]i32,
+  elemN: [*]i32,
+  elemFuncs: [*]i32,
+  nameIdx: [*]i32,
+  nameSym: [*]i32,
+  // phyx.lines：一个函数一组，依次是 函数下标、记录数、记录数个（函数体内的字节偏移，行号）；
+  // lineFn 和 lineAt 是每组的函数下标和在 lineRaw 里的起点。段要在代码段之前（编码器就是这样写的）
+  lineRaw: [*]i32,
+  lineFn: [*]i32,
+  lineAt: [*]i32,
+}
+
+struct Lim { min: i32, hasMax: bool, max: i32 }
+
+// ---------------------------------------------------------------- 报错
+
+fn fail(mut st: Rd, why: []u8) {
+  if st.bad { return }
+  st.bad = true
+  var text = vec.copy(why)
+  Text.append(mut text, " at byte ")
+  let at = Text.fromInt(st.pos)
+  Text.append(mut text, at)
+  st.msg = move text
+}
+
+// 报错文字 = why + 十六进制的 v，例如 unsupported opcode 0x7e
+fn failHex(mut st: Rd, why: []u8, v: i32) {
+  var text = vec.copy(why)
+  let h = Bytes.hex0x(v)
+  Text.append(mut text, h)
+  fail(mut st, text)
+}
+
+// 报错文字 = "section N" + tail，例如 section 5 out of order
+fn failSection(mut st: Rd, id: i32, tail: []u8) {
+  var text = vec.copy("section ")
+  let n = Text.fromInt(id)
+  Text.append(mut text, n)
+  Text.append(mut text, tail)
+  fail(mut st, text)
+}
+
+// ---------------------------------------------------------------- 原子读取
+
+fn byte(src: []u8, mut st: Rd) i32 {
+  if st.pos >= st.end {
+    fail(mut st, "unexpected end")
+    return 0
+  }
+  let v = i32(src[st.pos])
+  st.pos += 1
+  return v
+}
+
+// 无符号 LEB128，最多 5 个字节，结果按位放进 i32（大于 2^31 的值是负数，比较时用 u32(x)）
+fn u32leb(src: []u8, mut st: Rd) i32 {
+  var result: u32 = 0
+  var shift: u32 = 0
+  while !st.bad {
+    let b = byte(src, mut st)
+    if shift == 28 && (b & 0x70) != 0 {
+      fail(mut st, "integer too large")
+      return 0
+    }
+    result = result | (u32(b & 0x7f) << shift)
+    if (b & 0x80) == 0 { return i32(result) }
+    shift += 7
+    if shift > 28 {
+      fail(mut st, "integer representation too long")
+      return 0
+    }
+  }
+  return 0
+}
+
+// 有符号 LEB128，最多 5 个字节；最后一个字节只剩 4 位有效位，其余位必须是符号扩展
+fn s32leb(src: []u8, mut st: Rd) i32 {
+  var result = 0
+  var shift = 0
+  while !st.bad {
+    let b = byte(src, mut st)
+    if shift == 28 {
+      if (b & 0x80) != 0 {
+        fail(mut st, "integer representation too long")
+        return 0
+      }
+      let top = b & 0x7f
+      var want = top & 0x07
+      if (top & 0x08) != 0 { want = top | 0x70 }
+      if top != want {
+        fail(mut st, "integer too large")
+        return 0
+      }
+      return result | (b << 28)
+    }
+    result = result | ((b & 0x7f) << shift)
+    shift += 7
+    if (b & 0x80) == 0 { return (result << (32 - shift)) >> (32 - shift) }
+  }
+  return 0
+}
+
+// f32 常量：四个字节，小端，原样当位模式
+fn f32bits(src: []u8, mut st: Rd) i32 {
+  let a = byte(src, mut st)
+  let b = byte(src, mut st)
+  let c = byte(src, mut st)
+  let d = byte(src, mut st)
+  return a | (b << 8) | (c << 16) | (d << 24)
+}
+
+// 名字：长度 + UTF-8 字节，驻留后返回符号；出错返回 -1
+fn name(src: []u8, mut st: Rd, mut s: Strs.Strs) i32 {
+  let n = u32leb(src, mut st)
+  if st.bad { return -1 }
+  if u32(n) > u32(st.end - st.pos) {
+    fail(mut st, "unexpected end")
+    return -1
+  }
+  let a = st.pos
+  if !Text.valid(src[a:a + n]) {
+    fail(mut st, "name is not valid UTF-8")
+    return -1
+  }
+  st.pos = a + n
+  return Strs.intern(mut s, src[a:a + n])
+}
+
+fn valtype(src: []u8, mut st: Rd) i32 {
+  let b = byte(src, mut st)
+  if st.bad { return 0 }
+  if b == 0x7f || b == 0x7d { return b }
+  failHex(mut st, "unsupported value type ", b)
+  return 0
+}
+
+fn limits(src: []u8, mut st: Rd) Lim {
+  let flag = byte(src, mut st)
+  if flag > 1 { fail(mut st, "bad limits flag") }
+  let min = u32leb(src, mut st)
+  var lim = Lim{min: min, hasMax: flag == 1, max: 0}
+  if flag == 1 { lim.max = u32leb(src, mut st) }
+  return lim
+}
+
+// 常量表达式：一条 const 指令加 end。ty 是期望的值类型（0x7f 或 0x7d）
+fn constExpr(src: []u8, mut st: Rd, ty: i32) i32 {
+  let op = byte(src, mut st)
+  var v = 0
+  if op == 0x41 && ty == 0x7f {
+    v = s32leb(src, mut st)
+  } else if op == 0x43 && ty == 0x7d {
+    v = f32bits(src, mut st)
+  } else {
+    fail(mut st, "unsupported constant expression")
+    return 0
+  }
+  let e = byte(src, mut st)
+  if e != 0x0b { fail(mut st, "constant expression must end after one instruction") }
+  return v
+}
+
+// ---------------------------------------------------------------- 指令
+
+// 没有立即数的指令（同参考实现的 SIMPLE_OPS）
+fn isSimple(op: i32) bool {
+  if op == 0x00 || op == 0x01 || op == 0x0f || op == 0x1a || op == 0x1b { return true }
+  if op >= 0x45 && op <= 0x4f { return true }
+  if op >= 0x5b && op <= 0x60 { return true }
+  if op >= 0x67 && op <= 0x78 { return true }
+  if op >= 0x8b && op <= 0x98 { return true }
+  return op == 0xa8 || op == 0xa9 || op == 0xb2 || op == 0xb3 || op == 0xbc || op == 0xbe || op == 0xc0 || op == 0xc1
+}
+
+// 块类型：0x40（没有结果）或一个值类型字节，原样当一个字
+fn blockType(src: []u8, mut st: Rd, mut out: [*]i32) {
+  let b = byte(src, mut st)
+  if st.bad { return }
+  if b == 0x40 || b == 0x7f || b == 0x7d {
+    vec.push(mut out, b)
+    return
+  }
+  failHex(mut st, "unsupported value type ", b)
+}
+
+// 操作码 op 已经读过；把它和它的立即数追加进 out（立即数每个一个字）
+fn instr(src: []u8, mut st: Rd, op: i32, mut out: [*]i32) {
+  vec.push(mut out, op)
+  if op == 0x02 || op == 0x03 || op == 0x04 {
+    blockType(src, mut st, mut out)
+  } else if op == 0x0c || op == 0x0d || op == 0x10 || (op >= 0x20 && op <= 0x24) {
+    let x = u32leb(src, mut st)
+    vec.push(mut out, x)
+  } else if op == 0x0e {
+    let n = u32leb(src, mut st)
+    vec.push(mut out, n)
+    var i = 0
+    while u32(i) < u32(n) && !st.bad {
+      let d = u32leb(src, mut st)
+      vec.push(mut out, d)
+      i += 1
+    }
+    let dflt = u32leb(src, mut st)
+    vec.push(mut out, dflt)
+  } else if op == 0x11 {
+    let t = u32leb(src, mut st)
+    vec.push(mut out, t)
+    let z = byte(src, mut st)
+    if z != 0 { fail(mut st, "call_indirect table index must be 0") }
+  } else if op == 0x3f || op == 0x40 {
+    let z = byte(src, mut st)
+    if z != 0 { fail(mut st, "memory index must be 0") }
+  } else if op == 0x41 {
+    let v = s32leb(src, mut st)
+    vec.push(mut out, v)
+  } else if op == 0x43 {
+    let v = f32bits(src, mut st)
+    vec.push(mut out, v)
+  } else if op == 0xfc {
+    let sub = u32leb(src, mut st)
+    if sub != 0 && sub != 1 && !st.bad {
+      var text = vec.copy("unsupported opcode 0xfc ")
+      let n = Text.fromInt(sub)
+      Text.append(mut text, n)
+      fail(mut st, text)
+    }
+    vec.push(mut out, sub)
+  } else if Code.isKnownMem(op) {
+    let align = u32leb(src, mut st)
+    let offset = u32leb(src, mut st)
+    vec.push(mut out, align)
+    vec.push(mut out, offset)
+  } else if !isSimple(op) {
+    failHex(mut st, "unsupported opcode ", op)
+  }
+}
+
+// 一个函数体：读到函数末尾的 end 为止，指令字追加进 out（不含最后那个 end）。
+// kinds 是还开着的块的栈：0 = block/loop，1 = 还没写 else 的 if，2 = 已经写了 else 的 if
+fn body(src: []u8, mut st: Rd, mut out: [*]i32, mut starts: [*]i32) {
+  var kinds: [*]i32 = []
+  while !st.bad {
+    vec.push(mut starts, st.pos)
+    vec.push(mut starts, len(out))
+    let op = byte(src, mut st)
+    if st.bad { return }
+    if op == 0x0b {
+      if len(kinds) == 0 { return }
+      let k = vec.pop(mut kinds)
+      vec.push(mut out, op)
+    } else if op == 0x05 {
+      if len(kinds) == 0 {
+        fail(mut st, "function body size mismatch")
+        return
+      }
+      let top = kinds[len(kinds) - 1]
+      if top == 0 {
+        fail(mut st, "else outside if")
+        return
+      }
+      if top == 2 {
+        fail(mut st, "duplicate else")
+        return
+      }
+      kinds[len(kinds) - 1] = 2
+      vec.push(mut out, op)
+    } else {
+      instr(src, mut st, op, mut out)
+      if op == 0x02 || op == 0x03 {
+        vec.push(mut kinds, 0)
+      } else if op == 0x04 {
+        vec.push(mut kinds, 1)
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 各个段
+
+fn secTypes(src: []u8, mut st: Rd, mut m: Wasm.Module) {
+  let n = u32leb(src, mut st)
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let tag = byte(src, mut st)
+    if tag != 0x60 {
+      fail(mut st, "expected function type")
+      return
+    }
+    var ft = Wasm.FuncType{params: [], results: []}
+    let np = u32leb(src, mut st)
+    var j = 0
+    while u32(j) < u32(np) && !st.bad {
+      let t = valtype(src, mut st)
+      vec.push(mut ft.params, t)
+      j += 1
+    }
+    let nr = u32leb(src, mut st)
+    j = 0
+    while u32(j) < u32(nr) && !st.bad {
+      let t = valtype(src, mut st)
+      vec.push(mut ft.results, t)
+      j += 1
+    }
+    vec.push(mut m.types, move ft)
+    i += 1
+  }
+}
+
+fn secImports(src: []u8, mut st: Rd, mut s: Strs.Strs, mut m: Wasm.Module) {
+  let n = u32leb(src, mut st)
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let mod = name(src, mut st, mut s)
+    let nm = name(src, mut st, mut s)
+    let tag = byte(src, mut st)
+    if tag != 0 {
+      fail(mut st, "only function imports are supported")
+      return
+    }
+    let ty = u32leb(src, mut st)
+    vec.push(mut m.imports, Wasm.Import{module: mod, name: nm, ty: ty})
+    i += 1
+  }
+}
+
+fn secFuncs(src: []u8, mut st: Rd, mut pe: Pending) {
+  let n = u32leb(src, mut st)
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let t = u32leb(src, mut st)
+    vec.push(mut pe.funcTypes, t)
+    i += 1
+  }
+}
+
+fn secTable(src: []u8, mut st: Rd, mut m: Wasm.Module) {
+  let n = u32leb(src, mut st)
+  var first = 0
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let tag = byte(src, mut st)
+    if tag != 0x70 {
+      fail(mut st, "table element type must be funcref")
+      return
+    }
+    let lim = limits(src, mut st)
+    if i == 0 { first = lim.min }
+    i += 1
+  }
+  if st.bad { return }
+  if u32(n) > 1 {
+    fail(mut st, "at most one table")
+    return
+  }
+  if n == 1 {
+    if u32(first) > 10000000 {
+      fail(mut st, "table is too large for this decoder")
+      return
+    }
+    m.hasTable = true
+    var k = 0
+    while k < first {
+      vec.push(mut m.table, -1)
+      k += 1
+    }
+  }
+}
+
+fn secMem(src: []u8, mut st: Rd, mut m: Wasm.Module) {
+  let n = u32leb(src, mut st)
+  var first = Lim{min: 0, hasMax: false, max: 0}
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let lim = limits(src, mut st)
+    if i == 0 { first = lim }
+    i += 1
+  }
+  if st.bad { return }
+  if u32(n) > 1 {
+    fail(mut st, "at most one memory")
+    return
+  }
+  if n == 1 {
+    m.hasMem = true
+    m.memMin = first.min
+    m.hasMax = first.hasMax
+    m.memMax = first.max
+  }
+}
+
+fn secGlobals(src: []u8, mut st: Rd, mut m: Wasm.Module) {
+  let n = u32leb(src, mut st)
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let ty = valtype(src, mut st)
+    let mutability = byte(src, mut st)
+    if mutability > 1 {
+      fail(mut st, "bad mutability")
+      return
+    }
+    let init = constExpr(src, mut st, ty)
+    vec.push(mut m.globals, Wasm.Global{ty: ty, isMut: mutability == 1, init: init})
+    i += 1
+  }
+}
+
+fn secExports(src: []u8, mut st: Rd, mut s: Strs.Strs, mut m: Wasm.Module) {
+  let n = u32leb(src, mut st)
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let nm = name(src, mut st, mut s)
+    let kind = byte(src, mut st)
+    if kind != 0 && kind != 2 && kind != 3 {
+      fail(mut st, "unsupported export kind")
+      return
+    }
+    let idx = u32leb(src, mut st)
+    vec.push(mut m.exports, Wasm.Export{name: nm, kind: kind, index: idx})
+    i += 1
+  }
+}
+
+fn secElems(src: []u8, mut st: Rd, mut pe: Pending) {
+  let n = u32leb(src, mut st)
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let flag = u32leb(src, mut st)
+    if flag != 0 {
+      fail(mut st, "only active element segments for table 0 are supported")
+      return
+    }
+    let offset = constExpr(src, mut st, 0x7f)
+    let nf = u32leb(src, mut st)
+    var j = 0
+    while u32(j) < u32(nf) && !st.bad {
+      let f = u32leb(src, mut st)
+      vec.push(mut pe.elemFuncs, f)
+      j += 1
+    }
+    vec.push(mut pe.elemOff, offset)
+    vec.push(mut pe.elemN, nf)
+    i += 1
+  }
+}
+
+// 函数 index 的行号记录（字节偏移）换成函数体字序列里的位置，写进 f.lines。
+// starts 是每条指令的（绝对字节位置，字位置），升序；偏移不落在指令开头的记录丢掉
+fn attachLines(mut f: Wasm.Func, mut pe: Pending, index: i32, bodyStart: i32, starts: []i32) {
+  var g = -1
+  for q in 0..len(pe.lineFn) { if pe.lineFn[q] == index { g = q } }
+  if g < 0 { return }
+  let at = pe.lineAt[g]
+  let n = pe.lineRaw[at]
+  var s = 0
+  for k in 0..n {
+    let want = bodyStart + pe.lineRaw[at + 1 + 2 * k]
+    while 2 * s < len(starts) && starts[2 * s] < want { s += 1 }
+    if 2 * s < len(starts) && starts[2 * s] == want {
+      vec.push(mut f.lines, starts[2 * s + 1])
+      vec.push(mut f.lines, pe.lineRaw[at + 2 + 2 * k])
+    }
+  }
+}
+
+fn secCode(src: []u8, mut st: Rd, mut m: Wasm.Module, mut pe: Pending) {
+  let n = u32leb(src, mut st)
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let size = u32leb(src, mut st)
+    if st.bad { return }
+    if u32(size) > u32(len(src) - st.pos) {
+      fail(mut st, "unexpected end")
+      return
+    }
+    let fend = st.pos + size
+    let bodyStart = st.pos
+    let sectionEnd = st.end
+    st.end = fend
+    var f = Wasm.Func{ty: 0, locals: [], name: -1, body: [], lines: []}
+    let ng = u32leb(src, mut st)
+    var g = 0
+    while u32(g) < u32(ng) && !st.bad {
+      let count = u32leb(src, mut st)
+      let t = valtype(src, mut st)
+      if !st.bad {
+        if u32(count) > 50000 || u32(len(f.locals)) + u32(count) > 50000 {
+          fail(mut st, "too many locals")
+        } else {
+          var k = 0
+          while k < count {
+            vec.push(mut f.locals, t)
+            k += 1
+          }
+        }
+      }
+      g += 1
+    }
+    var starts: [*]i32 = []
+    body(src, mut st, mut f.body, mut starts)
+    if !st.bad && st.pos != fend { fail(mut st, "function body size mismatch") }
+    if !st.bad { attachLines(mut f, mut pe, len(m.imports) + i, bodyStart, starts) }
+    st.end = sectionEnd
+    st.pos = fend
+    vec.push(mut m.funcs, move f)
+    i += 1
+  }
+  if st.bad { return }
+  if len(m.funcs) != len(pe.funcTypes) {
+    fail(mut st, "function and code section counts differ")
+    return
+  }
+  for k in 0..len(m.funcs) { m.funcs[k].ty = pe.funcTypes[k] }
+}
+
+fn secData(src: []u8, mut st: Rd, mut m: Wasm.Module) {
+  let n = u32leb(src, mut st)
+  var i = 0
+  while u32(i) < u32(n) && !st.bad {
+    let flag = u32leb(src, mut st)
+    if flag != 0 {
+      fail(mut st, "only active data segments for memory 0 are supported")
+      return
+    }
+    let offset = constExpr(src, mut st, 0x7f)
+    let size = u32leb(src, mut st)
+    if st.bad { return }
+    if u32(size) > u32(st.end - st.pos) {
+      fail(mut st, "unexpected end")
+      return
+    }
+    let a = st.pos
+    vec.push(mut m.data, Wasm.DataSeg{offset: offset, bytes: vec.copy(src[a:a + size])})
+    st.pos = a + size
+    i += 1
+  }
+}
+
+// name 段：只认函数名子段（id 1）。格式不对就整个忽略（规范如此），已经完整读出的子段保留。
+fn readNames(src: []u8, mut st: Rd, mut s: Strs.Strs, mut pe: Pending) {
+  while st.pos < st.end && !st.bad {
+    let id = byte(src, mut st)
+    let size = u32leb(src, mut st)
+    if st.bad { break }
+    var next = st.end
+    if u32(size) <= u32(st.end - st.pos) { next = st.pos + size }
+    if id == 1 {
+      var idx: [*]i32 = []
+      var sym: [*]i32 = []
+      let n = u32leb(src, mut st)
+      var i = 0
+      while u32(i) < u32(n) && !st.bad {
+        let a = u32leb(src, mut st)
+        let b = name(src, mut st, mut s)
+        vec.push(mut idx, a)
+        vec.push(mut sym, b)
+        i += 1
+      }
+      if !st.bad {
+        for k in 0..len(idx) {
+          vec.push(mut pe.nameIdx, idx[k])
+          vec.push(mut pe.nameSym, sym[k])
+        }
+      }
+    }
+    if !st.bad { st.pos = next }
+  }
+  if st.bad {
+    st.bad = false
+    st.msg = []
+  }
+}
+
+// 调试用的行号段：写坏了就当没有（和 name 段一样，不影响程序本身）
+fn readLines(src: []u8, mut st: Rd, mut pe: Pending) {
+  let nf = u32leb(src, mut st)
+  var f = 0
+  while u32(f) < u32(nf) && !st.bad {
+    let idx = u32leb(src, mut st)
+    let n = u32leb(src, mut st)
+    if st.bad || u32(n) > u32(st.end - st.pos) { st.bad = true }
+    if !st.bad {
+      vec.push(mut pe.lineFn, idx)
+      vec.push(mut pe.lineAt, len(pe.lineRaw))
+      vec.push(mut pe.lineRaw, n)
+      var at = 0
+      var k = 0
+      while k < n && !st.bad {
+        let d = u32leb(src, mut st)
+        let line = u32leb(src, mut st)
+        at += d
+        vec.push(mut pe.lineRaw, at)
+        vec.push(mut pe.lineRaw, line)
+        k += 1
+      }
+    }
+    f += 1
+  }
+  if st.bad {
+    st.bad = false
+    st.msg = []
+    pe.lineRaw = []
+    pe.lineFn = []
+    pe.lineAt = []
+  }
+}
+
+// ---------------------------------------------------------------- 入口
+
+fn magic(k: i32) i32 {
+  if k == 1 { return 0x61 }
+  if k == 2 { return 0x73 }
+  if k == 3 { return 0x6d }
+  if k == 4 { return 1 }
+  return 0
+}
+
+// 把整个 .wasm 解进 m；成功返回空，失败返回一句话（含 " at byte N"）。m 只在成功时才完整。
+pub fn decode(mut m: Wasm.Module, mut s: Strs.Strs, src: []u8) [*]u8 {
+  var st = Rd{pos: 0, end: len(src), bad: false, msg: []}
+  var pe = Pending{funcTypes: [], elemOff: [], elemN: [], elemFuncs: [], nameIdx: [], nameSym: [], lineRaw: [], lineFn: [], lineAt: []}
+  var k = 0
+  while k < 8 && !st.bad {
+    let b = byte(src, mut st)
+    if !st.bad && b != magic(k) { fail(mut st, "bad magic or version") }
+    k += 1
+  }
+  var lastId = 0
+  while !st.bad && st.pos < len(src) {
+    let id = byte(src, mut st)
+    let size = u32leb(src, mut st)
+    if st.bad { break }
+    if u32(size) > u32(len(src) - st.pos) {
+      fail(mut st, "section runs past end")
+      break
+    }
+    let end = st.pos + size
+    if id != 0 {
+      if id <= lastId {
+        failSection(mut st, id, " out of order")
+        break
+      }
+      lastId = id
+    }
+    st.end = end
+    if id == 0 {
+      let nm = name(src, mut st, mut s)
+      if !st.bad && Strs.eq(mut s, nm, "name") { readNames(src, mut st, mut s, mut pe) }
+      if !st.bad && Strs.eq(mut s, nm, "phyx.lines") { readLines(src, mut st, mut pe) }
+      if !st.bad { st.pos = end }
+    } else if id == 1 {
+      secTypes(src, mut st, mut m)
+    } else if id == 2 {
+      secImports(src, mut st, mut s, mut m)
+    } else if id == 3 {
+      secFuncs(src, mut st, mut pe)
+    } else if id == 4 {
+      secTable(src, mut st, mut m)
+    } else if id == 5 {
+      secMem(src, mut st, mut m)
+    } else if id == 6 {
+      secGlobals(src, mut st, mut m)
+    } else if id == 7 {
+      secExports(src, mut st, mut s, mut m)
+    } else if id == 8 {
+      m.hasStart = true
+      m.start = u32leb(src, mut st)
+    } else if id == 9 {
+      secElems(src, mut st, mut pe)
+    } else if id == 10 {
+      secCode(src, mut st, mut m, mut pe)
+    } else if id == 11 {
+      secData(src, mut st, mut m)
+    } else {
+      var text = vec.copy("unsupported section ")
+      let sn = Text.fromInt(id)
+      Text.append(mut text, sn)
+      fail(mut st, text)
+      break
+    }
+    if id != 0 && !st.bad && st.pos != end { failSection(mut st, id, " size mismatch") }
+    st.pos = end
+    st.end = len(src)
+  }
+  if !st.bad && len(pe.funcTypes) != len(m.funcs) {
+    fail(mut st, "function and code section counts differ")
+  }
+  if !st.bad {
+    for q in 0..len(pe.nameIdx) {
+      let at = pe.nameIdx[q] - len(m.imports)
+      if at >= 0 && at < len(m.funcs) { m.funcs[at].name = pe.nameSym[q] }
+    }
+    for q in 0..len(pe.elemOff) {
+      if !m.hasTable {
+        fail(mut st, "element segment without a table")
+      } else if pe.elemOff[q] < 0 || pe.elemOff[q] > len(m.table) || u32(pe.elemN[q]) > u32(len(m.table) - pe.elemOff[q]) {
+        fail(mut st, "element segment out of table bounds")
+      }
+    }
+  }
+  if !st.bad {
+    var next = 0
+    for q in 0..len(pe.elemOff) {
+      for j in 0..pe.elemN[q] {
+        m.table[pe.elemOff[q] + j] = pe.elemFuncs[next]
+        next += 1
+      }
+    }
+  }
+  return vec.copy(st.msg)
+}

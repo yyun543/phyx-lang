@@ -1,0 +1,13 @@
+// Recursive Fibonacci with a pure function and a test.
+pub pure fn fib(n: i32) i32 {
+  if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+
+pub fn main() i32 {
+  return fib(10)
+}
+
+test "fibonacci(10)" {
+  assert(fib(10) == 55)
+}

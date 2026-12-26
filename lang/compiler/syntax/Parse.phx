@@ -1,0 +1,1318 @@
+/*
+ * Parse：Phyx 的语法分析。
+ *
+ * 递归下降处理声明和语句，按优先级表处理表达式。优先级 5 级，与 Go 相同（数字越大越紧）：
+ *   5  * / % << >> &
+ *   4  + - | ^
+ *   3  == != < <= > >=（不能连写）
+ *   2  &&
+ *   1  ||
+ * 一元 - ! ^（按位取反）比它们都紧；后缀 . [] () 最紧。
+ *
+ * 和 Go 一样，if / while / for / match 的头部不能直接写结构体字面量（`if p == P { .. } {`
+ * 有两种读法），要加括号，所以 expr 带一个 structOk 参数。
+ *
+ * 状态：toks 是词法分析的输出（syntax/Lex.phx），pos 是下一个记号；n 是“最近一次列表有几个元素”，
+ * 因为 R.R 的 Ok 只能带一个 i32，而 (start, n) 要两个数：列表函数返回 start，个数放在 p.n 里。
+ * 名字、字符串都是 Strs 符号；节点都放进 Ast 的池里，用下标互相指（见 syntax/Ast.phx）。
+ *
+ * 出错时返回 Diag.fail(file, line, msg)：参考实现抛第一个错误就停，这里一样，报错信息逐字相同
+ * （包括“怎么改”的提示）。每个函数都可能出错，所以全部返回 R.R，用 try 传递。
+ */
+use T = syntax/Tokens
+use Lex = syntax/Lex
+use Ast = syntax/Ast
+use Strs = base/Strs
+use Diag = base/Diag
+use R = base/R
+use Text = std/Text
+
+// 语法分析的状态。toks 拥有词法分析的输出，pos 是下一个记号，n 见文件头。
+// file 是文件名的符号（报错用）；模块名和它不一样（去掉 .phx）。
+struct P { file: i32, pos: i32, n: i32, toks: [*]T.Tok }
+
+// ---------------------------------------------------------------- 记号
+
+fn tokAt(mut p: P) T.Tok {
+  if p.pos < 0 || p.pos >= len(p.toks) { return T.none() }
+  return p.toks[p.pos]
+}
+
+// 后面第 k 个记号：contextual 要看 pos+1、pos+2，primary 要看上一个、上两个
+fn tokAtK(mut p: P, k: i32) T.Tok {
+  let i = p.pos + k
+  if i < 0 || i >= len(p.toks) { return T.none() }
+  return p.toks[i]
+}
+
+// 符号对应的字节是不是 text（kind 不参与比较，与参考实现比较字符串一致）
+fn textIs(mut strs: Strs.Strs, sym: i32, text: []u8) bool {
+  if sym < 0 { return false }
+  return Strs.eq(mut strs, sym, text)
+}
+
+// this.is(text)：是符号或关键字，并且文本相同
+fn is(mut p: P, mut strs: Strs.Strs, text: []u8) bool {
+  let t = tokAt(mut p)
+  if t.kind != T.K_SYM && t.kind != T.K_KW { return false }
+  return textIs(mut strs, t.text, text)
+}
+
+fn eat(mut p: P, mut strs: Strs.Strs, text: []u8) bool {
+  if !is(mut p, mut strs, text) { return false }
+  p.pos += 1
+  return true
+}
+
+// 报错信息里的 “found 'X'”：分号写成 end of line，与参考实现一致
+fn foundText(mut strs: Strs.Strs, t: T.Tok, mut out: [*]u8) {
+  if t.text < 0 {
+    Text.append(mut out, "<eof>")
+    return
+  }
+  if Strs.eq(mut strs, t.text, ";") {
+    Text.append(mut out, "end of line")
+    return
+  }
+  Strs.append(mut strs, t.text, mut out)
+}
+
+// 原样写记号文本（不留分号的余地）：参考实现有些地方直接拼 this.tok.text
+fn rawText(mut strs: Strs.Strs, t: T.Tok, mut out: [*]u8) {
+  if t.text < 0 {
+    Text.append(mut out, "<eof>")
+    return
+  }
+  Strs.append(mut strs, t.text, mut out)
+}
+
+fn expect(mut p: P, mut strs: Strs.Strs, text: []u8) R.R {
+  if !is(mut p, mut strs, text) {
+    let t = tokAt(mut p)
+    var msg = vec.copy("expected '")
+    Text.append(mut msg, text)
+    Text.append(mut msg, "', found '")
+    foundText(mut strs, t, mut msg)
+    Text.append(mut msg, "'")
+    return Diag.fail(p.file, t.line, msg)
+  }
+  p.pos += 1
+  return Diag.ok(0)
+}
+
+fn nameOf(mut p: P, mut strs: Strs.Strs) R.R {
+  let t = tokAt(mut p)
+  if t.kind != T.K_NAME {
+    if t.kind == T.K_SYM && t.code == T.SYM_LPAREN {
+      return Diag.fail(
+        p.file,
+        t.line,
+        "expected a name, found '(': Phyx has no tuples; return a struct or write through a mut parameter",
+      )
+    }
+    if t.kind == T.K_SYM && t.code == T.SYM_DOTDOT {
+      return Diag.fail(p.file, t.line, "expected a name, found '..': Phyx has no struct update; list every field")
+    }
+    var msg = vec.copy("expected a name, found '")
+    rawText(mut strs, t, mut msg)
+    Text.append(mut msg, "'")
+    return Diag.fail(p.file, t.line, msg)
+  }
+  p.pos += 1
+  return Diag.ok(t.text)
+}
+
+fn semis(mut p: P, mut strs: Strs.Strs) {
+  while eat(mut p, mut strs, ";") { }
+}
+
+// 列表里一项之后的分隔符（参考实现 list 的 while 循环后半段）：逗号、分号或结束都行
+fn listSep(mut p: P, mut strs: Strs.Strs, close: []u8) R.R {
+  if eat(mut p, mut strs, ",") { return Diag.ok(0) }
+  if is(mut p, mut strs, ";") { return Diag.ok(0) }
+  if is(mut p, mut strs, close) { return Diag.ok(0) }
+  let t = tokAt(mut p)
+  if textIs(mut strs, t.text, ":") && Text.eq(close, ")") {
+    return Diag.fail(
+      p.file,
+      t.line,
+      "expected ',' or ')', found ':': Phyx has no named arguments; pass them in parameter order",
+    )
+  }
+  var msg = vec.copy("expected ',' or '")
+  Text.append(mut msg, close)
+  Text.append(mut msg, "', found '")
+  rawText(mut strs, t, mut msg)
+  Text.append(mut msg, "'")
+  return Diag.fail(p.file, t.line, msg)
+}
+
+// ---------------------------------------------------------------- 池
+
+// 一段下标追加到 ast.lists，返回起点（子节点的列表都这样存）
+fn addIds(mut ast: Ast.Ast, ids: []i32) i32 {
+  let start = len(ast.lists)
+  let n = len(ids)
+  for i in 0..n {
+    vec.push(mut ast.lists, ids[i])
+  }
+  return start
+}
+
+// 单独一个下标放进 ast.lists，返回起点（match 的分支体只有一条语句时用）
+fn oneId(mut ast: Ast.Ast, id: i32) i32 {
+  let start = len(ast.lists)
+  vec.push(mut ast.lists, id)
+  return start
+}
+
+fn newExpr(mut ast: Ast.Ast, e: Ast.Expr) i32 {
+  let id = len(ast.exprs)
+  vec.push(mut ast.exprs, e)
+  return id
+}
+
+fn newStmt(mut ast: Ast.Ast, s: Ast.Stmt) i32 {
+  let id = len(ast.stmts)
+  vec.push(mut ast.stmts, s)
+  return id
+}
+
+fn newType(mut ast: Ast.Ast, t: Ast.TypeExpr) i32 {
+  let id = len(ast.types)
+  vec.push(mut ast.types, t)
+  return id
+}
+
+fn newPat(mut ast: Ast.Ast, p: Ast.Pattern) i32 {
+  let id = len(ast.pats)
+  vec.push(mut ast.pats, p)
+  return id
+}
+
+fn newItem(mut ast: Ast.Ast, it: Ast.Item) i32 {
+  let id = len(ast.items)
+  vec.push(mut ast.items, it)
+  return id
+}
+
+// ---------------------------------------------------------------- 运算符
+
+// 二元运算符的 code → Ast.Op（box 里的顺序见 Ast.phx）
+fn binOp(code: i32) Ast.Op {
+  if code == T.SYM_PLUS { return Ast.Op.Add }
+  if code == T.SYM_MINUS { return Ast.Op.Sub }
+  if code == T.SYM_STAR { return Ast.Op.Mul }
+  if code == T.SYM_SLASH { return Ast.Op.Div }
+  if code == T.SYM_PERCENT { return Ast.Op.Rem }
+  if code == T.SYM_AND { return Ast.Op.And }
+  if code == T.SYM_OR { return Ast.Op.Or }
+  if code == T.SYM_CARET { return Ast.Op.Xor }
+  if code == T.SYM_SHL { return Ast.Op.Shl }
+  if code == T.SYM_SHR { return Ast.Op.Shr }
+  if code == T.SYM_EQEQ { return Ast.Op.Eq }
+  if code == T.SYM_NE { return Ast.Op.Ne }
+  if code == T.SYM_LT { return Ast.Op.Lt }
+  if code == T.SYM_LE { return Ast.Op.Le }
+  if code == T.SYM_GT { return Ast.Op.Gt }
+  if code == T.SYM_GE { return Ast.Op.Ge }
+  if code == T.SYM_ANDAND { return Ast.Op.AndAnd }
+  return Ast.Op.OrOr
+}
+
+// 赋值运算符：= 是 Assign；其余是去掉 = 之后的运算符（参考实现的 ASSIGN）
+fn assignOpOf(code: i32) Ast.AssignOp {
+  if code == T.SYM_ASSIGN { return Ast.AssignOp.Assign }
+  if code == T.SYM_PLUS_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.Add) }
+  if code == T.SYM_MINUS_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.Sub) }
+  if code == T.SYM_STAR_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.Mul) }
+  if code == T.SYM_SLASH_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.Div) }
+  if code == T.SYM_PERCENT_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.Rem) }
+  if code == T.SYM_AND_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.And) }
+  if code == T.SYM_OR_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.Or) }
+  if code == T.SYM_CARET_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.Xor) }
+  if code == T.SYM_SHL_ASSIGN { return Ast.AssignOp.Compound(Ast.Op.Shl) }
+  return Ast.AssignOp.Compound(Ast.Op.Shr)
+}
+
+fn unOpOf(code: i32) Ast.UnOp {
+  if code == T.SYM_MINUS { return Ast.UnOp.Neg }
+  if code == T.SYM_BANG { return Ast.UnOp.Not }
+  return Ast.UnOp.Xor
+}
+
+// 名字的第一个字节是不是大写 / 小写（结构体字面量、模式绑定要看）
+fn startsUpper(mut strs: Strs.Strs, sym: i32) bool {
+  if sym < 0 || Strs.length(mut strs, sym) == 0 { return false }
+  let b = Strs.byteAt(mut strs, sym, 0)
+  return b >= 'A' && b <= 'Z'
+}
+
+fn startsLower(mut strs: Strs.Strs, sym: i32) bool {
+  if sym < 0 || Strs.length(mut strs, sym) == 0 { return false }
+  let b = Strs.byteAt(mut strs, sym, 0)
+  return b >= 'a' && b <= 'z'
+}
+
+// ---------------------------------------------------------------- 列表
+
+// module 的参数列表（参考实现 module() 里 list(')', ...)）
+fn modParams(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  var ms: [*]Ast.ModParam = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, ")") {
+    let pl = tokAt(mut p).line
+    let nm = try nameOf(mut p, mut strs)
+    let r1 = try expect(mut p, mut strs, ":")
+    var kind = 1
+    if tokAt(mut p).kind == T.K_NAME && textIs(mut strs, tokAt(mut p).text, "type") {
+      // “type” 不是关键字，只有在这个位置才是类型参数
+      p.pos += 1
+      kind = 0
+    } else {
+      let ty = try typeExpr(mut p, mut strs, mut ast)
+      var ok32 = false
+      match ast.types[ty] {
+        Ast.TypeExpr.Name(mod, tnm, tline) => {
+          if mod == -1 && textIs(mut strs, tnm, "i32") { ok32 = true }
+        }
+        _ => { }
+      }
+      if !ok32 { return Diag.fail(p.file, pl, "a constant parameter must have type i32") }
+    }
+    vec.push(mut ms, Ast.ModParam{name: nm, kind: kind, line: pl})
+    let r2 = try listSep(mut p, mut strs, ")")
+    semis(mut p, mut strs)
+  }
+  let start = len(ast.modParams)
+  let n = len(ms)
+  for i in 0..n {
+    vec.push(mut ast.modParams, ms[i])
+  }
+  p.n = n
+  return Diag.ok(start)
+}
+
+// struct 的字段列表
+fn fieldDecls(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  var fs: [*]Ast.FieldDecl = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, "}") {
+    let nm = try nameOf(mut p, mut strs)
+    let r1 = try expect(mut p, mut strs, ":")
+    let ty = try typeExpr(mut p, mut strs, mut ast)
+    vec.push(mut fs, Ast.FieldDecl{name: nm, ty: ty})
+    let r2 = try listSep(mut p, mut strs, "}")
+    semis(mut p, mut strs)
+  }
+  let start = len(ast.fields)
+  let n = len(fs)
+  for i in 0..n {
+    vec.push(mut ast.fields, fs[i])
+  }
+  p.n = n
+  return Diag.ok(start)
+}
+
+// enum 的变体列表
+fn variants(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  var vs: [*]Ast.VariantDecl = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, "}") {
+    let nm = try nameOf(mut p, mut strs)
+    var fstart = 0
+    var fcount = 0
+    if eat(mut p, mut strs, "(") {
+      fstart = try typeList(mut p, mut strs, mut ast, ")")
+      fcount = p.n
+    }
+    vec.push(mut vs, Ast.VariantDecl{name: nm, fields: fstart, n: fcount})
+    let r1 = try listSep(mut p, mut strs, "}")
+    semis(mut p, mut strs)
+  }
+  let start = len(ast.variants)
+  let n = len(vs)
+  for i in 0..n {
+    vec.push(mut ast.variants, vs[i])
+  }
+  p.n = n
+  return Diag.ok(start)
+}
+
+// fn 的参数列表
+fn paramList(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  var ps: [*]Ast.Param = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, ")") {
+    let pl = tokAt(mut p).line
+    let isMut = eat(mut p, mut strs, "mut")
+    let nm = try nameOf(mut p, mut strs)
+    let r1 = try expect(mut p, mut strs, ":")
+    let ty = try typeExpr(mut p, mut strs, mut ast)
+    vec.push(mut ps, Ast.Param{name: nm, isMut: isMut, ty: ty, line: pl})
+    let r2 = try listSep(mut p, mut strs, ")")
+    semis(mut p, mut strs)
+  }
+  let start = len(ast.params)
+  let n = len(ps)
+  for i in 0..n {
+    vec.push(mut ast.params, ps[i])
+  }
+  p.n = n
+  return Diag.ok(start)
+}
+
+// 类型的列表（fn 类型的参数、枚举变体的字段）：下标进 ast.lists
+fn typeList(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, close: []u8) R.R {
+  var ids: [*]i32 = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, close) {
+    let t = try typeExpr(mut p, mut strs, mut ast)
+    vec.push(mut ids, t)
+    let r1 = try listSep(mut p, mut strs, close)
+    semis(mut p, mut strs)
+  }
+  let start = addIds(mut ast, ids)
+  p.n = len(ids)
+  return Diag.ok(start)
+}
+
+// 实参列表（调用）：mut 标记 + 值
+fn callArgs(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  var as: [*]Ast.Arg = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, ")") {
+    let isMut = eat(mut p, mut strs, "mut")
+    let v = try expr(mut p, mut strs, mut ast, 0, true)
+    vec.push(mut as, Ast.Arg{isMut: isMut, value: v})
+    let r1 = try listSep(mut p, mut strs, ")")
+    semis(mut p, mut strs)
+  }
+  let start = len(ast.args)
+  let n = len(as)
+  for i in 0..n {
+    vec.push(mut ast.args, as[i])
+  }
+  p.n = n
+  return Diag.ok(start)
+}
+
+// use 的实参：看形状是类型还是表达式
+fn useArgs(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  var us: [*]Ast.UseArg = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, ")") {
+    var ua = Ast.UseArg.Expr(0)
+    if is(mut p, mut strs, "[") || is(mut p, mut strs, "fn") {
+      let ty = try typeExpr(mut p, mut strs, mut ast)
+      ua = Ast.UseArg.Type(ty)
+    } else {
+      let e = try expr(mut p, mut strs, mut ast, 0, true)
+      ua = Ast.UseArg.Expr(e)
+    }
+    vec.push(mut us, ua)
+    let r1 = try listSep(mut p, mut strs, ")")
+    semis(mut p, mut strs)
+  }
+  let start = len(ast.useArgs)
+  let n = len(us)
+  for i in 0..n {
+    vec.push(mut ast.useArgs, us[i])
+  }
+  p.n = n
+  return Diag.ok(start)
+}
+
+// 结构体字面量的 name: value 列表
+fn fieldInitList(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  var fs: [*]Ast.FieldInit = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, "}") {
+    let nm = try nameOf(mut p, mut strs)
+    let r1 = try expect(mut p, mut strs, ":")
+    let v = try expr(mut p, mut strs, mut ast, 0, true)
+    vec.push(mut fs, Ast.FieldInit{name: nm, value: v})
+    let r2 = try listSep(mut p, mut strs, "}")
+    semis(mut p, mut strs)
+  }
+  let start = len(ast.inits)
+  let n = len(fs)
+  for i in 0..n {
+    vec.push(mut ast.inits, fs[i])
+  }
+  p.n = n
+  return Diag.ok(start)
+}
+
+// 表达式列表，追加到调用者的数组里（数组字面量的后半段）
+fn exprListInto(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, close: []u8, mut out: [*]i32) R.R {
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, close) {
+    let e = try expr(mut p, mut strs, mut ast, 0, true)
+    vec.push(mut out, e)
+    let r1 = try listSep(mut p, mut strs, close)
+    semis(mut p, mut strs)
+  }
+  return Diag.ok(len(out))
+}
+
+// 模式列表（变体模式的实参），追加到调用者的数组里
+fn patListInto(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, close: []u8, mut out: [*]i32) R.R {
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, close) {
+    let x = try pattern(mut p, mut strs, mut ast)
+    vec.push(mut out, x)
+    let r1 = try listSep(mut p, mut strs, close)
+    semis(mut p, mut strs)
+  }
+  return Diag.ok(len(out))
+}
+
+// ---------------------------------------------------------------- 模块与顶层条目
+
+// module 和 use 不是关键字：只有在文件开头 / 条目开头、并且后面是这个形状时才算
+fn contextual(mut p: P, mut strs: Strs.Strs, word: []u8, next: i32) bool {
+  let t = tokAt(mut p)
+  if t.kind != T.K_NAME { return false }
+  if !textIs(mut strs, t.text, word) { return false }
+  if tokAtK(mut p, 1).kind != T.K_NAME { return false }
+  let t2 = tokAtK(mut p, 2)
+  if next == 0 { return textIs(mut strs, t2.text, "(") }
+  return textIs(mut strs, t2.text, "=")
+}
+
+fn useItem(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  let line = tokAt(mut p).line
+  p.pos += 1
+  let nm = try nameOf(mut p, mut strs)
+  let r1 = try expect(mut p, mut strs, "=")
+  let first = try nameOf(mut p, mut strs)
+  // template = first (/ name)*，拼成一段字节再驻留
+  var tmpl = Strs.copy(mut strs, first)
+  while eat(mut p, mut strs, "/") {
+    Text.append(mut tmpl, "/")
+    let seg = try nameOf(mut p, mut strs)
+    Strs.append(mut strs, seg, mut tmpl)
+  }
+  let tsym = Strs.intern(mut strs, tmpl)
+  if !eat(mut p, mut strs, "(") {
+    return Diag.ok(newItem(mut ast, Ast.Item.Use(nm, tsym, line, false, 0, 0)))
+  }
+  let astart = try useArgs(mut p, mut strs, mut ast)
+  return Diag.ok(newItem(mut ast, Ast.Item.Use(nm, tsym, line, true, astart, p.n)))
+}
+
+fn fnDecl(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, isPub: bool) R.R {
+  let line = tokAt(mut p).line
+  let ext = eat(mut p, mut strs, "extern")
+  let isPure = eat(mut p, mut strs, "pure")
+  let r1 = try expect(mut p, mut strs, "fn")
+  let nm = try nameOf(mut p, mut strs)
+  let r2 = try expect(mut p, mut strs, "(")
+  let pstart = try paramList(mut p, mut strs, mut ast)
+  let nparams = p.n
+  var ret = -1
+  if !is(mut p, mut strs, "{") && !is(mut p, mut strs, ";") {
+    ret = try typeExpr(mut p, mut strs, mut ast)
+  }
+  var hasBody = false
+  var bodyStart = 0
+  var bodyN = 0
+  if !ext {
+    bodyStart = try blockOf(mut p, mut strs, mut ast)
+    bodyN = p.n
+    hasBody = true
+  }
+  let fid = len(ast.fns)
+  vec.push(
+    mut ast.fns,
+    Ast.FnDecl{
+      name: nm, isPub: isPub, isPure: isPure, isExtern: ext,
+      params: pstart, nparams: nparams, ret: ret,
+      hasBody: hasBody, body: bodyStart, nbody: bodyN,
+      line: line, isTest: false,
+    },
+  )
+  return Diag.ok(fid)
+}
+
+fn item(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  let line = tokAt(mut p).line
+  // test 不是关键字：只有 test 后面紧跟字符串字面量才是测试块
+  if tokAt(mut p).kind == T.K_NAME && textIs(mut strs, tokAt(mut p).text, "test") &&
+  tokAtK(mut p, 1).kind == T.K_STRING {
+    p.pos += 1
+    let label = tokAt(mut p).text
+    p.pos += 1
+    let bodyStart = try blockOf(mut p, mut strs, mut ast)
+    let bodyN = p.n
+    var nmb = vec.copy("test ")
+    Strs.append(mut strs, label, mut nmb)
+    let nm = Strs.intern(mut strs, nmb)
+    let fid = len(ast.fns)
+    vec.push(
+      mut ast.fns,
+      Ast.FnDecl{
+        name: nm, isPub: true, isPure: false, isExtern: false,
+        params: 0, nparams: 0, ret: -1,
+        hasBody: true, body: bodyStart, nbody: bodyN,
+        line: line, isTest: true,
+      },
+    )
+    return Diag.ok(newItem(mut ast, Ast.Item.Fn(fid)))
+  }
+  let isPub = eat(mut p, mut strs, "pub")
+  if is(mut p, mut strs, "fn") || is(mut p, mut strs, "pure") || is(mut p, mut strs, "extern") {
+    let fid = try fnDecl(mut p, mut strs, mut ast, isPub)
+    return Diag.ok(newItem(mut ast, Ast.Item.Fn(fid)))
+  }
+  if eat(mut p, mut strs, "struct") {
+    let nm = try nameOf(mut p, mut strs)
+    let r1 = try expect(mut p, mut strs, "{")
+    let fstart = try fieldDecls(mut p, mut strs, mut ast)
+    return Diag.ok(newItem(mut ast, Ast.Item.Struct(nm, isPub, fstart, p.n, line)))
+  }
+  if eat(mut p, mut strs, "enum") {
+    let nm = try nameOf(mut p, mut strs)
+    let r1 = try expect(mut p, mut strs, "{")
+    let vstart = try variants(mut p, mut strs, mut ast)
+    return Diag.ok(newItem(mut ast, Ast.Item.Enum(nm, isPub, vstart, p.n, line)))
+  }
+  if is(mut p, mut strs, "const") || is(mut p, mut strs, "var") {
+    let isConst = tokAt(mut p).code == T.KW_CONST
+    p.pos += 1
+    let nm = try nameOf(mut p, mut strs)
+    let r1 = try expect(mut p, mut strs, ":")
+    let ty = try typeExpr(mut p, mut strs, mut ast)
+    let r2 = try expect(mut p, mut strs, "=")
+    let v = try expr(mut p, mut strs, mut ast, 0, true)
+    if isConst {
+      return Diag.ok(newItem(mut ast, Ast.Item.Const(nm, isPub, ty, v, line)))
+    }
+    return Diag.ok(newItem(mut ast, Ast.Item.Var(nm, isPub, ty, v, line)))
+  }
+  let t = tokAt(mut p)
+  var msg = vec.copy("expected fn, struct, enum, const or var, found '")
+  if t.text < 0 {
+    Text.append(mut msg, "<eof>")
+  } else {
+    Strs.append(mut strs, t.text, mut msg)
+  }
+  Text.append(mut msg, "'")
+  return Diag.fail(p.file, t.line, msg)
+}
+
+// 类型表达式
+fn typeExpr(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  let line = tokAt(mut p).line
+  if eat(mut p, mut strs, "[") {
+    if eat(mut p, mut strs, "]") {
+      let el = try typeExpr(mut p, mut strs, mut ast)
+      return Diag.ok(newType(mut ast, Ast.TypeExpr.Slice(el, line)))
+    }
+    if eat(mut p, mut strs, "*") {
+      let r1 = try expect(mut p, mut strs, "]")
+      let el = try typeExpr(mut p, mut strs, mut ast)
+      return Diag.ok(newType(mut ast, Ast.TypeExpr.Vec(el, line)))
+    }
+    let n = try expr(mut p, mut strs, mut ast, 0, true)
+    if is(mut p, mut strs, ";") {
+      return Diag.fail(
+        p.file,
+        tokAt(mut p).line,
+        "the array type is written [N]T, with the length first (for example [16]i32), not [T; N]",
+      )
+    }
+    let r2 = try expect(mut p, mut strs, "]")
+    let el = try typeExpr(mut p, mut strs, mut ast)
+    return Diag.ok(newType(mut ast, Ast.TypeExpr.Array(n, el, line)))
+  }
+  if eat(mut p, mut strs, "fn") {
+    let r1 = try expect(mut p, mut strs, "(")
+    let ps = try typeList(mut p, mut strs, mut ast, ")")
+    let np = p.n
+    var ret = -1
+    if !is(mut p, mut strs, "{") && !is(mut p, mut strs, ";") && !is(mut p, mut strs, ",") &&
+    !is(mut p, mut strs, ")") && !is(mut p, mut strs, "=") {
+      ret = try typeExpr(mut p, mut strs, mut ast)
+    }
+    return Diag.ok(newType(mut ast, Ast.TypeExpr.Fn(ps, np, ret, line)))
+  }
+  let first = try nameOf(mut p, mut strs)
+  if eat(mut p, mut strs, ".") {
+    let nm = try nameOf(mut p, mut strs)
+    return Diag.ok(newType(mut ast, Ast.TypeExpr.Name(first, nm, line)))
+  }
+  return Diag.ok(newType(mut ast, Ast.TypeExpr.Name(-1, first, line)))
+}
+
+// 一个文件的模块
+fn parseModule(
+  mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast,
+  nameSym: i32, fileSym: i32, shortName: []u8,
+) R.R {
+  var itemIds: [*]i32 = []
+  var isTemplate = false
+  var mpStart = 0
+  var mpN = 0
+  semis(mut p, mut strs)
+  if contextual(mut p, mut strs, "module", 0) {
+    let line = tokAt(mut p).line
+    p.pos += 1
+    let declared = try nameOf(mut p, mut strs)
+    if !Strs.eq(mut strs, declared, shortName) {
+      var msg = vec.copy("module ")
+      Strs.append(mut strs, declared, mut msg)
+      Text.append(mut msg, " must be in a file named ")
+      Strs.append(mut strs, declared, mut msg)
+      Text.append(mut msg, ".phx")
+      return Diag.fail(p.file, line, msg)
+    }
+    let r1 = try expect(mut p, mut strs, "(")
+    isTemplate = true
+    mpStart = try modParams(mut p, mut strs, mut ast)
+    mpN = p.n
+    if mpN == 0 {
+      return Diag.fail(p.file, line, "a parameterized module needs at least one parameter")
+    }
+    semis(mut p, mut strs)
+  }
+  while tokAt(mut p).kind != T.K_EOF {
+    var id = 0
+    if contextual(mut p, mut strs, "use", 1) {
+      id = try useItem(mut p, mut strs, mut ast)
+    } else {
+      id = try item(mut p, mut strs, mut ast)
+    }
+    vec.push(mut itemIds, id)
+    semis(mut p, mut strs)
+  }
+  let istart = addIds(mut ast, itemIds)
+  let nitems = len(itemIds)
+  let mid = len(ast.modules)
+  vec.push(
+    mut ast.modules,
+    Ast.Module{
+      name: nameSym, file: fileSym,
+      isTemplate: isTemplate, params: mpStart, nparams: mpN,
+      items: istart, nitems: nitems,
+    },
+  )
+  return Diag.ok(mid)
+}
+
+// ---------------------------------------------------------------- 语句
+
+// 语句块：返回 ast.lists 里的起点，个数放 p.n
+fn blockOf(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  if !is(mut p, mut strs, "{") {
+    let t = tokAt(mut p)
+    var msg = vec.copy("expected '{', found '")
+    foundText(mut strs, t, mut msg)
+    Text.append(
+      mut msg,
+      "': the body of if, while, for and fn is always a block in braces, even for one statement",
+    )
+    return Diag.fail(p.file, t.line, msg)
+  }
+  p.pos += 1
+  var ids: [*]i32 = []
+  semis(mut p, mut strs)
+  while !eat(mut p, mut strs, "}") {
+    let s = try stmt(mut p, mut strs, mut ast)
+    vec.push(mut ids, s)
+    if !is(mut p, mut strs, "}") {
+      let r1 = try expect(mut p, mut strs, ";")
+    }
+    semis(mut p, mut strs)
+  }
+  let start = addIds(mut ast, ids)
+  p.n = len(ids)
+  return Diag.ok(start)
+}
+
+fn ifStmt(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, line: i32) R.R {
+  let cond = try expr(mut p, mut strs, mut ast, 0, false)
+  let tstart = try blockOf(mut p, mut strs, mut ast)
+  let tn = p.n
+  var hasElse = false
+  var estart = 0
+  var en = 0
+  let t = tokAt(mut p)
+  if textIs(mut strs, t.text, "elif") || textIs(mut strs, t.text, "elsif") ||
+  textIs(mut strs, t.text, "elseif") {
+    var msg = vec.copy("Phyx writes else if, not ")
+    Strs.append(mut strs, t.text, mut msg)
+    return Diag.fail(p.file, t.line, msg)
+  }
+  if eat(mut p, mut strs, "else") {
+    let l2 = tokAt(mut p).line
+    hasElse = true
+    if eat(mut p, mut strs, "if") {
+      let s = try ifStmt(mut p, mut strs, mut ast, l2)
+      estart = oneId(mut ast, s)
+      en = 1
+    } else {
+      estart = try blockOf(mut p, mut strs, mut ast)
+      en = p.n
+    }
+  }
+  return Diag.ok(newStmt(mut ast, Ast.Stmt.If(cond, tstart, tn, hasElse, estart, en, line)))
+}
+
+fn stmt(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  let line = tokAt(mut p).line
+  if is(mut p, mut strs, "let") || is(mut p, mut strs, "var") {
+    let isVar = tokAt(mut p).code == T.KW_VAR
+    p.pos += 1
+    let nm = try nameOf(mut p, mut strs)
+    var ty = -1
+    if eat(mut p, mut strs, ":") {
+      ty = try typeExpr(mut p, mut strs, mut ast)
+    }
+    if ty == -1 && tokAt(mut p).kind == T.K_NAME {
+      // 少了类型：write the type after a colon
+      var msg = vec.copy("write the type after a colon: ")
+      if isVar {
+        Text.append(mut msg, "var")
+      } else {
+        Text.append(mut msg, "let")
+      }
+      Text.append(mut msg, " ")
+      Strs.append(mut strs, nm, mut msg)
+      Text.append(mut msg, ": ")
+      Strs.append(mut strs, tokAt(mut p).text, mut msg)
+      Text.append(mut msg, " = ...")
+      return Diag.fail(p.file, tokAt(mut p).line, msg)
+    }
+    if ty != -1 && is(mut p, mut strs, "[") {
+      return Diag.fail(
+        p.file,
+        tokAt(mut p).line,
+        "the array type is written [N]T, with the length first (for example [16]i32), not T[N]",
+      )
+    }
+    if ty != -1 && !is(mut p, mut strs, "=") {
+      // 少了初始值：按类型给零值写法
+      var isArr = false
+      var isBool = false
+      match ast.types[ty] {
+        Ast.TypeExpr.Array(nid, el, tline) => {
+          isArr = true
+        }
+        Ast.TypeExpr.Name(mod, tnm, tline) => {
+          if mod == -1 && textIs(mut strs, tnm, "bool") { isBool = true }
+        }
+        _ => { }
+      }
+      var msg = vec.copy("")
+      if isVar {
+        Text.append(mut msg, "var")
+      } else {
+        Text.append(mut msg, "let")
+      }
+      Text.append(mut msg, " ")
+      Strs.append(mut strs, nm, mut msg)
+      Text.append(
+        mut msg,
+        " needs an initial value: every variable is initialized where it is declared (for zero write = ",
+      )
+      if isArr {
+        Text.append(mut msg, "[0; N]")
+      } else if isBool {
+        Text.append(mut msg, "false")
+      } else {
+        Text.append(mut msg, "0")
+      }
+      Text.append(mut msg, ")")
+      return Diag.fail(p.file, tokAt(mut p).line, msg)
+    }
+    let r1 = try expect(mut p, mut strs, "=")
+    let init = try expr(mut p, mut strs, mut ast, 0, true)
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.Let(nm, isVar, ty, init, line)))
+  }
+  if eat(mut p, mut strs, "if") {
+    return ifStmt(mut p, mut strs, mut ast, line)
+  }
+  if eat(mut p, mut strs, "while") {
+    let cond = try expr(mut p, mut strs, mut ast, 0, false)
+    let bstart = try blockOf(mut p, mut strs, mut ast)
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.While(cond, bstart, p.n, line)))
+  }
+  if eat(mut p, mut strs, "for") {
+    if is(mut p, mut strs, "(") {
+      return Diag.fail(
+        p.file,
+        tokAt(mut p).line,
+        "for has no parentheses and no C-style header: write for i in 0..n { ... }",
+      )
+    }
+    let nm = try nameOf(mut p, mut strs)
+    if is(mut p, mut strs, ",") {
+      return Diag.fail(
+        p.file,
+        tokAt(mut p).line,
+        "Phyx has no for i, x in: write for i in 0..n and read xs[i]",
+      )
+    }
+    let r1 = try expect(mut p, mut strs, "in")
+    let lo = try expr(mut p, mut strs, mut ast, 0, false)
+    var hi = -1
+    if eat(mut p, mut strs, "..") {
+      hi = try expr(mut p, mut strs, mut ast, 0, false)
+    }
+    if is(mut p, mut strs, "..=") {
+      return Diag.fail(
+        p.file,
+        tokAt(mut p).line,
+        "for ranges are half-open: write for i in 0..n + 1 to include n",
+      )
+    }
+    let bstart = try blockOf(mut p, mut strs, mut ast)
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.For(nm, lo, hi, bstart, p.n, line)))
+  }
+  if eat(mut p, mut strs, "match") {
+    let arg = try expr(mut p, mut strs, mut ast, 0, false)
+    let r1 = try expect(mut p, mut strs, "{")
+    var arms: [*]Ast.Arm = []
+    semis(mut p, mut strs)
+    while !eat(mut p, mut strs, "}") {
+      let al = tokAt(mut p).line
+      let pat = try pattern(mut p, mut strs, mut ast)
+      if is(mut p, mut strs, "if") {
+        return Diag.fail(
+          p.file,
+          tokAt(mut p).line,
+          "match arms have no guards: put the condition in an if inside the arm",
+        )
+      }
+      let r2 = try expect(mut p, mut strs, "=>")
+      var bstart = 0
+      var bn = 0
+      if is(mut p, mut strs, "{") {
+        bstart = try blockOf(mut p, mut strs, mut ast)
+        bn = p.n
+      } else {
+        let s = try stmt(mut p, mut strs, mut ast)
+        bstart = oneId(mut ast, s)
+        bn = 1
+      }
+      vec.push(mut arms, Ast.Arm{pat: pat, body: bstart, n: bn, line: al})
+      let r3 = eat(mut p, mut strs, ",")
+      semis(mut p, mut strs)
+    }
+    let astart = len(ast.arms)
+    let na = len(arms)
+    for i in 0..na {
+      vec.push(mut ast.arms, arms[i])
+    }
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.Match(arg, astart, na, line)))
+  }
+  if eat(mut p, mut strs, "return") {
+    var v = -1
+    if !is(mut p, mut strs, ";") && !is(mut p, mut strs, "}") {
+      v = try expr(mut p, mut strs, mut ast, 0, true)
+    }
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.Return(v, line)))
+  }
+  if eat(mut p, mut strs, "break") {
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.Break(line)))
+  }
+  if eat(mut p, mut strs, "continue") {
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.Continue(line)))
+  }
+  if is(mut p, mut strs, "{") {
+    let bstart = try blockOf(mut p, mut strs, mut ast)
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.Block(bstart, p.n, line)))
+  }
+  let e = try expr(mut p, mut strs, mut ast, 0, true)
+  let t = tokAt(mut p)
+  if t.kind == T.K_SYM && T.isAssign(t.code) {
+    p.pos += 1
+    let v = try expr(mut p, mut strs, mut ast, 0, true)
+    return Diag.ok(newStmt(mut ast, Ast.Stmt.Assign(assignOpOf(t.code), e, v, line)))
+  }
+  return Diag.ok(newStmt(mut ast, Ast.Stmt.Expr(e, line)))
+}
+
+// ---------------------------------------------------------------- 表达式
+
+// minPrec：只吃优先级大于它的运算符。structOk：是否允许结构体字面量
+fn expr(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, minPrec: i32, structOk: bool) R.R {
+  var left = try unary(mut p, mut strs, mut ast, structOk)
+  var go = true
+  while go {
+    let t = tokAt(mut p)
+    if t.kind != T.K_SYM {
+      go = false
+    } else {
+      let prec = T.precOf(t.code)
+      if prec <= minPrec {
+        go = false
+      } else {
+        p.pos += 1
+        let right = try expr(mut p, mut strs, mut ast, prec, structOk)
+        let nx = tokAt(mut p)
+        if prec == 3 && nx.kind == T.K_SYM && T.precOf(nx.code) == 3 {
+          return Diag.fail(
+            p.file,
+            nx.line,
+            "comparison operators cannot be chained; use && or parentheses",
+          )
+        }
+        left = newExpr(mut ast, Ast.Expr.Binary(binOp(t.code), left, right, t.line))
+      }
+    }
+  }
+  return Diag.ok(left)
+}
+
+fn unary(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, structOk: bool) R.R {
+  let t = tokAt(mut p)
+  if t.kind == T.K_SYM && (t.code == T.SYM_MINUS || t.code == T.SYM_BANG || t.code == T.SYM_CARET) {
+    p.pos += 1
+    let arg = try unary(mut p, mut strs, mut ast, structOk)
+    var node = -1
+    var folded = false
+    if t.code == T.SYM_MINUS {
+      match ast.exprs[arg] {
+        Ast.Expr.Int(lo, hi, big, neg, radix, ch, aline) => {
+          // 负号折进整数字面量：64 位补码取反，big 跟着变号，ch 丢掉（参考实现不复制 ch）
+          var nlo = u32(0) - lo
+          var nhi = u32(0) - hi
+          if lo != 0 { nhi = nhi - u32(1) }
+          // neg 是“有符号值为负”，所以 0 取负后 neg 仍是 false（参考实现 里 -0 < 0 为假）
+          let nneg = !neg && !(nlo == 0 && nhi == 0)
+          node = newExpr(mut ast, Ast.Expr.Int(nlo, nhi, big, nneg, radix, false, t.line))
+          folded = true
+        }
+        Ast.Expr.Float(bits, elo, ehi, fline) => {
+          // 负浮点：取反就是翻转符号位
+          let nbits = bits ^ u32(0x80000000)
+          let nhi = ehi ^ u32(0x80000000)
+          node = newExpr(mut ast, Ast.Expr.Float(nbits, elo, nhi, t.line))
+          folded = true
+        }
+        _ => { }
+      }
+    }
+    if folded { return Diag.ok(node) }
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Unary(unOpOf(t.code), arg, t.line)))
+  }
+  let prim = try primary(mut p, mut strs, mut ast, structOk)
+  return postfix(mut p, mut strs, mut ast, prim)
+}
+
+fn postfix(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, e0: i32) R.R {
+  var e = e0
+  var go = true
+  while go {
+    let line = tokAt(mut p).line
+    if eat(mut p, mut strs, "(") {
+      let astart = try callArgs(mut p, mut strs, mut ast)
+      e = newExpr(mut ast, Ast.Expr.Call(e, astart, p.n, line))
+    } else if eat(mut p, mut strs, "[") {
+      var lo = -1
+      if !is(mut p, mut strs, ":") {
+        lo = try expr(mut p, mut strs, mut ast, 0, true)
+      }
+      if eat(mut p, mut strs, ":") {
+        var hi = -1
+        if !is(mut p, mut strs, "]") {
+          hi = try expr(mut p, mut strs, mut ast, 0, true)
+        }
+        let r1 = try expect(mut p, mut strs, "]")
+        e = newExpr(mut ast, Ast.Expr.Slice(e, lo, hi, line))
+      } else {
+        let r2 = try expect(mut p, mut strs, "]")
+        e = newExpr(mut ast, Ast.Expr.Index(e, lo, line))
+      }
+    } else if eat(mut p, mut strs, ".") {
+      let nm = try nameOf(mut p, mut strs)
+      var isPath = false
+      var pstart = 0
+      var pn = 0
+      var pline = line
+      match ast.exprs[e] {
+        Ast.Expr.Path(start, n, ln) => {
+          // e 是路径：接上一段（path 的段在 lists 里要连续，复制一份再追加）
+          var segs: [*]i32 = []
+          for i in 0..n {
+            vec.push(mut segs, ast.lists[start + i])
+          }
+          vec.push(mut segs, nm)
+          isPath = true
+          pstart = addIds(mut ast, segs)
+          pn = n + 1
+          pline = ln
+        }
+        _ => { }
+      }
+      if isPath {
+        e = newExpr(mut ast, Ast.Expr.Path(pstart, pn, pline))
+      } else {
+        e = newExpr(mut ast, Ast.Expr.Field(e, nm, line))
+      }
+    } else {
+      go = false
+    }
+  }
+  return Diag.ok(e)
+}
+
+// BINARY 列表（primary 里“一行不能以运算符开头”的提示用）
+fn isBinStart(mut strs: Strs.Strs, sym: i32) bool {
+  if sym < 0 { return false }
+  if textIs(mut strs, sym, "+") { return true }
+  if textIs(mut strs, sym, "*") { return true }
+  if textIs(mut strs, sym, "/") { return true }
+  if textIs(mut strs, sym, "%") { return true }
+  if textIs(mut strs, sym, "&&") { return true }
+  if textIs(mut strs, sym, "||") { return true }
+  if textIs(mut strs, sym, "|") { return true }
+  if textIs(mut strs, sym, "&") { return true }
+  if textIs(mut strs, sym, "^") { return true }
+  if textIs(mut strs, sym, "==") { return true }
+  if textIs(mut strs, sym, "!=") { return true }
+  if textIs(mut strs, sym, "<") { return true }
+  if textIs(mut strs, sym, "<=") { return true }
+  if textIs(mut strs, sym, ">") { return true }
+  if textIs(mut strs, sym, ">=") { return true }
+  if textIs(mut strs, sym, "<<") { return true }
+  if textIs(mut strs, sym, ">>") { return true }
+  return false
+}
+
+fn primary(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast, structOk: bool) R.R {
+  let t = tokAt(mut p)
+  let line = t.line
+  if t.kind == T.K_INT {
+    p.pos += 1
+    let big = (t.flags & T.F_BIG) != 0
+    let radix = (t.flags & T.F_RADIX) != 0
+    let ch = (t.flags & T.F_CH) != 0
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Int(t.lo, t.hi, big, false, radix, ch, line)))
+  }
+  if t.kind == T.K_FLOAT {
+    p.pos += 1
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Float(t.bits, t.exLo, t.exHi, line)))
+  }
+  if t.kind == T.K_STRING {
+    p.pos += 1
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Str(t.text, line)))
+  }
+  if eat(mut p, mut strs, "true") {
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Bool(true, line)))
+  }
+  if eat(mut p, mut strs, "false") {
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Bool(false, line)))
+  }
+  if eat(mut p, mut strs, "(") {
+    let inner = try expr(mut p, mut strs, mut ast, 0, true)
+    let r1 = try expect(mut p, mut strs, ")")
+    return Diag.ok(inner)
+  }
+  if eat(mut p, mut strs, "[") {
+    if eat(mut p, mut strs, "]") {
+      let start = len(ast.lists)
+      return Diag.ok(newExpr(mut ast, Ast.Expr.Array(start, 0, line)))
+    }
+    let first = try expr(mut p, mut strs, mut ast, 0, true)
+    if eat(mut p, mut strs, ";") {
+      let count = try expr(mut p, mut strs, mut ast, 0, true)
+      let r1 = try expect(mut p, mut strs, "]")
+      return Diag.ok(newExpr(mut ast, Ast.Expr.Repeat(first, count, line)))
+    }
+    var elems: [*]i32 = []
+    vec.push(mut elems, first)
+    if eat(mut p, mut strs, ",") {
+      let cnt = try exprListInto(mut p, mut strs, mut ast, "]", mut elems)
+    } else {
+      let r2 = try expect(mut p, mut strs, "]")
+    }
+    let n = len(elems)
+    let start = addIds(mut ast, elems)
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Array(start, n, line)))
+  }
+  // par 不是关键字：只有 “par 名字 in” 这个形状才是制表，别处的 par 仍是普通名字
+  let after = tokAtK(mut p, 2)
+  if t.kind == T.K_NAME && textIs(mut strs, t.text, "par") && tokAtK(mut p, 1).kind == T.K_NAME &&
+  after.kind == T.K_KW && after.code == T.KW_IN {
+    p.pos += 1
+    let nm = try nameOf(mut p, mut strs)
+    let r1 = try expect(mut p, mut strs, "in")
+    let lo = try expr(mut p, mut strs, mut ast, 0, false)
+    let r2 = try expect(mut p, mut strs, "..")
+    let hi = try expr(mut p, mut strs, mut ast, 0, false)
+    let r3 = try expect(mut p, mut strs, "{")
+    semis(mut p, mut strs)
+    let body = try expr(mut p, mut strs, mut ast, 0, true)
+    semis(mut p, mut strs)
+    let r4 = try expect(mut p, mut strs, "}")
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Par(nm, lo, hi, body, line)))
+  }
+  // try 不是关键字：只有 “try 名字” 这个形状才是传播错误
+  if t.kind == T.K_NAME && textIs(mut strs, t.text, "try") && tokAtK(mut p, 1).kind == T.K_NAME {
+    p.pos += 1
+    let inner = try primary(mut p, mut strs, mut ast, structOk)
+    let pf = try postfix(mut p, mut strs, mut ast, inner)
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Try(pf, line)))
+  }
+  // move 不是关键字：只有 “move 名字” 这个形状才是搬走
+  if t.kind == T.K_NAME && textIs(mut strs, t.text, "move") && tokAtK(mut p, 1).kind == T.K_NAME {
+    p.pos += 1
+    let nm = try nameOf(mut p, mut strs)
+    if is(mut p, mut strs, ".") || is(mut p, mut strs, "[") {
+      return Diag.fail(
+        p.file,
+        tokAt(mut p).line,
+        "move takes a whole local variable (to take an element out of a [*]T use vec.pop)",
+      )
+    }
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Move(nm, line)))
+  }
+  if t.kind == T.K_NAME {
+    var path: [*]i32 = []
+    let n0 = try nameOf(mut p, mut strs)
+    vec.push(mut path, n0)
+    while is(mut p, mut strs, ".") && tokAtK(mut p, 1).kind == T.K_NAME {
+      p.pos += 1
+      let seg = try nameOf(mut p, mut strs)
+      vec.push(mut path, seg)
+    }
+    let np = len(path)
+    if structOk && is(mut p, mut strs, "{") && startsUpper(mut strs, path[np - 1]) {
+      p.pos += 1
+      let istart = try fieldInitList(mut p, mut strs, mut ast)
+      let nf = p.n
+      let pstart = addIds(mut ast, path)
+      return Diag.ok(newExpr(mut ast, Ast.Expr.Struct(pstart, np, istart, nf, line)))
+    }
+    let pstart = addIds(mut ast, path)
+    return Diag.ok(newExpr(mut ast, Ast.Expr.Path(pstart, np, line)))
+  }
+  var found = vec.copy("")
+  foundText(mut strs, t, mut found)
+  let prev1 = tokAtK(mut p, -1)
+  let prev2 = tokAtK(mut p, -2)
+  if isBinStart(mut strs, t.text) && textIs(mut strs, prev1.text, ";") {
+    var msg = vec.copy("a line cannot start with '")
+    Strs.append(mut strs, t.text, mut msg)
+    Text.append(mut msg, "': a newline ends the statement, so put '")
+    Strs.append(mut strs, t.text, mut msg)
+    Text.append(mut msg, "' at the end of the previous line")
+    return Diag.fail(p.file, t.line, msg)
+  }
+  if textIs(mut strs, t.text, "if") || textIs(mut strs, t.text, "match") {
+    var msg = vec.copy("")
+    Strs.append(mut strs, t.text, mut msg)
+    Text.append(
+      mut msg,
+      " is a statement, not a value: assign inside its branches (var x = a, then if c { x = b })",
+    )
+    return Diag.fail(p.file, t.line, msg)
+  }
+  if (textIs(mut strs, t.text, "+") && textIs(mut strs, prev1.text, "+")) ||
+  (textIs(mut strs, prev1.text, "-") && textIs(mut strs, prev2.text, "-")) {
+    var msg = vec.copy("Phyx has no ")
+    Strs.append(mut strs, prev1.text, mut msg)
+    Strs.append(mut strs, prev1.text, mut msg)
+    Text.append(mut msg, ": write x ")
+    Strs.append(mut strs, prev1.text, mut msg)
+    Text.append(mut msg, "= 1")
+    return Diag.fail(p.file, t.line, msg)
+  }
+  var msg = vec.copy("expected an expression, found '")
+  Text.append(mut msg, found)
+  Text.append(mut msg, "'")
+  return Diag.fail(p.file, t.line, msg)
+}
+
+// ---------------------------------------------------------------- 模式
+
+fn pattern(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  let line = tokAt(mut p).line
+  let first = try pattern1(mut p, mut strs, mut ast)
+  if !is(mut p, mut strs, "|") { return Diag.ok(first) }
+  var alts: [*]i32 = []
+  vec.push(mut alts, first)
+  while eat(mut p, mut strs, "|") {
+    let a = try pattern1(mut p, mut strs, mut ast)
+    vec.push(mut alts, a)
+  }
+  let start = addIds(mut ast, alts)
+  return Diag.ok(newPat(mut ast, Ast.Pattern.Or(start, len(alts), line)))
+}
+
+fn pattern1(mut p: P, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  let line = tokAt(mut p).line
+  let t = tokAt(mut p)
+  if t.kind == T.K_NAME && textIs(mut strs, t.text, "_") {
+    p.pos += 1
+    return Diag.ok(newPat(mut ast, Ast.Pattern.Wild(line)))
+  }
+  if t.kind == T.K_NAME {
+    var path: [*]i32 = []
+    let n0 = try nameOf(mut p, mut strs)
+    vec.push(mut path, n0)
+    while eat(mut p, mut strs, ".") {
+      let seg = try nameOf(mut p, mut strs)
+      vec.push(mut path, seg)
+    }
+    var args: [*]i32 = []
+    if eat(mut p, mut strs, "(") {
+      let cnt = try patListInto(mut p, mut strs, mut ast, ")", mut args)
+    }
+    let np = len(path)
+    let na = len(args)
+    if np == 1 && na == 0 && startsLower(mut strs, path[0]) {
+      return Diag.ok(newPat(mut ast, Ast.Pattern.Bind(path[0], line)))
+    }
+    let pstart = addIds(mut ast, path)
+    let astart = addIds(mut ast, args)
+    return Diag.ok(newPat(mut ast, Ast.Pattern.Variant(pstart, np, astart, na, line)))
+  }
+  let lo = try unary(mut p, mut strs, mut ast, false)
+  if eat(mut p, mut strs, "..=") {
+    let hi = try unary(mut p, mut strs, mut ast, false)
+    return Diag.ok(newPat(mut ast, Ast.Pattern.Range(lo, hi, line)))
+  }
+  return Diag.ok(newPat(mut ast, Ast.Pattern.Lit(lo, line)))
+}
+
+// ---------------------------------------------------------------- 入口
+
+// 一个文件 → 往 ast.modules 加一个 Module，返回它的下标。
+//   src      源码字节（UTF-8）
+//   file     文件名的符号（报错用）
+//   fileName 文件名（带 .phx）。模块名 = 去掉结尾的 .phx，
+//            和 参考实现的 parsePhyx 一样（调用者传的是相对项目根的路径，例如 net/Frame.phx）
+pub fn parse(src: []u8, file: i32, fileName: []u8, mut strs: Strs.Strs, mut ast: Ast.Ast) R.R {
+  let n = len(fileName)
+  var end = n
+  if n >= 4 {
+    if fileName[n - 4] == '.' && fileName[n - 3] == 'p' && fileName[n - 2] == 'h' &&
+    fileName[n - 1] == 'x' {
+      end = n - 4
+    }
+  }
+  var modName: [*]u8 = []
+  for i in 0..end {
+    vec.push(mut modName, fileName[i])
+  }
+  // 模块名的最后一段（参考实现的 shortOf）
+  var slash = -1
+  for i in 0..end {
+    if fileName[i] == '/' { slash = i }
+  }
+  var short: [*]u8 = []
+  for i in slash + 1..end {
+    vec.push(mut short, fileName[i])
+  }
+  let nameSym = Strs.intern(mut strs, modName)
+  let fileSym = Strs.intern(mut strs, fileName)
+  var toks: [*]T.Tok = []
+  let nt = try Lex.lex(src, file, mut toks, mut strs)
+  var p = P{file: file, pos: 0, n: 0, toks: move toks}
+  return parseModule(mut p, mut strs, mut ast, nameSym, fileSym, short)
+}

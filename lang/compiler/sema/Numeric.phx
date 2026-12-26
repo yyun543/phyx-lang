@@ -1,0 +1,1095 @@
+/*
+ * Numeric：数值转换与数值内建（对应 参考实现的 int64Type、lit64、fn64、call64、op64、conv64、
+ * f64Type、wordsType、fn64f、callF64、asWords、lit64f、opF64、f64Intrinsic、narrowTo、arith、
+ * convert、builtin，以及 INTRINSICS、F64_INTRINSICS 两张表）。
+ *
+ * 约定（与 sema 其它模块一致）：第一个参数是 mut st: State.State，会出错的返回 R.R（Ok 里是
+ * Tir 表达式号；arith 的 Ok 是 Wasm 操作码），类型是 Tys 类型号，名字是 Strs 符号，“没有”写 -1。
+ * 报错文本与参考实现逐字相同。
+ *
+ * 为什么 i64/u64/f64 的运算在这里展开成库调用：它们是 Int64、Float64 库里的结构体，语言本身没有
+ * 64 位标量和浮点指令；后端只认 Wasm 的 i32/f32 和调用，所以检查器把运算符换成对库函数（pure fn）的调用。
+ */
+use R = base/R
+use Diag = base/Diag
+use Strs = base/Strs
+use Text = std/Text
+use Ast = syntax/Ast
+use Tys = ir/Tys
+use Tir = ir/Tir
+use Ops = ir/Ops
+use Layout = ir/Layout
+use Show = sema/Show
+use State = sema/State
+use CE = sema/CheckExpr
+
+// ---------------------------------------------------------------- 报错信息的小工具
+
+fn appendText(mut out: [*]u8, s: []u8) { Text.append(mut out, s) }
+
+fn intern(mut st: State.State, s: []u8) i32 { return Strs.intern(mut st.strs, s) }
+
+fn appendSym(mut st: State.State, mut out: [*]u8, s: i32) { Strs.append(mut st.strs, s, mut out) }
+
+// 类型号的源码写法（参考实现的 showTy）
+fn appendTy(mut st: State.State, mut out: [*]u8, ty: i32) {
+  Show.showTy(mut st.tys, mut st.strs, ty, mut out)
+}
+
+// ---------------------------------------------------------------- 整数的小工具
+
+// 十进制无符号 32 位（参考实现 里 `x.bits >>> 0`、`value` 的无符号写法）
+pub fn appendU32(mut out: [*]u8, v0: u32) {
+  var v = v0
+  var digits: [*]u8 = []
+  if v == 0 { vec.push(mut digits, u8(48)) }
+  while v > 0 {
+    vec.push(mut digits, u8(48 + v % 10))
+    v = v / 10
+  }
+  var i = len(digits)
+  while i > 0 {
+    i -= 1
+    vec.push(mut out, digits[i])
+  }
+}
+
+// 字面量值的绝对值：Ast 的 (hi, lo) 是值的 64 位补码，neg 时取反加一得到绝对值。
+// 范围检查要的是绝对值（值和补码在负数上分不开），报错的文本和 Tir 的位模式要的是原来的补码。
+pub struct Mag { lo: u32, hi: u32 }
+
+pub fn magnitude(lo: u32, hi: u32, neg: bool) Mag {
+  if !neg { return Mag{lo: lo, hi: hi} }
+  var mlo = (^lo) + 1
+  var mhi = ^hi
+  if mlo == 0 { mhi = mhi + 1 }
+  return Mag{lo: mlo, hi: mhi}
+}
+
+// ---------------------------------------------------------------- i64、u64、f64 的类型
+
+// 模块名字 → 模块号（参考实现的 mods.get(name)）；没有返回 -1。
+// 不用 std/IntMap：sema 里只允许 State 持有它的实例（否则会出现第二个 sema/Names）。
+fn findMod(mut st: State.State, name: []u8) i32 {
+  var i = 0
+  while i < len(st.mods) {
+    if Strs.eq(mut st.strs, st.mods[i].name, name) { return i }
+    i += 1
+  }
+  return -1
+}
+
+// 模块里的条目（按声明顺序线性查；不能用 sema/Names 的 Map——那是 State 的私有实例）
+fn findItem(mut st: State.State, mi: i32, name: i32) i32 {
+  var i = 0
+  while i < len(st.mods[mi].order) {
+    let it = st.mods[mi].order[i]
+    if st.items[it].name == name { return it }
+    i += 1
+  }
+  return -1
+}
+
+// 结构体条目 → 类型号：第一次用到时在 Tys 里声明（与 Decls 的 typeId 用同一个 TypeAst 记录）
+fn structTyOf(mut st: State.State, ii: i32) i32 {
+  var i = 0
+  while i < len(st.typeAsts) {
+    if st.typeAsts[i].itemInfo == ii {
+      if st.typeAsts[i].ty >= 0 { return st.typeAsts[i].ty }
+      let ty = Tys.declareStruct(mut st.tys, st.items[ii].full)
+      st.typeAsts[i].ty = ty
+      return ty
+    }
+    i += 1
+  }
+  return -1
+}
+
+// 库里的一个结构体（Int64.I64、Int64.U64、Float64.F64、Float64.Words）；没有就报库缺失
+fn libType(mut st: State.State, lib: []u8, nm: []u8, c: i32, line: i32, msg: []u8) R.R {
+  let mi = findMod(mut st, lib)
+  if mi >= 0 {
+    let it = findItem(mut st, mi, intern(mut st, nm))
+    if it >= 0 {
+      if st.items[it].kind == State.IT_TYPE {
+        return Diag.ok(structTyOf(mut st, it))
+      }
+    }
+  }
+  return State.err(mut st, c, line, msg)
+}
+
+const INT64_MISSING_I64: str = "i64 needs the Int64 library: add Int64.phx to the build (the file must be named Int64.phx and sit in the project root)"
+const INT64_MISSING_U64: str = "u64 needs the Int64 library: add Int64.phx to the build (the file must be named Int64.phx and sit in the project root)"
+const INT64_MISSING_ANY: str = "i64 and u64 need the Int64 library: add Int64.phx to the build (the file must be named Int64.phx and sit in the project root)"
+
+// i64(x)、u64(x) 的目标类型：Int64 库里的结构体 I64 / U64
+pub fn int64Type(mut st: State.State, c: i32, name: i32, line: i32) R.R {
+  if Strs.eq(mut st.strs, name, "u64") {
+    return libType(mut st, "Int64", "U64", c, line, INT64_MISSING_U64)
+  }
+  return libType(mut st, "Int64", "I64", c, line, INT64_MISSING_I64)
+}
+
+// f64 是 Float64 库里的结构体 F64
+pub fn f64Type(mut st: State.State, c: i32, line: i32) R.R {
+  return libType(mut st, "Float64", "F64", c, line, Show.FLOAT64_MISSING)
+}
+
+// Float64 库里的类型 Words（两个 u32 字），i64、u64 和 f64 互转时中转
+pub fn wordsType(mut st: State.State, c: i32, line: i32) R.R {
+  return libType(mut st, "Float64", "Words", c, line, Show.FLOAT64_MISSING)
+}
+
+// ---------------------------------------------------------------- 类型的分类
+
+// i64、u64（Int64 库里的结构体）
+pub fn is64(mut st: State.State, ty: i32) bool {
+  if Tys.kind(mut st.tys, ty) != Tys.K_STRUCT { return false }
+  let n = Tys.nameOf(mut st.tys, ty)
+  return Strs.eq(mut st.strs, n, "Int64.I64") || Strs.eq(mut st.strs, n, "Int64.U64")
+}
+
+pub fn isI64(mut st: State.State, ty: i32) bool {
+  if Tys.kind(mut st.tys, ty) != Tys.K_STRUCT { return false }
+  return Strs.eq(mut st.strs, Tys.nameOf(mut st.tys, ty), "Int64.I64")
+}
+
+// f64（Float64 库里的结构体 F64）
+pub fn isF64(mut st: State.State, ty: i32) bool {
+  if Tys.kind(mut st.tys, ty) != Tys.K_STRUCT { return false }
+  return Strs.eq(mut st.strs, Tys.nameOf(mut st.tys, ty), "Float64.F64")
+}
+
+// 窄整数要截回自己的宽度（参考实现的 narrowOf）
+pub fn wrapOf(mut st: State.State, ty: i32) Tir.Wrap {
+  let k = Tys.kind(mut st.tys, ty)
+  if k == Tys.K_U8 { return Tir.Wrap.U8 }
+  if k == Tys.K_I8 { return Tir.Wrap.I8 }
+  if k == Tys.K_U16 { return Tir.Wrap.U16 }
+  if k == Tys.K_I16 { return Tir.Wrap.I16 }
+  return Tir.Wrap.None
+}
+
+// 标量名字 → 类型号（参考实现的 T 表里能写出来的那几个）；不是返回 -1
+pub fn scalarByName(mut st: State.State, name: i32) i32 {
+  if Strs.eq(mut st.strs, name, "i32") { return Tys.I32 }
+  if Strs.eq(mut st.strs, name, "u32") { return Tys.U32 }
+  if Strs.eq(mut st.strs, name, "i8") { return Tys.I8 }
+  if Strs.eq(mut st.strs, name, "u8") { return Tys.U8 }
+  if Strs.eq(mut st.strs, name, "i16") { return Tys.I16 }
+  if Strs.eq(mut st.strs, name, "u16") { return Tys.U16 }
+  if Strs.eq(mut st.strs, name, "bool") { return Tys.BOOL }
+  if Strs.eq(mut st.strs, name, "f32") { return Tys.F32 }
+  if Strs.eq(mut st.strs, name, "char") { return Tys.CHAR }
+  return -1
+}
+
+// ---------------------------------------------------------------- Tir 节点的小工具
+
+// 把一串表达式当作调用的实参（都不是 mut），返回起点
+fn pushArgs(mut st: State.State, xs: []i32) i32 {
+  let start = len(st.tir.args)
+  var i = 0
+  while i < len(xs) {
+    vec.push(mut st.tir.args, Tir.Arg{isMut: false, e: xs[i]})
+    i += 1
+  }
+  return start
+}
+
+// 一个 Op 节点
+pub fn mkOp(mut st: State.State, ty: i32, op: i32, xs: []i32, wrap: Tir.Wrap) i32 {
+  let start = State.pushList(mut st, xs)
+  return State.mk(mut st, Tir.Expr.Op(ty, op, start, len(xs), wrap))
+}
+
+// 一个 Same 节点（按位重解释成另一种类型）
+pub fn mkSame(mut st: State.State, ty: i32, arg: i32) i32 {
+  return State.mk(mut st, Tir.Expr.Same(ty, arg))
+}
+
+// 一个调用节点（实参都不是 mut）
+fn mkCall(mut st: State.State, ret: i32, fnId: i32, xs: []i32) i32 {
+  let start = pushArgs(mut st, xs)
+  return State.mk(mut st, Tir.Expr.Call(ret, fnId, start, len(xs)))
+}
+
+// ---------------------------------------------------------------- 库函数
+
+// Int64 库函数 name（参考实现的 fn64）；Ok 是 Tir.fns 的下标
+pub fn fn64(mut st: State.State, c: i32, name: i32, line: i32) R.R {
+  let mi = findMod(mut st, "Int64")
+  if mi >= 0 {
+    let it = findItem(mut st, mi, name)
+    if it >= 0 {
+      if st.items[it].kind == State.IT_FN {
+        let fid = st.items[it].fnId
+        State.setAdd(mut st.ctxs[c].callees, fid)
+        return Diag.ok(fid)
+      }
+    }
+  }
+  return State.err(mut st, c, line, INT64_MISSING_ANY)
+}
+
+// Float64 库函数 name（参考实现的 fn64f）；Ok 是 Tir.fns 的下标
+pub fn fn64f(mut st: State.State, c: i32, name: i32, line: i32) R.R {
+  let mi = findMod(mut st, "Float64")
+  if mi >= 0 {
+    let it = findItem(mut st, mi, name)
+    if it >= 0 {
+      if st.items[it].kind == State.IT_FN {
+        let fid = st.items[it].fnId
+        State.setAdd(mut st.ctxs[c].callees, fid)
+        return Diag.ok(fid)
+      }
+    }
+  }
+  return State.err(mut st, c, line, Show.FLOAT64_MISSING)
+}
+
+// 调用 Int64 库函数 name；I64 的实参按位当作 U64，结果如果是 U64 而期望 I64 也按位转回
+pub fn call64(mut st: State.State, c: i32, name: i32, args: []i32, want: i32, line: i32) R.R {
+  let fid = try fn64(mut st, c, name, line)
+  let ret = st.tir.fns[fid].ret
+  var xs: [*]i32 = []
+  var i = 0
+  while i < len(args) {
+    let x = args[i]
+    if isI64(mut st, State.tyOf(mut st, x)) {
+      let u64Ty = try int64Type(mut st, c, st.symU64, line)
+      vec.push(mut xs, mkSame(mut st, u64Ty, x))
+    } else {
+      vec.push(mut xs, x)
+    }
+    i += 1
+  }
+  let call = mkCall(mut st, ret, fid, xs)
+  if is64(mut st, ret) && is64(mut st, want) && ret != want {
+    return Diag.ok(mkSame(mut st, want, call))
+  }
+  return Diag.ok(call)
+}
+
+// 调用 Float64 库函数 name；参数和结果的类型由库函数决定
+pub fn callF64(mut st: State.State, c: i32, name: i32, args: []i32, line: i32) R.R {
+  let fid = try fn64f(mut st, c, name, line)
+  return Diag.ok(mkCall(mut st, st.tir.fns[fid].ret, fid, args))
+}
+
+// 64 位整数的两个字，当作 Float64.Words（布局相同，按位转）
+pub fn asWords(mut st: State.State, c: i32, x: i32, line: i32) R.R {
+  let ty = try wordsType(mut st, c, line)
+  return Diag.ok(mkSame(mut st, ty, x))
+}
+
+// ---------------------------------------------------------------- 64 位整数字面量与运算
+
+// 64 位整数字面量：两个 u32 字。decimal 超出范围报错；十六进制和二进制的 i64 字面量可以写成 64 位的位模式。
+// e 是 Ast 的整数字面量，值 = neg ? -(hi,lo) : (hi,lo)。
+pub fn lit64(mut st: State.State, c: i32, e: i32, ty: i32) R.R {
+  var lo: u32 = 0
+  var hi: u32 = 0
+  var neg = false
+  var radix = false
+  var line = 0
+  match st.ast.exprs[e] {
+    Ast.Expr.Int(a, b, _, n, r, _, l) => {
+      lo = a
+      hi = b
+      neg = n
+      radix = r
+      line = l
+    }
+    _ => {}
+  }
+  let signed = isI64(mut st, ty)
+  let mg = magnitude(lo, hi, neg)
+  var ok = true
+  if neg {
+    if signed {
+      // value = -M ≥ -2^63，即 M ≤ 2^63（hi ≤ 0x80000000）
+      if mg.hi > 0x80000000 { ok = false }
+      if mg.hi == 0x80000000 && mg.lo != 0 { ok = false }
+    } else {
+      // 无符号：只有 -0 可以
+      if mg.hi != 0 || mg.lo != 0 { ok = false }
+    }
+  } else {
+    if signed && !radix {
+      // value = M < 2^63
+      if mg.hi >= 0x80000000 { ok = false }
+    }
+  }
+  if !ok {
+    var m: [*]u8 = []
+    Show.appendInt64Value(mut m, hi, lo, neg)
+    appendText(mut m, " does not fit in ")
+    appendTy(mut st, mut m, ty)
+    return State.err(mut st, c, line, m)
+  }
+  // 位模式 = 值的 64 位补码（就是 Ast 里的 (lo, hi)）
+  var wlo = lo
+  var whi = hi
+  let x0 = State.cst(mut st, Tys.U32, i32(wlo))
+  let x1 = State.cst(mut st, Tys.U32, i32(whi))
+  let start = State.pushList(mut st, [x0, x1])
+  return Diag.ok(State.mk(mut st, Tir.Expr.Struct(ty, start, 2)))
+}
+
+// i64/u64(x)：有符号整数符号扩展，无符号整数和 char 零扩展，另一种 64 位类型按位不变
+pub fn conv64(mut st: State.State, c: i32, name: i32, arg: i32, line: i32) R.R {
+  let to = try int64Type(mut st, c, name, line)
+  var x = 0
+  if CE.isLiteral(mut st, arg) {
+    x = try CE.expr(mut st, c, arg, to)
+  } else {
+    x = try CE.expr(mut st, c, arg, -1)
+  }
+  let from = State.tyOf(mut st, x)
+  if from == to { return Diag.ok(x) }
+  if is64(mut st, from) { return Diag.ok(mkSame(mut st, to, x)) }
+  // 浮点 → 64 位整数：饱和截断（NaN → 0），经 Float64 库；f32 先精确地变成 f64
+  let fk = Tys.kind(mut st.tys, from)
+  if fk == Tys.K_F32 || isF64(mut st, from) {
+    var f = x
+    if fk == Tys.K_F32 {
+      let bits = mkOp(mut st, Tys.U32, Ops.I32_REINTERPRET_F32, [x], Tir.Wrap.None)
+      f = try callF64(mut st, c, intern(mut st, "fromF32"), [bits], line)
+    }
+    var fname = intern(mut st, "toU64")
+    if isI64(mut st, to) { fname = intern(mut st, "toI64") }
+    let conv = try callF64(mut st, c, fname, [f], line)
+    return Diag.ok(mkSame(mut st, to, conv))
+  }
+  let k = Tys.kind(mut st.tys, from)
+  if k == Tys.K_I32 { return call64(mut st, c, intern(mut st, "fromI32"), [x], to, line) }
+  if k == Tys.K_U32 { return call64(mut st, c, intern(mut st, "fromU32"), [x], to, line) }
+  // 窄整数：有符号的符号扩展（先按位当 i32），无符号的和 char 零扩展
+  if Tys.isInt(mut st.tys, from) && Tys.isSigned(mut st.tys, from) {
+    let s = mkSame(mut st, Tys.I32, x)
+    return call64(mut st, c, intern(mut st, "fromI32"), [s], to, line)
+  }
+  if Tys.isInt(mut st.tys, from) || k == Tys.K_CHAR {
+    let s = mkSame(mut st, Tys.U32, x)
+    return call64(mut st, c, intern(mut st, "fromU32"), [s], to, line)
+  }
+  var m: [*]u8 = []
+  appendText(mut m, "cannot convert ")
+  appendTy(mut st, mut m, from)
+  appendText(mut m, " to ")
+  appendSym(mut st, mut m, name)
+  if k == Tys.K_BOOL { appendText(mut m, " (convert it with i32(...) first)") }
+  return State.err(mut st, c, line, m)
+}
+
+// 64 位整数的二元运算、比较和移位。a、b 同类型（移位时 b 是 i32）
+pub fn op64(mut st: State.State, c: i32, op: Ast.Op, a: i32, b: i32, line: i32) R.R {
+  let ty = State.tyOf(mut st, a)
+  let s = isI64(mut st, ty)
+  if op == Ast.Op.Shl || op == Ast.Op.Shr {
+    var n = b
+    if Tys.kind(mut st.tys, State.tyOf(mut st, b)) != Tys.K_I32 {
+      n = mkSame(mut st, Tys.I32, b)
+    }
+    var nm = intern(mut st, "shr")
+    if op == Ast.Op.Shl { nm = intern(mut st, "shl") } else if s { nm = intern(mut st, "sar") }
+    return call64(mut st, c, nm, [a, n], ty, line)
+  }
+  // 比较：== != 用 eq（!= 取反），大小用 lt/gt/le/ge（有符号 s 结尾）
+  var cmpName = intern(mut st, "")
+  var negate = false
+  var isCmp = true
+  match op {
+    Ast.Op.Eq => { cmpName = intern(mut st, "eq") }
+    Ast.Op.Ne => {
+      cmpName = intern(mut st, "eq")
+      negate = true
+    }
+    Ast.Op.Lt => {
+      cmpName = intern(mut st, "ltu")
+      if s { cmpName = intern(mut st, "lts") }
+    }
+    Ast.Op.Gt => {
+      cmpName = intern(mut st, "gtu")
+      if s { cmpName = intern(mut st, "gts") }
+    }
+    Ast.Op.Le => {
+      cmpName = intern(mut st, "leu")
+      if s { cmpName = intern(mut st, "les") }
+    }
+    Ast.Op.Ge => {
+      cmpName = intern(mut st, "geu")
+      if s { cmpName = intern(mut st, "ges") }
+    }
+    _ => { isCmp = false }
+  }
+  if isCmp {
+    let r = try call64(mut st, c, cmpName, [a, b], Tys.BOOL, line)
+    if negate { return Diag.ok(State.mk(mut st, Tir.Expr.Not(Tys.BOOL, r))) }
+    return Diag.ok(r)
+  }
+  var nm = intern(mut st, "")
+  var found = true
+  match op {
+    Ast.Op.Add => { nm = intern(mut st, "add") }
+    Ast.Op.Sub => { nm = intern(mut st, "sub") }
+    Ast.Op.Mul => { nm = intern(mut st, "mul") }
+    Ast.Op.Div => {
+      nm = intern(mut st, "divu")
+      if s { nm = intern(mut st, "divs") }
+    }
+    Ast.Op.Rem => {
+      nm = intern(mut st, "remu")
+      if s { nm = intern(mut st, "rems") }
+    }
+    Ast.Op.And => { nm = intern(mut st, "and") }
+    Ast.Op.Or => { nm = intern(mut st, "or") }
+    Ast.Op.Xor => { nm = intern(mut st, "xor") }
+    _ => { found = false }
+  }
+  if !found {
+    var m: [*]u8 = []
+    appendText(mut m, "operator ")
+    Show.appendOp(op, mut m)
+    appendText(mut m, " is not defined on ")
+    appendTy(mut st, mut m, ty)
+    return State.err(mut st, c, line, m)
+  }
+  return call64(mut st, c, nm, [a, b], ty, line)
+}
+
+// ---------------------------------------------------------------- f64
+
+// f64 字面量：binary64 位模式拆成两个 u32 字（lo、hi 是解析器算好的）
+pub fn lit64f(mut st: State.State, c: i32, lo: u32, hi: u32, line: i32) R.R {
+  let ty = try f64Type(mut st, c, line)
+  let x0 = State.cst(mut st, Tys.U32, i32(lo))
+  let x1 = State.cst(mut st, Tys.U32, i32(hi))
+  let start = State.pushList(mut st, [x0, x1])
+  return Diag.ok(State.mk(mut st, Tir.Expr.Struct(ty, start, 2)))
+}
+
+// 一个整数（value = neg ? -M : M，|value| ≤ 2^53）→ binary64 的两个 u32 字（低、高）
+pub struct F64Words { lo: u32, hi: u32 }
+
+pub fn f64Words(magHi0: u32, magLo0: u32, neg: bool) F64Words {
+  var magHi = magHi0
+  var magLo = magLo0
+  var sign = neg
+  if neg {
+    magLo = (^magLo) + 1
+    magHi = ^magHi
+    if magLo == 0 { magHi = magHi + 1 }
+  }
+  if magHi == 0 && magLo == 0 { return F64Words{lo: 0, hi: 0} }
+  // 最高位的位号
+  var k = 0
+  if magHi != 0 { k = 63 - i32(u32.clz(magHi)) } else { k = 31 - i32(u32.clz(magLo)) }
+  // mantissa = M << (52 - k)：|value| ≤ 2^53，所以 k ≤ 53
+  let s = 52 - k
+  var mLo: u32 = 0
+  var mHi: u32 = 0
+  if s >= 32 {
+    mLo = 0
+    mHi = magLo << u32(s - 32)
+  } else if s > 0 {
+    mLo = magLo << u32(s)
+    mHi = (magHi << u32(s)) | (magLo >> u32(32 - s))
+  } else if s == 0 {
+    mLo = magLo
+    mHi = magHi
+  } else {
+    // k = 53：再除以 2（精确）
+    mLo = (magLo >> 1) | (magHi << 31)
+    mHi = magHi >> 1
+  }
+  var whi = ((u32(1023 + k) << 20) & 0x7ff00000) | (mHi & 0xfffff)
+  if sign { whi = whi | 0x80000000 }
+  return F64Words{lo: mLo, hi: whi}
+}
+
+// 整数字面量作为 f64：必须能精确表示（|v| ≤ 2^53）
+pub fn intAsF64(mut st: State.State, c: i32, e: i32) R.R {
+  var lo: u32 = 0
+  var hi: u32 = 0
+  var neg = false
+  var line = 0
+  match st.ast.exprs[e] {
+    Ast.Expr.Int(a, b, _, n, _, _, l) => {
+      lo = a
+      hi = b
+      neg = n
+      line = l
+    }
+    _ => {}
+  }
+  // |value| ≤ 2^53
+  let mg = magnitude(lo, hi, neg)
+  var ok = true
+  if mg.hi > 0x200000 { ok = false }
+  if mg.hi == 0x200000 && mg.lo != 0 { ok = false }
+  if !ok {
+    var m: [*]u8 = []
+    Show.appendInt64Value(mut m, hi, lo, neg)
+    appendText(mut m, " is not exactly representable as f64; write ")
+    Show.appendInt64Value(mut m, hi, lo, neg)
+    appendText(mut m, ".0")
+    return State.err(mut st, c, line, m)
+  }
+  let w = f64Words(mg.hi, mg.lo, neg)
+  return lit64f(mut st, c, w.lo, w.hi, line)
+}
+
+// f64 的二元运算和比较：展开成对库函数的调用（!= 是 eq 取反，实参的求值顺序不变）
+pub fn opF64(mut st: State.State, c: i32, op: Ast.Op, a: i32, b: i32, line: i32) R.R {
+  var nm = intern(mut st, "")
+  var found = true
+  match op {
+    Ast.Op.Add => { nm = intern(mut st, "add") }
+    Ast.Op.Sub => { nm = intern(mut st, "sub") }
+    Ast.Op.Mul => { nm = intern(mut st, "mul") }
+    Ast.Op.Div => { nm = intern(mut st, "div") }
+    _ => { found = false }
+  }
+  if found { return callF64(mut st, c, nm, [a, b], line) }
+  var cmpName = intern(mut st, "")
+  var negate = false
+  var isCmp = true
+  match op {
+    Ast.Op.Eq => { cmpName = intern(mut st, "eq") }
+    Ast.Op.Ne => {
+      cmpName = intern(mut st, "eq")
+      negate = true
+    }
+    Ast.Op.Lt => { cmpName = intern(mut st, "lt") }
+    Ast.Op.Gt => { cmpName = intern(mut st, "gt") }
+    Ast.Op.Le => { cmpName = intern(mut st, "le") }
+    Ast.Op.Ge => { cmpName = intern(mut st, "ge") }
+    _ => { isCmp = false }
+  }
+  if isCmp {
+    let r = try callF64(mut st, c, cmpName, [a, b], line)
+    if negate { return Diag.ok(State.mk(mut st, Tir.Expr.Not(Tys.BOOL, r))) }
+    return Diag.ok(r)
+  }
+  var m: [*]u8 = []
+  appendText(mut m, "operator ")
+  Show.appendOp(op, mut m)
+  appendText(mut m, " is not defined on f64")
+  return State.err(mut st, c, line, m)
+}
+
+// ---------------------------------------------------------------- 两张内建表
+
+// f32.*、u32.* 内建：参数类型、结果类型、Wasm 操作码
+pub struct Intrin { name: i32, np: i32, p0: i32, p1: i32, ret: i32, op: i32 }
+
+fn pushIntrin(
+  mut st: State.State,
+  mut t: [*]Intrin,
+  name: []u8,
+  np: i32,
+  p0: i32,
+  p1: i32,
+  ret: i32,
+  op: i32,
+) {
+  vec.push(mut t, Intrin{
+      name: Strs.intern(mut st.strs, name), np: np, p0: p0, p1: p1, ret: ret, op: op,
+  })
+}
+
+// 参考实现的 INTRINSICS 表（顺序无关：按名字查）
+pub fn intrinsics(mut st: State.State) [*]Intrin {
+  var t: [*]Intrin = []
+  pushIntrin(mut st, mut t, "f32.bits", 1, Tys.F32, 0, Tys.U32, Ops.I32_REINTERPRET_F32)
+  pushIntrin(mut st, mut t, "f32.from_bits", 1, Tys.U32, 0, Tys.F32, Ops.F32_REINTERPRET_I32)
+  pushIntrin(mut st, mut t, "f32.sqrt", 1, Tys.F32, 0, Tys.F32, Ops.F32_SQRT)
+  pushIntrin(mut st, mut t, "f32.abs", 1, Tys.F32, 0, Tys.F32, Ops.F32_ABS)
+  pushIntrin(mut st, mut t, "f32.floor", 1, Tys.F32, 0, Tys.F32, Ops.F32_FLOOR)
+  pushIntrin(mut st, mut t, "f32.ceil", 1, Tys.F32, 0, Tys.F32, Ops.F32_CEIL)
+  pushIntrin(mut st, mut t, "f32.trunc", 1, Tys.F32, 0, Tys.F32, Ops.F32_TRUNC)
+  pushIntrin(mut st, mut t, "f32.nearest", 1, Tys.F32, 0, Tys.F32, Ops.F32_NEAREST)
+  pushIntrin(mut st, mut t, "f32.min", 2, Tys.F32, Tys.F32, Tys.F32, Ops.F32_MIN)
+  pushIntrin(mut st, mut t, "f32.max", 2, Tys.F32, Tys.F32, Tys.F32, Ops.F32_MAX)
+  pushIntrin(mut st, mut t, "f32.copysign", 2, Tys.F32, Tys.F32, Tys.F32, Ops.F32_COPYSIGN)
+  pushIntrin(mut st, mut t, "u32.rotl", 2, Tys.U32, Tys.U32, Tys.U32, Ops.I32_ROTL)
+  pushIntrin(mut st, mut t, "u32.rotr", 2, Tys.U32, Tys.U32, Tys.U32, Ops.I32_ROTR)
+  pushIntrin(mut st, mut t, "u32.clz", 1, Tys.U32, 0, Tys.U32, Ops.I32_CLZ)
+  pushIntrin(mut st, mut t, "u32.ctz", 1, Tys.U32, 0, Tys.U32, Ops.I32_CTZ)
+  pushIntrin(mut st, mut t, "u32.popcnt", 1, Tys.U32, 0, Tys.U32, Ops.I32_POPCNT)
+  return t
+}
+
+// 查 INTRINSICS；没有返回 np = -1
+pub fn findIntrin(mut st: State.State, name: i32) Intrin {
+  let t = intrinsics(mut st)
+  var i = 0
+  while i < len(t) {
+    if t[i].name == name { return t[i] }
+    i += 1
+  }
+  return Intrin{name: -1, np: -1, p0: 0, p1: 0, ret: 0, op: 0}
+}
+
+// f64.* 内建：Float64 库函数名、参数个数
+pub struct F64Intrin { name: i32, fnName: i32, np: i32 }
+
+fn pushF64Intrin(mut st: State.State, mut t: [*]F64Intrin, name: []u8, fnName: []u8, np: i32) {
+  vec.push(mut t, F64Intrin{
+      name: Strs.intern(mut st.strs, name), fnName: Strs.intern(mut st.strs, fnName), np: np,
+  })
+}
+
+// 参考实现的 F64_INTRINSICS 表
+pub fn f64Intrinsics(mut st: State.State) [*]F64Intrin {
+  var t: [*]F64Intrin = []
+  pushF64Intrin(mut st, mut t, "f64.sqrt", "sqrt", 1)
+  pushF64Intrin(mut st, mut t, "f64.abs", "abs", 1)
+  pushF64Intrin(mut st, mut t, "f64.floor", "floor", 1)
+  pushF64Intrin(mut st, mut t, "f64.ceil", "ceil", 1)
+  pushF64Intrin(mut st, mut t, "f64.trunc", "trunc", 1)
+  pushF64Intrin(mut st, mut t, "f64.nearest", "nearest", 1)
+  pushF64Intrin(mut st, mut t, "f64.min", "min", 2)
+  pushF64Intrin(mut st, mut t, "f64.max", "max", 2)
+  pushF64Intrin(mut st, mut t, "f64.copysign", "copysign", 2)
+  pushF64Intrin(mut st, mut t, "f64.bits", "", 1)
+  pushF64Intrin(mut st, mut t, "f64.from_bits", "", 1)
+  return t
+}
+
+// 查 F64_INTRINSICS；没有返回 np = -1
+pub fn findF64Intrin(mut st: State.State, name: i32) F64Intrin {
+  let t = f64Intrinsics(mut st)
+  var i = 0
+  while i < len(t) {
+    if t[i].name == name { return t[i] }
+    i += 1
+  }
+  return F64Intrin{name: -1, fnName: 0, np: -1}
+}
+
+// f64.sqrt(x)、f64.min(a, b)、f64.bits(x)、f64.from_bits(b) 等：对 Float64 库函数的调用
+pub fn f64Intrinsic(
+  mut st: State.State,
+  c: i32,
+  name: i32,
+  astart: i32,
+  an: i32,
+  line: i32,
+) R.R {
+  let fe = findF64Intrin(mut st, name)
+  if an != fe.np {
+    var m: [*]u8 = []
+    appendSym(mut st, mut m, name)
+    appendText(mut m, " takes ")
+    let npText = Text.fromInt(fe.np)
+    appendText(mut m, npText)
+    appendText(mut m, " argument(s)")
+    return State.err(mut st, c, line, m)
+  }
+  let f64 = try f64Type(mut st, c, line)
+  if Strs.eq(mut st.strs, name, "f64.bits") || Strs.eq(mut st.strs, name, "f64.from_bits") {
+    // 位模式是 u64（Int64 库）；F64 和 U64 的布局相同，按位转
+    let u64 = try int64Type(mut st, c, st.symU64, line)
+    if Strs.eq(mut st.strs, name, "f64.bits") {
+      let x0 = try CE.expr(mut st, c, st.ast.args[astart].value, f64)
+      let x = try CE.coerce(mut st, c, x0, f64, line)
+      return Diag.ok(mkSame(mut st, u64, x))
+    }
+    let y0 = try CE.expr(mut st, c, st.ast.args[astart].value, u64)
+    let y = try CE.coerce(mut st, c, y0, u64, line)
+    return Diag.ok(mkSame(mut st, f64, y))
+  }
+  var xs: [*]i32 = []
+  var i = 0
+  while i < an {
+    let x0 = try CE.expr(mut st, c, st.ast.args[astart + i].value, f64)
+    let x = try CE.coerce(mut st, c, x0, f64, line)
+    vec.push(mut xs, x)
+    i += 1
+  }
+  return callF64(mut st, c, fe.fnName, xs, line)
+}
+
+// ---------------------------------------------------------------- 窄整数与类型转换
+
+// 32 位整数值 x（i32 或 u32）转成整数类型 to：窄整数截到自己的宽度，其余按位不变
+pub fn narrowTo(mut st: State.State, x: i32, to: i32) i32 {
+  let k = Tys.kind(mut st.tys, to)
+  if k == Tys.K_U8 {
+    let c = State.cst(mut st, Tys.I32, 255)
+    return mkOp(mut st, to, Ops.I32_AND, [x, c], Tir.Wrap.None)
+  }
+  if k == Tys.K_U16 {
+    let c = State.cst(mut st, Tys.I32, 65535)
+    return mkOp(mut st, to, Ops.I32_AND, [x, c], Tir.Wrap.None)
+  }
+  if k == Tys.K_I8 { return mkOp(mut st, to, Ops.I32_EXTEND8_S, [x], Tir.Wrap.None) }
+  if k == Tys.K_I16 { return mkOp(mut st, to, Ops.I32_EXTEND16_S, [x], Tir.Wrap.None) }
+  return mkSame(mut st, to, x)
+}
+
+// from 的全部取值都放得进 to 吗（convert 里省指令用）；to 一定是窄整数
+fn rangeFits(mut st: State.State, from: i32, to: i32) bool {
+  let tlo = Tys.intLo(mut st.tys, to)
+  let thi = Tys.intHi(mut st.tys, to)
+  let fk = Tys.kind(mut st.tys, from)
+  if fk == Tys.K_CHAR {
+    return 0 >= tlo && 0x10ffff <= thi
+  }
+  if Tys.isSigned(mut st.tys, from) {
+    let flo = Tys.intLo(mut st.tys, from)
+    let fhi = Tys.intHi(mut st.tys, from)
+    return flo >= tlo && fhi <= thi
+  }
+  // 无符号：范围的上界按 u32 比（intHi 给的是位模式）
+  var fhi: u32 = 0
+  if fk == Tys.K_U32 { fhi = 0xffffffff } else { fhi = u32(Tys.intHi(mut st.tys, from)) }
+  return tlo <= 0 && fhi <= u32(thi)
+}
+
+// 类型转换 T(x)（设计方案第 17.9、17.10 节）。整数之间保留低位（窄整数截到自己的宽度，常量放不下是编译错误）；
+// 浮点转整数是饱和截断（NaN → 0，越界取端点，小数向零），先饱和成 32 位再按整数规则截；
+// char(x) 要求 x 是 Unicode 标量值，否则陷阱；i64、u64、f64 的转换展开成对库函数的调用。
+pub fn convert(mut st: State.State, c: i32, name: i32, arg: i32, line: i32) R.R {
+  var to = 0
+  if Strs.eq(mut st.strs, name, "f64") {
+    to = try f64Type(mut st, c, line)
+  } else {
+    to = scalarByName(mut st, name)
+  }
+  var x = 0
+  if CE.isLiteral(mut st, arg) {
+    x = try CE.expr(mut st, c, arg, to)
+  } else {
+    x = try CE.expr(mut st, c, arg, -1)
+  }
+  let from0 = State.tyOf(mut st, x)
+  // i64、u64 → 32 位整数：取低 32 位（和 Wasm 的 i32.wrap_i64 相同）；→ f32、f64 走 Float64 库
+  if is64(mut st, from0) {
+    let signed = isI64(mut st, from0)
+    if Tys.kind(mut st.tys, to) == Tys.K_F32 {
+      var fname = intern(mut st, "fromU64F32")
+      if signed { fname = intern(mut st, "fromI64F32") }
+      let w = try asWords(mut st, c, x, line)
+      let bits = try callF64(mut st, c, fname, [w], line)
+      return Diag.ok(mkOp(mut st, Tys.F32, Ops.F32_REINTERPRET_I32, [bits], Tir.Wrap.None))
+    }
+    if isF64(mut st, to) {
+      var fname = intern(mut st, "fromU64")
+      if signed { fname = intern(mut st, "fromI64") }
+      let w = try asWords(mut st, c, x, line)
+      return callF64(mut st, c, fname, [w], line)
+    }
+    x = try call64(mut st, c, intern(mut st, "lo32"), [x], Tys.U32, line)
+  }
+  let from = State.tyOf(mut st, x)
+  if from == to { return Diag.ok(x) }
+  let fromEnum = Tys.kind(mut st.tys, from) == Tys.K_ENUM && Layout.simpleEnum(mut st.tys, from)
+  let intLike = Tys.isInt(mut st.tys, from) || Tys.kind(mut st.tys, from) == Tys.K_CHAR
+  // ---- 目标是 f64
+  if isF64(mut st, to) {
+    let fk = Tys.kind(mut st.tys, from)
+    if fk == Tys.K_F32 {
+      let bits = mkOp(mut st, Tys.U32, Ops.I32_REINTERPRET_F32, [x], Tir.Wrap.None)
+      return callF64(mut st, c, intern(mut st, "fromF32"), [bits], line)
+    }
+    if fk == Tys.K_U32 || fk == Tys.K_CHAR {
+      return callF64(mut st, c, intern(mut st, "fromU32"), [x], line)
+    }
+    if Tys.isInt(mut st.tys, from) {
+      return callF64(mut st, c, intern(mut st, "fromI32"), [x], line)
+    }
+  } else if isF64(mut st, from) {
+    // ---- 源是 f64
+    let tk = Tys.kind(mut st.tys, to)
+    if tk == Tys.K_F32 {
+      let bits = try callF64(mut st, c, intern(mut st, "toF32"), [x], line)
+      return Diag.ok(mkOp(mut st, Tys.F32, Ops.F32_REINTERPRET_I32, [bits], Tir.Wrap.None))
+    }
+    if tk == Tys.K_U32 { return callF64(mut st, c, intern(mut st, "toU32"), [x], line) }
+    if tk == Tys.K_I32 { return callF64(mut st, c, intern(mut st, "toI32"), [x], line) }
+    if tk == Tys.K_U8 || tk == Tys.K_U16 {
+      let t = try callF64(mut st, c, intern(mut st, "toU32"), [x], line)
+      return Diag.ok(narrowTo(mut st, t, to))
+    }
+    if tk == Tys.K_I8 || tk == Tys.K_I16 {
+      let t = try callF64(mut st, c, intern(mut st, "toI32"), [x], line)
+      return Diag.ok(narrowTo(mut st, t, to))
+    }
+  } else if Tys.kind(mut st.tys, to) == Tys.K_F32 {
+    // ---- 目标是 f32
+    if Tys.kind(mut st.tys, from) == Tys.K_U32 {
+      return Diag.ok(mkOp(mut st, Tys.F32, Ops.F32_CONVERT_I32_U, [x], Tir.Wrap.None))
+    }
+    if intLike {
+      return Diag.ok(mkOp(mut st, Tys.F32, Ops.F32_CONVERT_I32_S, [x], Tir.Wrap.None))
+    }
+  } else if Tys.kind(mut st.tys, from) == Tys.K_F32 {
+    // ---- 源是 f32
+    let tk = Tys.kind(mut st.tys, to)
+    if tk == Tys.K_U32 {
+      return Diag.ok(mkOp(mut st, Tys.U32, Ops.I32_TRUNC_SAT_F32_U, [x], Tir.Wrap.None))
+    }
+    if tk == Tys.K_U8 || tk == Tys.K_U16 {
+      let t = mkOp(mut st, Tys.U32, Ops.I32_TRUNC_SAT_F32_U, [x], Tir.Wrap.None)
+      return Diag.ok(narrowTo(mut st, t, to))
+    }
+    if tk == Tys.K_I32 {
+      return Diag.ok(mkOp(mut st, Tys.I32, Ops.I32_TRUNC_SAT_F32_S, [x], Tir.Wrap.None))
+    }
+    if tk == Tys.K_I8 || tk == Tys.K_I16 {
+      let t = mkOp(mut st, Tys.I32, Ops.I32_TRUNC_SAT_F32_S, [x], Tir.Wrap.None)
+      return Diag.ok(narrowTo(mut st, t, to))
+    }
+    if tk == Tys.K_CHAR {
+      return State.err(mut st, c, line, "convert f32 with u32(...) first")
+    }
+  } else if intLike || Tys.kind(mut st.tys, from) == Tys.K_BOOL || fromEnum {
+    // ---- 整数、char、bool、简单枚举之间
+    if Tys.kind(mut st.tys, to) == Tys.K_CHAR {
+      if !intLike {
+        var m: [*]u8 = []
+        appendText(mut m, "convert ")
+        appendTy(mut st, mut m, from)
+        appendText(mut m, " with i32(...) first")
+        return State.err(mut st, c, line, m)
+      }
+      var bits = 0
+      var isConst = false
+      match st.tir.exprs[x] {
+        Tir.Expr.Const(_, b) => {
+          bits = b
+          isConst = true
+        }
+        _ => {}
+      }
+      if isConst {
+        if !isScalarValue(bits) {
+          var m: [*]u8 = []
+          appendU32(mut m, u32(bits))
+          appendText(mut m, " is not a Unicode scalar value (0..0x10FFFF without 0xD800..0xDFFF)")
+          return State.err(mut st, c, line, m)
+        }
+        return Diag.ok(State.cst(mut st, Tys.CHAR, bits))
+      }
+      // u8 的每个值都是合法的字符
+      if Tys.kind(mut st.tys, from) == Tys.K_U8 { return Diag.ok(mkSame(mut st, to, x)) }
+      return Diag.ok(State.mk(mut st, Tir.Expr.CharCk(Tys.CHAR, x)))
+    }
+    if Tys.isInt(mut st.tys, to) {
+      if Tys.kind(mut st.tys, from) == Tys.K_BOOL || fromEnum {
+        if Tys.kind(mut st.tys, to) != Tys.K_I32 {
+          var m: [*]u8 = []
+          appendText(mut m, "convert ")
+          appendTy(mut st, mut m, from)
+          appendText(mut m, " with i32(...) first")
+          return State.err(mut st, c, line, m)
+        }
+        return Diag.ok(mkSame(mut st, to, x))
+      }
+      // 目标放得下源的全部取值：不需要指令
+      if Tys.isNarrow(mut st.tys, to) && !rangeFits(mut st, from, to) {
+        return Diag.ok(narrowTo(mut st, x, to))
+      }
+      return Diag.ok(mkSame(mut st, to, x))
+    }
+  }
+  var m: [*]u8 = []
+  appendText(mut m, "cannot convert ")
+  appendTy(mut st, mut m, from)
+  appendText(mut m, " to ")
+  appendSym(mut st, mut m, name)
+  return State.err(mut st, c, line, m)
+}
+
+// char(x) 的合法值：Unicode 标量值（参考实现的 isScalarValue）
+fn isScalarValue(bits: i32) bool {
+  let u = u32(bits)
+  if u > 0x10ffff { return false }
+  if u >= 0xd800 && u <= 0xdfff { return false }
+  return true
+}
+
+// ---------------------------------------------------------------- 整数字面量与 f32
+
+// f32 的结果：能不能精确表示 + 位模式
+pub struct IntF32 { ok: bool, bits: u32 }
+
+// 整数（value = neg ? -M : M）→ f32 位模式；不能精确表示（有效位超过 24 位）时 ok = false
+pub fn f32FromInt(hi0: u32, lo0: u32, neg: bool) IntF32 {
+  var hi = hi0
+  var lo = lo0
+  if hi == 0 && lo == 0 { return IntF32{ok: true, bits: 0} }
+  // 最高位的位号
+  var k = 0
+  if hi != 0 { k = 63 - i32(u32.clz(hi)) } else { k = 31 - i32(u32.clz(lo)) }
+  // 末尾 0 的个数
+  var t = 0
+  if lo != 0 { t = i32(u32.ctz(lo)) } else { t = 32 + i32(u32.ctz(hi)) }
+  let sig = k - t + 1
+  if sig > 24 { return IntF32{ok: false, bits: 0} }
+  // 归一化：把最高位移到第 0 位
+  var norm: u32 = 0
+  if t == 0 {
+    if hi != 0 { norm = hi } else { norm = lo }
+  } else if t < 32 {
+    norm = (lo >> u32(t)) | (hi << u32(32 - t))
+  } else {
+    norm = hi >> u32(t - 32)
+  }
+  let lead: u32 = u32(1) << u32(sig - 1)
+  var mant: u32 = (norm - lead) << u32(24 - sig)
+  var bits: u32 = mant | (u32(127 + k) << 23)
+  if neg { bits = bits | 0x80000000 }
+  return IntF32{ok: true, bits: bits}
+}
+
+// ---------------------------------------------------------------- 二元运算符 → Wasm 操作码
+
+// 参考实现的 arith：运算符在类型 ty 上对应的 Wasm 操作码（Ok 里是操作码）
+pub fn arith(mut st: State.State, c: i32, op: Ast.Op, ty: i32, line: i32) R.R {
+  let k = Tys.kind(mut st.tys, ty)
+  if k == Tys.K_F32 {
+    match op {
+      Ast.Op.Add => { return Diag.ok(Ops.F32_ADD) }
+      Ast.Op.Sub => { return Diag.ok(Ops.F32_SUB) }
+      Ast.Op.Mul => { return Diag.ok(Ops.F32_MUL) }
+      Ast.Op.Div => { return Diag.ok(Ops.F32_DIV) }
+      _ => {}
+    }
+    var m: [*]u8 = []
+    appendText(mut m, "operator ")
+    Show.appendOp(op, mut m)
+    appendText(mut m, " is not defined on f32")
+    return State.err(mut st, c, line, m)
+  }
+  if k == Tys.K_CHAR {
+    var m: [*]u8 = []
+    appendText(mut m, "operator ")
+    Show.appendOp(op, mut m)
+    appendText(mut m, " is not defined on char (convert with u32(...) to calculate)")
+    return State.err(mut st, c, line, m)
+  }
+  if !Tys.isInt(mut st.tys, ty) {
+    var m: [*]u8 = []
+    appendText(mut m, "operator ")
+    Show.appendOp(op, mut m)
+    appendText(mut m, " needs numbers, not ")
+    appendTy(mut st, mut m, ty)
+    return State.err(mut st, c, line, m)
+  }
+  let s = Tys.isSigned(mut st.tys, ty)
+  match op {
+    Ast.Op.Add => { return Diag.ok(Ops.I32_ADD) }
+    Ast.Op.Sub => { return Diag.ok(Ops.I32_SUB) }
+    Ast.Op.Mul => { return Diag.ok(Ops.I32_MUL) }
+    Ast.Op.Div => {
+      if s { return Diag.ok(Ops.I32_DIV_S) }
+      return Diag.ok(Ops.I32_DIV_U)
+    }
+    Ast.Op.Rem => {
+      if s { return Diag.ok(Ops.I32_REM_S) }
+      return Diag.ok(Ops.I32_REM_U)
+    }
+    Ast.Op.And => { return Diag.ok(Ops.I32_AND) }
+    Ast.Op.Or => { return Diag.ok(Ops.I32_OR) }
+    Ast.Op.Xor => { return Diag.ok(Ops.I32_XOR) }
+    Ast.Op.Shl => { return Diag.ok(Ops.I32_SHL) }
+    Ast.Op.Shr => {
+      if s { return Diag.ok(Ops.I32_SHR_S) }
+      return Diag.ok(Ops.I32_SHR_U)
+    }
+    _ => {}
+  }
+  var m: [*]u8 = []
+  appendText(mut m, "operator ")
+  Show.appendOp(op, mut m)
+  appendText(mut m, " is not defined on ")
+  appendTy(mut st, mut m, ty)
+  return State.err(mut st, c, line, m)
+}
+
+// ---------------------------------------------------------------- 内建函数的分派
+
+// 参考实现的 builtin：len、trap、assert、类型转换、f32/u32/f64 内建
+pub fn builtin(
+  mut st: State.State,
+  c: i32,
+  name: i32,
+  astart: i32,
+  an: i32,
+  line: i32,
+  want: i32,
+) R.R {
+  let it = findIntrin(mut st, name)
+  if it.np >= 0 {
+    if an != it.np {
+      var m: [*]u8 = []
+      appendSym(mut st, mut m, name)
+      appendText(mut m, " takes ")
+      let npText = Text.fromInt(it.np)
+      appendText(mut m, npText)
+      appendText(mut m, " argument(s)")
+      return State.err(mut st, c, line, m)
+    }
+    var xs: [*]i32 = []
+    var i = 0
+    while i < an {
+      var pt = it.p0
+      if i == 1 { pt = it.p1 }
+      let x0 = try CE.expr(mut st, c, st.ast.args[astart + i].value, pt)
+      let x = try CE.coerce(mut st, c, x0, pt, line)
+      vec.push(mut xs, x)
+      i += 1
+    }
+    return Diag.ok(mkOp(mut st, it.ret, it.op, xs, Tir.Wrap.None))
+  }
+  if findF64Intrin(mut st, name).np >= 0 {
+    return f64Intrinsic(mut st, c, name, astart, an, line)
+  }
+  if Strs.eq(mut st.strs, name, "assert") {
+    return State.err(mut st, c, line, "assert(...) is a statement, not an expression")
+  }
+  if Strs.eq(mut st.strs, name, "trap") {
+    if an > 0 {
+      return State.err(mut st, c, line, "trap() takes no arguments")
+    }
+    var t = Tys.UNIT
+    if want >= 0 { t = want }
+    return Diag.ok(State.mk(mut st, Tir.Expr.Trap(t, -1)))
+  }
+  if an != 1 {
+    var m: [*]u8 = []
+    appendSym(mut st, mut m, name)
+    appendText(mut m, "() takes one argument")
+    return State.err(mut st, c, line, m)
+  }
+  if Strs.eq(mut st.strs, name, "i64") || Strs.eq(mut st.strs, name, "u64") {
+    return conv64(mut st, c, name, st.ast.args[astart].value, line)
+  }
+  if Strs.eq(mut st.strs, name, "len") {
+    let x = try CE.expr(mut st, c, st.ast.args[astart].value, -1)
+    let k = Tys.kind(mut st.tys, State.tyOf(mut st, x))
+    if k == Tys.K_VEC {
+      var none: [*]i32 = []
+      let v = try CE.seq(mut st, c, x, line, none)
+      return Diag.ok(State.mk(mut st, Tir.Expr.Len(Tys.I32, v)))
+    }
+    if k == Tys.K_ARRAY {
+      let n = Tys.arrayLen(mut st.tys, State.tyOf(mut st, x))
+      return Diag.ok(State.cst(mut st, Tys.I32, n))
+    }
+    if k != Tys.K_SLICE && k != Tys.K_STR {
+      var m: [*]u8 = []
+      appendText(mut m, "len() needs an array, slice or str, not ")
+      appendTy(mut st, mut m, State.tyOf(mut st, x))
+      return State.err(mut st, c, line, m)
+    }
+    return Diag.ok(State.mk(mut st, Tir.Expr.Len(Tys.I32, x)))
+  }
+  return convert(mut st, c, name, st.ast.args[astart].value, line)
+}

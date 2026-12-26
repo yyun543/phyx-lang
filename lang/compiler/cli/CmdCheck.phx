@@ -1,0 +1,25 @@
+/*
+ * phx check [目录]：检查，一次报全部错误；--json 输出机器可读的诊断（stdout），否则 文件:行: 信息 写到 stderr。
+ */
+use Sys = sys/Sys
+use Args = cli/Args
+use Project = cli/Project
+use Compile = cli/Compile
+use Report = cli/Report
+use Common = cli/Common
+
+pub fn run(mut a: Args.Args) i32 {
+  var p = Common.open(mut a, true)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  var b = Compile.compile(mut p, false, false)
+  if !b.ok {
+    if Args.has(mut a, "--json") {
+      Sys.line(b.json)
+    } else {
+      Sys.errLine(b.text)
+    }
+    return Report.PROBLEM
+  }
+  if Args.has(mut a, "--json") { Sys.line("[]") }
+  return Report.OK
+}

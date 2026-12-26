@@ -1,0 +1,54 @@
+/*
+ * Bus：RV32 机器的内存。
+ *
+ * 一个按字节寻址、小端序的平面地址空间，指令和数据共用。内存就是一个 [*]u8，访问前先问 inRange：
+ *   if Bus.inRange(len(mem), addr, 4) { let w = Bus.load(mem, addr, 4) }
+ * 范围外的访问由 Cpu 变成总线错误事件（不在这里抛，Phyx 没有异常）。
+ * 设备（UART、块设备）不挂在总线上：来宾用 ecall 请求宿主服务，见 sys/Sys.phx。
+ *
+ * 地址是按无符号数比较的 i32，所以 0xffff_fffc 之类的高地址落在范围外，不会回绕成负数下标。
+ */
+
+// 内存里 [addr, addr + size) 整段都在范围内（n 是内存字节数）
+pub fn inRange(n: i32, addr: i32, size: i32) bool {
+  return n >= size && u32(addr) <= u32(n - size)
+}
+
+// 读 size（1/2/4）字节：1、2 字节零扩展，4 字节按有符号 32 位给。调用者先 inRange
+pub fn load(mem: []u8, addr: i32, size: i32) i32 {
+  if size == 4 {
+    return i32(u32(mem[addr]) | (u32(mem[addr + 1]) << 8) | (u32(mem[addr + 2]) << 16) | (u32(mem[addr + 3]) << 24))
+  }
+  if size == 2 { return i32(u32(mem[addr]) | (u32(mem[addr + 1]) << 8)) }
+  return i32(mem[addr])
+}
+
+pub fn store(mut mem: [*]u8, addr: i32, size: i32, value: i32) {
+  let u = u32(value)
+  mem[addr] = u8(u & 0xff)
+  if size >= 2 { mem[addr + 1] = u8((u >> 8) & 0xff) }
+  if size == 4 {
+    mem[addr + 2] = u8((u >> 16) & 0xff)
+    mem[addr + 3] = u8(u >> 24)
+  }
+}
+
+// 新内存：n 字节全 0
+pub fn zeros(n: i32) [*]u8 {
+  var mem: [*]u8 = []
+  var i = 0
+  while i < n {
+    vec.push(mut mem, 0)
+    i += 1
+  }
+  return mem
+}
+
+// 把一段字节装到 addr（调用者保证放得下）
+pub fn loadBytes(mut mem: [*]u8, addr: i32, data: []u8) {
+  for i in 0..len(data) { mem[addr + i] = data[i] }
+}
+
+pub fn word(mem: []u8, addr: i32) i32 {
+  return load(mem, addr, 4)
+}

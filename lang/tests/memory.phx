@@ -1,0 +1,68 @@
+// Values, arrays, slices, and owned dynamic arrays.
+
+struct Holder { data: [*]i32 }
+
+pure fn sum(xs: []i32) i32 {
+  var s = 0
+  for x in xs { s += x }
+  return s
+}
+
+fn make(n: i32) [*]i32 {
+  var v: [*]i32 = []
+  for i in 0..n { vec.push(mut v, i + 1) }
+  return v
+}
+
+fn wrap(n: i32) Holder {
+  let v = make(n)
+  return Holder{data: move v}
+}
+
+test "arrays copy on assignment" {
+  var a = [1, 2, 3]
+  var b = a
+  b[0] = 9
+  assert(a[0] == 1)
+  assert(b[0] == 9)
+  assert(sum(a) == 6)
+}
+
+test "slice views and bounds" {
+  let a = [1, 2, 3, 4, 5]
+  assert(sum(a) == 15)
+  assert(sum(a[1:4]) == 9)
+}
+
+test "dynamic arrays grow and pop" {
+  var v = make(3)
+  assert(len(v) == 3)
+  vec.push(mut v, 4)
+  assert(len(v) == 4)
+  let last = vec.pop(mut v)
+  assert(last == 4)
+  assert(len(v) == 3)
+}
+
+test "dynamic array move into a struct" {
+  var h = wrap(2)
+  assert(len(h.data) == 2)
+  assert(h.data[0] == 1)
+  assert(h.data[1] == 2)
+}
+
+test "vec.copy is an explicit deep copy" {
+  var v = make(2)
+  var w = vec.copy(v)
+  w[0] = 99
+  assert(v[0] == 1)
+  assert(w[0] == 99)
+}
+
+test "arrays of structs and nested dynamic arrays" {
+  var gs: [*]Holder = []
+  vec.push(mut gs, wrap(1))
+  vec.push(mut gs, wrap(2))
+  assert(len(gs) == 2)
+  assert(len(gs[1].data) == 2)
+}

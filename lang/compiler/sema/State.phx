@@ -1,0 +1,294 @@
+/*
+ * State：类型检查器的全部状态（对应 参考实现 里 class Checker 的字段，以及 Ctx、ModInfo、ItemInfo）。
+ *
+ * 为什么集中在一个结构体里：Phyx 没有闭包也没有对象，一个阶段的所有函数共享的东西只能是 `mut st: State`。
+ * State 同时拥有整个编译过程的四个池：字符串符号表 strs、语法树 ast、类型表 tys、检查后的程序 tir。
+ * Main 先建一个 State，解析和模块展开往 st.ast / st.strs 里写，检查器再往 st.tys / st.tir 里写；
+ * 同一次调用里传 `mut st.ast, mut st.strs` 是允许的（不同字段不重叠）。
+ *
+ * 约定（所有 sema 模块遵守）：
+ *   * 函数第一个参数是 `mut st: State`；需要局部环境的再带 `c: i32`，它是 st.ctxs 的下标（一个函数体一个 Ctx）。
+ *   * 会出错的函数返回 `R.R`：Ok 里放结果的编号（Tir 表达式号、类型号……），没有结果放 0；用 `try` 传递。
+ *   * “没有”写成 -1。名字都是 Strs 符号；类型都是 Tys 类型号；Tir 表达式都是 st.tir.exprs 的下标。
+ *   * 参考实现 里的 Set<number> 写成 `[*]i32`：保持插入顺序、不重复（迭代顺序会影响报错的先后，必须和 参考实现的 Set 一致）。
+ *   * 参考实现 里的 Map<string, X> 写成 IntMap（键是符号）加一个保持插入顺序的 `order` 数组（迭代顺序同样要保留）。
+ *
+ * 各模块分工（每个函数的签名就是它们之间的接口，实现者按这里的名字写，写好后互相调用）：
+ *   sema/Decls.phx      run 的声明阶段、模块可见性、类型解析、签名、常量、模块变量地址规则、内存布局的最后计算
+ *   sema/CheckStmt.phx  函数体、语句、try、for、match 与模式、搬走（move）的流分析
+ *   sema/CheckExpr.phx  表达式、字面量、二元运算、结构体/数组字面量、coerce、位置与可变性
+ *   sema/CheckCall.phx  名字解析、调用、实参检查（独占规则）、vec 的内建、内建函数的分派
+ *   sema/Numeric.phx    类型转换 convert、i64/u64/f64 的库展开、窄整数
+ *   sema/Flow.phx, sema/Cover.phx, sema/ConstEval.phx, sema/Show.phx   纯分析函数（另有人在写）
+ *
+ * 这个文件的其余部分：状态定义、Ctx 与作用域、Tir 节点的构造小工具、报错小工具。需要加字段/函数时只追加，
+ * 并且同步更新 `new()` 里的初始化。
+ */
+use Strs = base/Strs
+use Diag = base/Diag
+use R = base/R
+use Text = std/Text
+use Names = std/IntMap(i32)
+use Ast = syntax/Ast
+use Tys = ir/Tys
+use Tir = ir/Tir
+use Lits = std/StrMap(i32)
+
+// ---- 模块与条目（ModInfo、ItemInfo）
+
+pub const IT_TYPE: i32 = 0
+pub const IT_CONST: i32 = 1
+pub const IT_VAR: i32 = 2
+pub const IT_FN: i32 = 3
+
+// 一个条目。kind 决定哪些字段有意义：
+//   IT_TYPE   ty = 类型号（结构体/枚举已声明），node = Ast.items 下标，state 用于“类型包含自己”的检测（0 未开始，1 进行中，2 完成）
+//   IT_CONST  node = Ast.items 下标，state 同上，ty/value 是求出来的类型和值（Tir 表达式号），global = 聚合常量放进的全局号（-1 没有）
+//   IT_VAR    node = Ast.items 下标，global = 全局号（-1 还没分配）
+//   IT_FN     fnId = Tir.fns 的下标（也是 st.decls 的下标）
+// full 是 “模块路径.名字” 的符号（参考实现 里 type 的 name、fn 的 name、global 的 name 都是这个）。
+pub struct ItemInfo {
+  kind: i32, name: i32, full: i32, isPub: bool, line: i32, mod: i32,
+  node: i32, state: i32, ty: i32, value: i32, global: i32, fnId: i32,
+}
+
+// 模块。aliasStart/aliasN 指向 st.ast.lists 里的 (短名, 完整路径) 对（每对占两个位置）。
+// index：名字符号 → 条目号（st.items 的下标）；order：条目号按声明（插入）顺序，迭代 mod.items 的地方用它。
+pub struct ModInfo {
+  name: i32, file: i32, dir: i32,
+  aliasStart: i32, aliasN: i32,
+  hasOrigin: bool, originTemplate: i32, originFile: i32, originLine: i32,
+  index: Names.Map, order: [*]i32,
+}
+
+// 类型声明的来源（参考实现的 typeAst）：键是完整名字的符号，用 st.typeAstIndex 查。
+// ty 是这个类型在 Tys 里的类型号（第一次用到时声明，之后一直用它；参考实现 里类型是值，这里是驻留的号）。
+pub struct TypeAst { mod: i32, item: i32, itemInfo: i32, state: i32, ty: i32 }
+
+// 函数声明的来源（参考实现的 decls）：下标与 Tir.fns 对齐
+pub struct Decl { mod: i32, fnDecl: i32 }
+
+// ---- 局部环境（Ctx）
+
+pub struct Local { name: i32, slot: i32, ty: i32, assignable: bool }
+
+// 一个循环的流分析记录（参考实现的 frames 元素）
+pub struct Frame { entry: [*]i32, firstInner: i32, breaks: [*][*]i32 }
+
+// 把模块变量（的一部分）按地址传给了谁
+pub struct ByAddr { global: i32, callee: i32, line: i32 }
+
+// 一个函数体（或模块级表达式）的检查上下文。
+//   locals + scopeStarts：作用域栈。进入块 push 一个起点，出块把 locals 截回起点（pop 到起点）。
+//   slotTys：局部变量号 → 类型号（最终成为 Tir.Fn 的 locals）；slotAssignable：该号能不能被赋值（参考实现的 slotInfo）。
+//   fnId：Tir.fns 的下标，-1 表示模块级表达式（常量、数组长度）。
+pub struct Ctx {
+  mod: i32, fnId: i32,
+  locals: [*]Local, scopeStarts: [*]i32,
+  slotTys: [*]i32, slotAssignable: [*]bool,
+  loops: i32, tab: i32,
+  touched: [*]i32, callees: [*]i32, byAddr: [*]ByAddr,
+  moved: [*]i32, frames: [*]Frame,
+}
+
+// ---- 名字解析的结果（参考实现的 Resolved）
+//
+// 为什么放在池里、Ok 里只返回下标：R.R 的 Ok 只能带一个 i32，而解析结果有一到两个字段
+// （枚举变体是“枚举类型号 + 变体号”）。Value 是 Tir 表达式号，Fn 是 Tir.fns 的下标，
+// Builtin 是内建名字的符号（"len"、"f32.bits"、"vec.push" 之类，见 sema/CheckCall.phx）。
+pub enum Resolved { Value(i32), Fn(i32), Variant(i32, i32), Builtin(i32) }
+
+// ---- 选项（CheckOptions）
+
+pub struct Opts {
+  tests: bool,
+  // 初始内存页数：对应 参考实现 CheckOptions.pages。phx 命令行不设（走 phx.json 的 maxPages 和栈大小），保留是为了与参考实现的选项一一对应
+  hasPages: bool, pages: i32,
+  hasStack: bool, stackBytes: i32,
+  hasMaxPages: bool, maxPages: i32,
+  // -g：.wasm 里带行号段 phyx.lines
+  lines: bool,
+}
+
+// ---- 检查器的状态
+
+pub struct State {
+  strs: Strs.Strs, ast: Ast.Ast, tys: Tys.Tys, tir: Tir.Tir,
+  opts: Opts,
+  // 模块：按展开后的顺序（参考实现的 mods Map 的插入顺序）。modIndex：模块名符号 → st.mods 的下标
+  mods: [*]ModInfo, modIndex: Names.Map,
+  items: [*]ItemInfo,
+  typeAsts: [*]TypeAst, typeAstIndex: Names.Map,
+  decls: [*]Decl,
+  // 全局变量的附加信息，下标与 tir.globals 对齐
+  globalReadonly: [*]bool, globalMod: [*]i32,
+  // 字符串字面量：内容 → 在 tir.strings 里的偏移
+  strIndex: Lits.Map,
+  ctxs: [*]Ctx,
+  // 函数号 → 它的 Ctx 下标（-1：没有函数体）
+  fnCtx: [*]i32,
+  // 程序里出现了 [*]T
+  usesVec: bool,
+  // 正在检查的 match 是不是“消费”式的（参考实现的 consuming 字段）
+  consuming: bool,
+  // 常用符号，建 State 时驻留，省得到处 intern
+  symI64: i32, symU64: i32, symF64: i32, symOk: i32, symErr: i32,
+  // resolvePath 的结果池：Ok 里返回它的下标（见上面的 Resolved）
+  resolved: [*]Resolved,
+}
+
+pub fn newOpts() Opts {
+  return Opts{
+    tests: false, hasPages: false, pages: 0, hasStack: false, stackBytes: 0,
+    hasMaxPages: false, maxPages: 0, lines: false,
+  }
+}
+
+pub fn new(opts: Opts) State {
+  var st = State{
+    strs: Strs.new(), ast: Ast.new(), tys: Tys.new(), tir: Tir.new(),
+    opts: opts,
+    mods: [], modIndex: Names.new(-1),
+    items: [], typeAsts: [], typeAstIndex: Names.new(-1),
+    decls: [], globalReadonly: [], globalMod: [],
+    strIndex: Lits.new(-1, 0),
+    ctxs: [], fnCtx: [], usesVec: false, consuming: false,
+    symI64: 0, symU64: 0, symF64: 0, symOk: 0, symErr: 0, resolved: [],
+  }
+  st.symI64 = Strs.intern(mut st.strs, "i64")
+  st.symU64 = Strs.intern(mut st.strs, "u64")
+  st.symF64 = Strs.intern(mut st.strs, "f64")
+  st.symOk = Strs.intern(mut st.strs, "Ok")
+  st.symErr = Strs.intern(mut st.strs, "Err")
+  return st
+}
+
+// ---- Ctx 的创建与局部变量
+
+// 新建一个 Ctx 并返回它的下标。fnId = -1 是模块级表达式用的（参考实现的 moduleCtx）
+pub fn newCtx(mut st: State, mod: i32, fnId: i32) i32 {
+  vec.push(mut st.ctxs, Ctx{
+      mod: mod, fnId: fnId, locals: [], scopeStarts: [], slotTys: [], slotAssignable: [],
+      loops: 0, tab: 0, touched: [], callees: [], byAddr: [], moved: [], frames: [],
+  })
+  return len(st.ctxs) - 1
+}
+
+pub fn pushScope(mut st: State, c: i32) {
+  vec.push(mut st.ctxs[c].scopeStarts, len(st.ctxs[c].locals))
+}
+
+pub fn popScope(mut st: State, c: i32) {
+  let start = vec.pop(mut st.ctxs[c].scopeStarts)
+  while len(st.ctxs[c].locals) > start {
+    let gone = vec.pop(mut st.ctxs[c].locals)
+  }
+}
+
+// 当前这层作用域里有没有这个名字（参考实现的 scope.has）
+pub fn inCurrentScope(mut st: State, c: i32, name: i32) bool {
+  let n = len(st.ctxs[c].scopeStarts)
+  if n == 0 { return false }
+  var i = st.ctxs[c].scopeStarts[n - 1]
+  while i < len(st.ctxs[c].locals) {
+    if st.ctxs[c].locals[i].name == name { return true }
+    i += 1
+  }
+  return false
+}
+
+// 从最内层往外找（参考实现的 lookupLocal）；没有返回 -1，否则是 st.ctxs[c].locals 的下标
+pub fn lookupLocal(mut st: State, c: i32, name: i32) i32 {
+  var i = len(st.ctxs[c].locals)
+  while i > 0 {
+    i -= 1
+    if st.ctxs[c].locals[i].name == name { return i }
+  }
+  return -1
+}
+
+// 新局部变量：分配下一个槽号，记下类型和可赋值性，登记进当前作用域。重名检查由调用者做（它要报错）。
+pub fn addLocal(mut st: State, c: i32, name: i32, ty: i32, assignable: bool) i32 {
+  let slot = len(st.ctxs[c].slotTys)
+  vec.push(mut st.ctxs[c].slotTys, ty)
+  vec.push(mut st.ctxs[c].slotAssignable, assignable)
+  vec.push(mut st.ctxs[c].locals, Local{name: name, slot: slot, ty: ty, assignable: assignable})
+  return slot
+}
+
+// ---- 集合（保持插入顺序、不重复的 [*]i32）
+
+pub fn setHas(s: []i32, x: i32) bool {
+  for y in s {
+    if y == x { return true }
+  }
+  return false
+}
+
+pub fn setAdd(mut s: [*]i32, x: i32) {
+  if !setHas(s, x) { vec.push(mut s, x) }
+}
+
+pub fn setDelete(mut s: [*]i32, x: i32) {
+  var out: [*]i32 = []
+  for y in s {
+    if y != x { vec.push(mut out, y) }
+  }
+  s = move out
+}
+
+// ---- Tir 节点的构造
+
+// 把一个 Tir 表达式放进池，返回它的号
+pub fn mk(mut st: State, e: Tir.Expr) i32 {
+  vec.push(mut st.tir.exprs, e)
+  return len(st.tir.exprs) - 1
+}
+
+// 常量（位模式放进 i32；参考实现的 cst）
+pub fn cst(mut st: State, ty: i32, bits: i32) i32 {
+  return mk(mut st, Tir.Expr.Const(ty, bits))
+}
+
+pub fn mkStmt(mut st: State, line: i32, body: Tir.StmtBody) i32 {
+  vec.push(mut st.tir.stmts, Tir.Stmt{line: line, body: body})
+  return len(st.tir.stmts) - 1
+}
+
+// 把一串下标追加进 tir.lists，返回起点。子节点列表都这样存；长度由调用者记住
+pub fn pushList(mut st: State, ids: []i32) i32 {
+  let start = len(st.tir.lists)
+  for x in ids { vec.push(mut st.tir.lists, x) }
+  return start
+}
+
+pub fn tyOf(mut st: State, e: i32) i32 { return Tir.tyOf(mut st.tir, e) }
+
+// ---- 报错
+
+// 实例化出来的模块，报错信息后面带 “ (in instance X of T, used at 文件:行)”（参考实现的 err 里拼的那一段）
+pub fn viaText(mut st: State, mod: i32, mut out: [*]u8) {
+  if !st.mods[mod].hasOrigin { return }
+  Text.append(mut out, " (in instance ")
+  Strs.append(mut st.strs, st.mods[mod].name, mut out)
+  Text.append(mut out, " of ")
+  Strs.append(mut st.strs, st.mods[mod].originTemplate, mut out)
+  Text.append(mut out, ", used at ")
+  Strs.append(mut st.strs, st.mods[mod].originFile, mut out)
+  Text.append(mut out, ":")
+  let line = Text.fromInt(st.mods[mod].originLine)
+  Text.append(mut out, line)
+  Text.append(mut out, ")")
+}
+
+// 在模块 mod 里报错：file 取模块的文件，信息后面补 via 段。msg 是调用者拼好的文本
+pub fn errMod(mut st: State, mod: i32, line: i32, msg: []u8) R.R {
+  var text = vec.copy(msg)
+  viaText(mut st, mod, mut text)
+  return Diag.fail(st.mods[mod].file, line, text)
+}
+
+// 在一个函数体/模块级上下文里报错
+pub fn err(mut st: State, c: i32, line: i32, msg: []u8) R.R {
+  return errMod(mut st, st.ctxs[c].mod, line, msg)
+}

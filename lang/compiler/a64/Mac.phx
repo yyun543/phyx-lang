@@ -1,0 +1,45 @@
+/*
+ * Mac：AArch64 macOS 用户态的运行环境（Mach-O，经 libSystem 调用系统）。和 a64/Bare、a64/Linux 回答同一组问题：
+ *   prologue   dyld 按 C 的 main 约定调入口：x0 = argc，x1 = argv。把它们存进宿主页（+0 argv，+8 argc），
+ *              Sys.call 取命令行要用；设 FPCR.DN（NaN 一律是默认 NaN，结果才与 Wasm 解释器一致）
+ *   exit       调 libSystem 的 _exit(退出码)；退出码只剩低 8 位，陷阱仍是 128 + 陷阱码
+ *   call       Sys.call 的函数体：流程与 Linux 共用（a64/Posix），区别是调用 libSystem 的函数而不是发系统调用
+ *
+ * 为什么不直接发系统调用：macOS 的系统调用号不是稳定接口（Apple 只保证 libSystem），本机实测没有 libSystem 的静态 Mach-O
+ * 被 SIGKILL。所以镜像声明依赖 /usr/lib/libSystem.B.dylib，函数指针由 dyld 在启动时填进数据段里的指针表（image/MachO）。
+ * 指针表在宿主页里：线性内存基址往回数 Abi.HOST_BELOW_MEM 字节是宿主页，+16 起是各个函数的指针（Posix.F_* 的顺序）。
+ */
+use Buf = codegen/Buf
+use Isa = a64/Isa
+use Cg = codegen/State
+use Abi = a64/Abi
+use Frame = a64/Frame
+use Env = base/Env
+use Posix = a64/Posix
+
+const T0: i32 = Frame.T0
+const T1: i32 = Frame.T1
+
+pub fn prologue(mut g: Cg.G, base: i32, sh: i32) {
+  Buf.laAt(mut g.e, T0, Abi.MAC_HOST + sh, base)
+  Buf.ins(mut g.e, Isa.strx(1, 0, T0))
+  Buf.ins(mut g.e, Isa.strx(0, 8, T0))
+  Buf.li(mut g.e, T1, 0x2000000)
+  Buf.ins(mut g.e, Isa.msr(Isa.FPCR, T1))
+}
+
+pub fn exit(mut g: Cg.G, code: i32, extra: i32) {
+  // 栈溢出的陷阱发生时 sp 已经越过栈段、落在只读的 __TEXT 里，而 _exit 要往栈上压帧：先把 sp 放回栈顶
+  // （栈顶 = 线性内存基址往回数 MEM_BASE - MAC_STACK_TOP；用 x14，x13 里可能是陷阱码）
+  Buf.li(mut g.e, T1, Abi.MEM_BASE - Abi.MAC_STACK_TOP)
+  Buf.ins(mut g.e, Isa.subX(T1, Frame.MEMBASE, T1))
+  Buf.ins(mut g.e, Isa.addiX(Isa.SP, T1, 0))
+  if extra != 0 { Buf.ins(mut g.e, Isa.addi(code, code, extra)) }
+  if code != Frame.A0 { Buf.ins(mut g.e, Isa.mov(Frame.A0, code)) }
+  Posix.invoke(mut g.e, Env.MACOS, Posix.F_EXIT)
+  Buf.ins(mut g.e, Isa.halt())
+}
+
+pub fn call() [*]i32 {
+  return Posix.call(Env.MACOS)
+}

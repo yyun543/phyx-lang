@@ -1,0 +1,17 @@
+name: Question
+description: Ask how to write something in Phyx or how the toolchain works.
+title: "[question] "
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: Include the code or command you tried and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Phyx version, host platform, and target.

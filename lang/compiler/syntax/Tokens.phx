@@ -1,0 +1,173 @@
+/*
+ * Tokens：词法单元。
+ *
+ * 记号里不放字节串：名字、字符串、符号、关键字的文本都是 Strs 里的符号（i32），
+ * 比较“这个记号是不是某个符号或关键字”用 code（词法阶段查表算好的整数），语法分析只比较整数。
+ *
+ *   kind   K_NAME K_INT K_FLOAT K_STRING K_SYM K_KW K_EOF
+ *   code   sym 和 kw 是 SYM_* / KW_*，其余记号是 -1
+ *   text   符号：标识符、符号、关键字、数字原文（去掉下划线）、字符串内容（转义已解开）、<eof>
+ *   int    lo, hi 是字面量的 64 位值（按无符号累积）；flags 里的 F_BIG 表示超过 0xffffffff，
+ *          F_RADIX 是十六进制或二进制写的，F_CH 是字符字面量（值是码点）
+ *   float  bits 是 f32 位模式，exLo/exHi 是按 binary64 解析的值（syntax/Decimal 的结果）
+ *   line   源码行号，从 1 开始（与参考实现相同）
+ *
+ * 记号是纯标量，可以随便复制；[脚标] 的 id 只在 Strs 里有意义。
+ */
+
+pub const K_NAME: i32 = 0
+pub const K_INT: i32 = 1
+pub const K_FLOAT: i32 = 2
+pub const K_STRING: i32 = 3
+pub const K_SYM: i32 = 4
+pub const K_KW: i32 = 5
+pub const K_EOF: i32 = 6
+
+pub const F_RADIX: i32 = 1
+pub const F_CH: i32 = 2
+pub const F_BIG: i32 = 4
+
+// ---- 符号（顺序就是参考实现的 SYMBOLS：长的在前，最长匹配）
+pub const SYM_SHL_ASSIGN: i32 = 0 // <<=
+pub const SYM_SHR_ASSIGN: i32 = 1 // >>=
+pub const SYM_DOTDOTEQ: i32 = 2 // ..=
+pub const SYM_DOTDOT: i32 = 3 // ..
+pub const SYM_ARROW: i32 = 4 // =>
+pub const SYM_EQEQ: i32 = 5 // ==
+pub const SYM_NE: i32 = 6 // !=
+pub const SYM_LE: i32 = 7 // <=
+pub const SYM_GE: i32 = 8 // >=
+pub const SYM_ANDAND: i32 = 9 // &&
+pub const SYM_OROR: i32 = 10 // ||
+pub const SYM_SHL: i32 = 11 // <<
+pub const SYM_SHR: i32 = 12 // >>
+pub const SYM_PLUS_ASSIGN: i32 = 13 // +=
+pub const SYM_MINUS_ASSIGN: i32 = 14 // -=
+pub const SYM_STAR_ASSIGN: i32 = 15 // *=
+pub const SYM_SLASH_ASSIGN: i32 = 16 // /=
+pub const SYM_PERCENT_ASSIGN: i32 = 17 // %=
+pub const SYM_AND_ASSIGN: i32 = 18 // &=
+pub const SYM_OR_ASSIGN: i32 = 19 // |=
+pub const SYM_CARET_ASSIGN: i32 = 20 // ^=
+pub const SYM_PLUS: i32 = 21
+pub const SYM_MINUS: i32 = 22
+pub const SYM_STAR: i32 = 23
+pub const SYM_SLASH: i32 = 24
+pub const SYM_PERCENT: i32 = 25
+pub const SYM_AND: i32 = 26
+pub const SYM_OR: i32 = 27
+pub const SYM_CARET: i32 = 28
+pub const SYM_BANG: i32 = 29
+pub const SYM_LT: i32 = 30
+pub const SYM_GT: i32 = 31
+pub const SYM_ASSIGN: i32 = 32 // =
+pub const SYM_LPAREN: i32 = 33
+pub const SYM_RPAREN: i32 = 34
+pub const SYM_LBRACE: i32 = 35
+pub const SYM_RBRACE: i32 = 36
+pub const SYM_LBRACK: i32 = 37
+pub const SYM_RBRACK: i32 = 38
+pub const SYM_COMMA: i32 = 39
+pub const SYM_SEMI: i32 = 40
+pub const SYM_COLON: i32 = 41
+pub const SYM_DOT: i32 = 42
+
+// ---- 关键字（顺序就是参考实现的 KEYWORDS）
+pub const KW_FN: i32 = 43
+pub const KW_PUB: i32 = 44
+pub const KW_PURE: i32 = 45
+pub const KW_EXTERN: i32 = 46
+pub const KW_LET: i32 = 47
+pub const KW_VAR: i32 = 48
+pub const KW_CONST: i32 = 49
+pub const KW_STRUCT: i32 = 50
+pub const KW_ENUM: i32 = 51
+pub const KW_MATCH: i32 = 52
+pub const KW_IF: i32 = 53
+pub const KW_ELSE: i32 = 54
+pub const KW_WHILE: i32 = 55
+pub const KW_FOR: i32 = 56
+pub const KW_IN: i32 = 57
+pub const KW_BREAK: i32 = 58
+pub const KW_CONTINUE: i32 = 59
+pub const KW_RETURN: i32 = 60
+pub const KW_TRUE: i32 = 61
+pub const KW_FALSE: i32 = 62
+pub const KW_MUT: i32 = 63
+
+pub struct Tok {
+  kind: i32,
+  code: i32,
+  text: i32,
+  flags: i32,
+  lo: u32,
+  hi: u32,
+  bits: u32,
+  exLo: u32,
+  exHi: u32,
+  line: i32,
+}
+
+// 没有这个记号（读到了记号数组之外）：对应 参考实现 里的 undefined
+pub fn none() Tok {
+  return Tok{
+    kind: -1, code: -1, text: -1, flags: 0,
+    lo: 0, hi: 0, bits: 0, exLo: 0, exHi: 0, line: 0,
+  }
+}
+
+// 只有 kind、code、text、line 有意义的记号（名字、符号、关键字、eof）
+pub fn plain(kind: i32, code: i32, text: i32, line: i32) Tok {
+  return Tok{
+    kind: kind, code: code, text: text, flags: 0,
+    lo: 0, hi: 0, bits: 0, exLo: 0, exHi: 0, line: line,
+  }
+}
+
+// 整数字面量、字符字面量
+pub fn intTok(text: i32, lo: u32, hi: u32, flags: i32, line: i32) Tok {
+  return Tok{
+    kind: K_INT, code: -1, text: text, flags: flags,
+    lo: lo, hi: hi, bits: 0, exLo: 0, exHi: 0, line: line,
+  }
+}
+
+// 浮点字面量
+pub fn floatTok(text: i32, bits: u32, exLo: u32, exHi: u32, line: i32) Tok {
+  return Tok{
+    kind: K_FLOAT, code: -1, text: text, flags: 0,
+    lo: 0, hi: 0, bits: bits, exLo: exLo, exHi: exHi, line: line,
+  }
+}
+
+// 二元运算符的优先级（对应 参考实现的 PREC）；不是二元运算符返回 0
+pub pure fn precOf(code: i32) i32 {
+  if code == SYM_STAR || code == SYM_SLASH || code == SYM_PERCENT { return 5 }
+  if code == SYM_SHL || code == SYM_SHR || code == SYM_AND { return 5 }
+  if code == SYM_PLUS || code == SYM_MINUS || code == SYM_OR || code == SYM_CARET { return 4 }
+  if code == SYM_EQEQ || code == SYM_NE { return 3 }
+  if code == SYM_LT || code == SYM_LE || code == SYM_GT || code == SYM_GE { return 3 }
+  if code == SYM_ANDAND { return 2 }
+  if code == SYM_OROR { return 1 }
+  return 0
+}
+
+// 赋值运算符（参考实现的 ASSIGN）
+pub pure fn isAssign(code: i32) bool {
+  if code == SYM_ASSIGN { return true }
+  if code == SYM_PLUS_ASSIGN || code == SYM_MINUS_ASSIGN { return true }
+  if code == SYM_STAR_ASSIGN || code == SYM_SLASH_ASSIGN || code == SYM_PERCENT_ASSIGN { return true }
+  if code == SYM_AND_ASSIGN || code == SYM_OR_ASSIGN || code == SYM_CARET_ASSIGN { return true }
+  if code == SYM_SHL_ASSIGN || code == SYM_SHR_ASSIGN { return true }
+  return false
+}
+
+// 换行处要不要补分号（参考实现的 newline()）：行尾是名字或字面量一定补，
+// 是符号或关键字就看是不是 ) ] } return break continue true false。
+pub pure fn endsStatement(kind: i32, code: i32) bool {
+  if kind == K_NAME || kind == K_INT || kind == K_FLOAT || kind == K_STRING { return true }
+  if code == SYM_RPAREN || code == SYM_RBRACK || code == SYM_RBRACE { return true }
+  if code == KW_RETURN || code == KW_BREAK || code == KW_CONTINUE { return true }
+  if code == KW_TRUE || code == KW_FALSE { return true }
+  return false
+}

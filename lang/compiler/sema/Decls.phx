@@ -1,0 +1,1217 @@
+/*
+ * Decls：检查器的声明阶段（对应 参考实现 里 Checker.run 中不检查函数体的那部分）。
+ *
+ * 顺序与参考实现完全相同，因为报错的先后、类型号/全局变量号的分配顺序都要逐字节可比：
+ *   1. 登记模块（duplicate module、reserved、模块变量不能 pub）
+ *   2. 登记条目（duplicate name、内建名字），函数先建 Tir.Fn 的壳
+ *   3. defineType 全部类型（结构体字段、枚举变体；“类型包含自己”在这里报）
+ *   4. signature 全部函数（参数、结果、extern 的限制）
+ *   5. 模块变量：类型、初值、地址（数据区开头，按模块和声明顺序）
+ *   6. 常量：求值；聚合常量放进全局变量区，地址最后分配
+ *   7. 每个函数体交给 sema/CheckStmt 检查；每个函数体至多贡献一条错误，收集完一起返回
+ *   8. 模块变量的地址规则（沿调用图）
+ *   9. 字符串区与内存布局（页数、stackTop、maxPages），导出的计算
+ *
+ * 入口三个：
+ *   declare  只做 1..6（外加只读聚合常量的地址），用来对拍“声明阶段”的中间结果，Ok 里是 strBase
+ *   check    1..9，st.tir 填好
+ *   stub     桩：没有函数体检查，只给对拍用（见下）
+ *
+ * 布局里的三个 throw new Error 在 参考实现 是普通 Error（没有文件行号），这里用 Diag.fail(-1, 0, msg)：
+ * file = -1 表示没有位置，驱动按“无位置”的格式输出。
+ */
+use Strs = base/Strs
+use Diag = base/Diag
+use R = base/R
+use Text = std/Text
+// IntMap 的实例由 sema/State.phx 建出来（实例模块名是 sema/Names）。这里只引它的类型，
+// 不再写 use Names = std/IntMap(i32)，否则同一个目录里会生成两个 sema/Names（duplicate module）。
+use Names = sema/Names
+use Ast = syntax/Ast
+use Tys = ir/Tys
+use Tir = ir/Tir
+use Layout = ir/Layout
+use Path = module/Path
+use Show = sema/Show
+use State = sema/State
+use CheckStmt = sema/CheckStmt
+use CheckExpr = sema/CheckExpr
+use ConstEval = sema/ConstEval
+
+// ---------------------------------------------------------------- 小工具
+
+fn intern(mut st: State.State, text: []u8) i32 {
+  return Strs.intern(mut st.strs, text)
+}
+
+// “模块路径.名字” 的符号（参考实现的 `${ast.name}.${name}`）
+fn fullName(mut st: State.State, modName: i32, name: i32) i32 {
+  var out: [*]u8 = Strs.copy(mut st.strs, modName)
+  vec.push(mut out, '.')
+  Strs.append(mut st.strs, name, mut out)
+  return Strs.intern(mut st.strs, out)
+}
+
+// 报错：前缀 + 符号（file 取模块的文件，信息后面补实例化那一段）
+fn fail1(mut st: State.State, mod: i32, line: i32, pre: []u8, sym: i32) R.R {
+  var out: [*]u8 = vec.copy(pre)
+  Strs.append(mut st.strs, sym, mut out)
+  return State.errMod(mut st, mod, line, out)
+}
+
+// 报错：前缀 + 符号 + 后缀
+fn fail2(mut st: State.State, mod: i32, line: i32, pre: []u8, sym: i32, post: []u8) R.R {
+  var out: [*]u8 = vec.copy(pre)
+  Strs.append(mut st.strs, sym, mut out)
+  Text.append(mut out, post)
+  return State.errMod(mut st, mod, line, out)
+}
+
+// 报错：前缀 + 类型 + 后缀
+fn failTy(mut st: State.State, mod: i32, line: i32, pre: []u8, ty: i32, post: []u8) R.R {
+  var out: [*]u8 = vec.copy(pre)
+  Show.showTy(mut st.tys, mut st.strs, ty, mut out)
+  Text.append(mut out, post)
+  return State.errMod(mut st, mod, line, out)
+}
+
+// 类型位置上的标量名字：返回 Tys 的类型号，不是标量返回 -1。
+// 与参考实现的 T 逐项相同，只是 unit 不算（() 不能写成类型名，参考实现 也是 `name !== 'unit'`）。
+fn scalarTy(mut st: State.State, sym: i32) i32 {
+  if Strs.eq(mut st.strs, sym, "i32") { return Tys.I32 }
+  if Strs.eq(mut st.strs, sym, "u32") { return Tys.U32 }
+  if Strs.eq(mut st.strs, sym, "i8") { return Tys.I8 }
+  if Strs.eq(mut st.strs, sym, "u8") { return Tys.U8 }
+  if Strs.eq(mut st.strs, sym, "i16") { return Tys.I16 }
+  if Strs.eq(mut st.strs, sym, "u16") { return Tys.U16 }
+  if Strs.eq(mut st.strs, sym, "bool") { return Tys.BOOL }
+  if Strs.eq(mut st.strs, sym, "f32") { return Tys.F32 }
+  if Strs.eq(mut st.strs, sym, "char") { return Tys.CHAR }
+  if Strs.eq(mut st.strs, sym, "str") { return Tys.STR }
+  return -1
+}
+
+// int 和 usize 是 i32 和 u32 的别名（只在类型位置可用，而且模块里的同名条目优先）
+fn aliasTy(mut st: State.State, sym: i32) i32 {
+  if Strs.eq(mut st.strs, sym, "int") { return Tys.I32 }
+  if Strs.eq(mut st.strs, sym, "usize") { return Tys.U32 }
+  return -1
+}
+
+// BUILTINS（参考实现的第一张表）：这些名字不能当模块的短名，也不能当条目的名字
+fn isBuiltin(mut st: State.State, sym: i32) bool {
+  if Strs.eq(mut st.strs, sym, "len") { return true }
+  if Strs.eq(mut st.strs, sym, "trap") { return true }
+  if Strs.eq(mut st.strs, sym, "assert") { return true }
+  if Strs.eq(mut st.strs, sym, "i32") { return true }
+  if Strs.eq(mut st.strs, sym, "u32") { return true }
+  if Strs.eq(mut st.strs, sym, "i8") { return true }
+  if Strs.eq(mut st.strs, sym, "u8") { return true }
+  if Strs.eq(mut st.strs, sym, "i16") { return true }
+  if Strs.eq(mut st.strs, sym, "u16") { return true }
+  if Strs.eq(mut st.strs, sym, "char") { return true }
+  if Strs.eq(mut st.strs, sym, "f32") { return true }
+  if Strs.eq(mut st.strs, sym, "f64") { return true }
+  if Strs.eq(mut st.strs, sym, "i64") { return true }
+  if Strs.eq(mut st.strs, sym, "u64") { return true }
+  return false
+}
+
+// 条目的名字不能是内建名字：BUILTINS 加 bool 和 str
+fn isBuiltinName(mut st: State.State, sym: i32) bool {
+  if isBuiltin(mut st, sym) { return true }
+  if Strs.eq(mut st.strs, sym, "bool") { return true }
+  if Strs.eq(mut st.strs, sym, "str") { return true }
+  return false
+}
+
+// 选择排序，按符号的字节序（参考实现的 [...].sort()）
+fn sortSyms(mut st: State.State, mut xs: [*]i32) {
+  var i = 0
+  while i < len(xs) {
+    var j = i + 1
+    while j < len(xs) {
+      if Strs.compare(mut st.strs, xs[j], xs[i]) < 0 {
+        let t = xs[i]
+        xs[i] = xs[j]
+        xs[j] = t
+      }
+      j += 1
+    }
+    i += 1
+  }
+}
+
+// ---------------------------------------------------------------- 模块
+
+// 代码里写的模块短名 → 模块号：先本文件的 use 别名，再同一目录（参考实现的 resolveModule）；
+// 找不到返回 -1。
+//
+// 这里没有调用 module/Path 的 resolveModule：它的别名表参数类型是 Path 自己的 `Names.Map`
+// （即 module/Names.Map），别的模块在“两段式”类型名里写不出这个类型，与其为它多开一个入口，
+// 不如把 resolveModule 那十来行照着写一遍——区别只是别名表是我们自己的 (短名, 完整路径) 列表。
+pub fn module(mut st: State.State, from: i32, name: i32) i32 {
+  // 以 `/` 开头的是编译器内部的绝对路径（实例化时改写过）
+  if Strs.startsWith(mut st.strs, name, "/") {
+    let rest = Path.shown(mut st.strs, name)
+    if Names.has(mut st.modIndex, rest) { return Names.get(mut st.modIndex, rest).value }
+    return -1
+  }
+  let a0 = st.mods[from].aliasStart
+  var i = 0
+  while i < st.mods[from].aliasN {
+    // 别名对是 (短名, 完整路径)，第二项是路径符号，还得查一次 modIndex
+    if st.ast.lists[a0 + 2 * i] == name {
+      let p = st.ast.lists[a0 + 2 * i + 1]
+      if Names.has(mut st.modIndex, p) { return Names.get(mut st.modIndex, p).value }
+      return -1
+    }
+    i += 1
+  }
+  let path = Path.joinPath(mut st.strs, st.mods[from].dir, name)
+  if Names.has(mut st.modIndex, path) { return Names.get(mut st.modIndex, path).value }
+  return -1
+}
+
+// “没有这个模块”的后半句：有同名的别的目录里的模块就给出 use 的写法，否则列出这个目录能看到的模块。
+pub fn moduleHint(mut st: State.State, from: i32, name: i32, mut out: [*]u8) {
+  let short = Path.shown(mut st.strs, name)
+  var elsewhere: [*]i32 = []
+  var i = 0
+  while i < len(st.mods) {
+    let k = st.mods[i].name
+    if Path.shortOf(mut st.strs, k) == short && k != st.mods[from].name {
+      vec.push(mut elsewhere, k)
+    }
+    i += 1
+  }
+  if len(elsewhere) > 0 {
+    sortSyms(mut st, mut elsewhere)
+    Text.append(mut out, "there is ")
+    i = 0
+    while i < len(elsewhere) {
+      if i > 0 { Text.append(mut out, " and ") }
+      Strs.append(mut st.strs, elsewhere[i], mut out)
+      i += 1
+    }
+    Text.append(mut out, "; write use ")
+    Strs.append(mut st.strs, short, mut out)
+    Text.append(mut out, " = ")
+    Strs.append(mut st.strs, elsewhere[0], mut out)
+    Text.append(mut out, " at the top of this file")
+    return
+  }
+  // 同一目录里的模块，加本文件的 use 别名；去重、排序
+  var visible: [*]i32 = []
+  let dir = st.mods[from].dir
+  i = 0
+  while i < len(st.mods) {
+    let k = st.mods[i].name
+    if Path.dirOf(mut st.strs, k) == dir {
+      let s = Path.shortOf(mut st.strs, k)
+      State.setAdd(mut visible, s)
+    }
+    i += 1
+  }
+  let a0 = st.mods[from].aliasStart
+  i = 0
+  while i < st.mods[from].aliasN {
+    State.setAdd(mut visible, st.ast.lists[a0 + 2 * i])
+    i += 1
+  }
+  sortSyms(mut st, mut visible)
+  let near = Path.nearest(mut st.strs, short, visible)
+  if near >= 0 {
+    Text.append(mut out, "did you mean ")
+    Strs.append(mut st.strs, near, mut out)
+    Text.append(mut out, "? ")
+  }
+  Text.append(mut out, "modules visible from ")
+  Strs.append(mut st.strs, st.mods[from].name, mut out)
+  Text.append(mut out, ": ")
+  if len(visible) == 0 {
+    Text.append(mut out, "none")
+  } else {
+    i = 0
+    while i < len(visible) {
+      if i > 0 { Text.append(mut out, ", ") }
+      Strs.append(mut st.strs, visible[i], mut out)
+      i += 1
+    }
+  }
+  Text.append(mut out, ". A module is a file ")
+  Strs.append(mut st.strs, short, mut out)
+  Text.append(mut out, ".phx in the same directory, or a use alias")
+}
+
+// ---------------------------------------------------------------- 1、2：登记
+
+fn registerModules(mut st: State.State) R.R {
+  var i = 0
+  while i < len(st.ast.expanded) {
+    let ex = st.ast.expanded[i]
+    if Names.has(mut st.modIndex, ex.name) {
+      let m = msgPrefix(mut st, "duplicate module ", ex.name)
+      return Diag.fail(ex.file, 1, m)
+    }
+    let short = Path.shortOf(mut st.strs, ex.name)
+    if isBuiltin(mut st, short) {
+      var m = msgPrefix(mut st, "module name ", ex.name)
+      Text.append(mut m, " is reserved")
+      return Diag.fail(ex.file, 1, m)
+    }
+    var dir = ex.dir
+    if dir < 0 { dir = Path.dirOf(mut st.strs, ex.name) }
+    vec.push(mut st.mods, State.ModInfo{
+        name: ex.name, file: ex.file, dir: dir,
+        aliasStart: ex.aliases, aliasN: ex.naliases,
+        hasOrigin: ex.hasOrigin, originTemplate: ex.originTemplate,
+        originFile: ex.originFile, originLine: ex.originLine,
+        index: Names.new(-1), order: [],
+    })
+    let mi = len(st.mods) - 1
+    Names.put(mut st.modIndex, ex.name, mi)
+    try registerItems(mut st, mi, ex.items, ex.nitems)
+    i += 1
+  }
+  return R.R.Ok(0)
+}
+
+// 前缀 + 符号（不报错，只拼信息）
+fn msgPrefix(mut st: State.State, pre: []u8, sym: i32) [*]u8 {
+  var out: [*]u8 = vec.copy(pre)
+  Strs.append(mut st.strs, sym, mut out)
+  return out
+}
+
+// 一个模块的条目。test 块在没有打开 tests 选项时整个跳过（连名字冲突都不看，与参考实现相同）。
+fn registerItems(mut st: State.State, mi: i32, start: i32, n: i32) R.R {
+  var j = 0
+  while j < n {
+    // Expanded.items 指向 lists，lists 里才是 ast.items 的下标
+    let node = st.ast.lists[start + j]
+    var nm = 0
+    var line = 0
+    var isFn = false
+    var fd = -1
+    match st.ast.items[node] {
+      Ast.Item.Fn(f) => {
+        nm = st.ast.fns[f].name
+        line = st.ast.fns[f].line
+        isFn = true
+        fd = f
+      }
+      Ast.Item.Struct(a, b, c, d, l) => {
+        nm = a
+        line = l
+      }
+      Ast.Item.Enum(a, b, c, d, l) => {
+        nm = a
+        line = l
+      }
+      Ast.Item.Const(a, b, c, d, l) => {
+        nm = a
+        line = l
+      }
+      Ast.Item.Var(a, b, c, d, l) => {
+        nm = a
+        line = l
+      }
+      Ast.Item.Use(a, b, l, c, d, e) => {
+        nm = a
+        line = l
+      }
+    }
+    j += 1
+    if isFn && st.ast.fns[fd].isTest && !st.opts.tests { continue }
+    if Names.has(mut st.mods[mi].index, nm) {
+      return fail1(mut st, mi, line, "duplicate name ", nm)
+    }
+    if isBuiltinName(mut st, nm) {
+      return fail2(mut st, mi, line, "", nm, " is a built-in name")
+    }
+    let full = fullName(mut st, st.mods[mi].name, nm)
+    match st.ast.items[node] {
+      Ast.Item.Struct(a, isPub, c, d, l) => {
+        declareItem(mut st, mi, node, full, nm, isPub, l, State.IT_TYPE)
+        try declareType(mut st, mi, node, full)
+      }
+      Ast.Item.Enum(a, isPub, c, d, l) => {
+        declareItem(mut st, mi, node, full, nm, isPub, l, State.IT_TYPE)
+        try declareType(mut st, mi, node, full)
+      }
+      Ast.Item.Const(a, isPub, c, d, l) => {
+        declareItem(mut st, mi, node, full, nm, isPub, l, State.IT_CONST)
+      }
+      Ast.Item.Var(a, isPub, c, d, l) => {
+        if isPub {
+          return State.errMod(
+            mut st, mi, l, "module variables are private to their module (remove pub)",
+          )
+        }
+        declareItem(mut st, mi, node, full, nm, false, l, State.IT_VAR)
+      }
+      Ast.Item.Fn(f) => {
+        let d = st.ast.fns[f]
+        let id = len(st.decls)
+        vec.push(mut st.decls, State.Decl{mod: mi, fnDecl: f})
+        vec.push(mut st.tir.fns, Tir.Fn{
+            id: id, name: full, params: 0, nparams: 0, ret: Tys.UNIT,
+            locals: 0, nlocals: 0, hasBody: d.hasBody, body: 0, nbody: 0,
+            isPure: d.isPure, isExtern: d.isExtern, exported: false,
+        })
+        // fnCtx 与 fns 对齐：CheckStmt 检查完函数体把 Ctx 号写进 st.fnCtx[fnId]
+        vec.push(mut st.fnCtx, -1)
+        let ii = declareItem(mut st, mi, node, full, nm, d.isPub, d.line, State.IT_FN)
+        st.items[ii].fnId = id
+      }
+      Ast.Item.Use(a, b, l, c, d, e) => {}
+    }
+  }
+  return R.R.Ok(0)
+}
+
+// 建一个 ItemInfo，登记进模块的 index/order，返回它的编号
+fn declareItem(
+  mut st: State.State,
+  mi: i32,
+  node: i32,
+  full: i32,
+  nm: i32,
+  isPub: bool,
+  line: i32,
+  kind: i32,
+) i32 {
+  vec.push(mut st.items, State.ItemInfo{
+      kind: kind, name: nm, full: full, isPub: isPub, line: line, mod: mi,
+      node: node, state: 0, ty: -1, value: -1, global: -1, fnId: -1,
+  })
+  let ii = len(st.items) - 1
+  Names.put(mut st.mods[mi].index, nm, ii)
+  vec.push(mut st.mods[mi].order, ii)
+  return ii
+}
+
+// 类型条目额外登记到 typeAsts：defineType 的遍历顺序就是这里的插入顺序
+fn declareType(mut st: State.State, mi: i32, node: i32, full: i32) R.R {
+  let ii = len(st.items) - 1
+  vec.push(mut st.typeAsts, State.TypeAst{
+      mod: mi, item: node, itemInfo: ii, state: 0, ty: -1,
+  })
+  Names.put(mut st.typeAstIndex, full, len(st.typeAsts) - 1)
+  return R.R.Ok(0)
+}
+
+// ---------------------------------------------------------------- 3：类型
+
+// 类型表达式所在的行（报错位置）
+fn teLine(mut st: State.State, te: i32) i32 {
+  match st.ast.types[te] {
+    Ast.TypeExpr.Name(a, b, l) => { return l }
+    Ast.TypeExpr.Array(a, b, l) => { return l }
+    Ast.TypeExpr.Slice(a, l) => { return l }
+    Ast.TypeExpr.Vec(a, l) => { return l }
+    Ast.TypeExpr.Fn(a, b, c, l) => { return l }
+  }
+}
+
+fn itemLine(mut st: State.State, node: i32) i32 {
+  match st.ast.items[node] {
+    Ast.Item.Fn(f) => { return st.ast.fns[f].line }
+    Ast.Item.Struct(a, b, c, d, l) => { return l }
+    Ast.Item.Enum(a, b, c, d, l) => { return l }
+    Ast.Item.Const(a, b, c, d, l) => { return l }
+    Ast.Item.Var(a, b, c, d, l) => { return l }
+    Ast.Item.Use(a, b, l, c, d, e) => { return l }
+  }
+}
+
+// 完整名字 → 类型号。第一次用到时在 Tys 里声明（此时类型已经能用，字段随后由 defineType 填）。
+fn typeId(mut st: State.State, full: i32) R.R {
+  let at = Names.get(mut st.typeAstIndex, full).value
+  if st.typeAsts[at].ty >= 0 { return R.R.Ok(st.typeAsts[at].ty) }
+  var ty = -1
+  match st.ast.items[st.typeAsts[at].item] {
+    Ast.Item.Struct(a, b, c, d, l) => {
+      ty = Tys.declareStruct(mut st.tys, full)
+    }
+    Ast.Item.Enum(a, b, c, d, l) => {
+      ty = Tys.declareEnum(mut st.tys, full)
+    }
+    _ => {}
+  }
+  st.typeAsts[at].ty = ty
+  // State.ItemInfo.ty 对类型条目就是这个类型号（CheckCall.resolvePath 读它）
+  st.items[st.typeAsts[at].itemInfo].ty = ty
+  return R.R.Ok(ty)
+}
+
+// 库模块 lib 里名为 want 的类型条目的完整名（给 typeId 用）；库不在项目里或没有这个类型返回 -1
+fn libType(mut st: State.State, lib: i32, want: i32) i32 {
+  let mi = Names.get(mut st.modIndex, lib)
+  if !mi.ok { return -1 }
+  let it = Names.get(mut st.mods[mi.value].index, want)
+  if !it.ok || st.items[it.value].kind != State.IT_TYPE { return -1 }
+  return st.items[it.value].full
+}
+
+// i64 和 u64 是 Int64 库里的两个结构体：查不到库就报“把库放进项目根目录”
+fn int64Type(mut st: State.State, mod: i32, sym: i32, line: i32) R.R {
+  let lib = intern(mut st, "Int64")
+  var want = intern(mut st, "I64")
+  if Strs.eq(mut st.strs, sym, "u64") { want = intern(mut st, "U64") }
+  let full = libType(mut st, lib, want)
+  if full < 0 {
+    return fail2(
+      mut st, mod, line, "", sym,
+      " needs the Int64 library: add Int64.phx to the build (the file must be named Int64.phx and sit in the project root)",
+    )
+  }
+  return typeId(mut st, full)
+}
+
+// f64 是 Float64 库里的结构体 F64
+fn f64Type(mut st: State.State, mod: i32, line: i32) R.R {
+  let lib = intern(mut st, "Float64")
+  let want = intern(mut st, "F64")
+  let full = libType(mut st, lib, want)
+  if full < 0 {
+    return State.errMod(
+      mut st,
+      mod,
+      line,
+      "f64 needs the Float64 library: add Float64.phx to the build (the file must be named Float64.phx and sit in the project root)",
+    )
+  }
+  return typeId(mut st, full)
+}
+
+// 常量表达式求值（Check.ts 的 Checker.constValue）：结果是 Tir.cvals 的下标
+fn constVal(mut st: State.State, mod: i32, e: i32, line: i32) R.R {
+  let ce = ConstEval.constValue(mut st.tir, mut st.tys, mut st.globalReadonly, e)
+  if !ce.ok {
+    var m: [*]u8 = []
+    ConstEval.appendMessage(ce, mut m)
+    return State.errMod(mut st, mod, line, m)
+  }
+  return R.R.Ok(ce.value)
+}
+
+// 类型表达式 → 类型号（参考实现的 typeOf）
+fn typeOf(mut st: State.State, mod: i32, te: i32) R.R {
+  match st.ast.types[te] {
+    Ast.TypeExpr.Array(n, elem, line) => {
+      let c = State.newCtx(mut st, mod, -1)
+      let e0 = try CheckExpr.expr(mut st, c, n, Tys.I32)
+      let e1 = try CheckExpr.coerce(mut st, c, e0, Tys.I32, line)
+      let cv = try constVal(mut st, mod, e1, line)
+      let count = cvalNum(mut st.tir, cv)
+      if count < 0 {
+        var m: [*]u8 = vec.copy("array length ")
+        let s = Text.fromInt(count)
+        Text.append(mut m, s)
+        Text.append(mut m, " is negative")
+        return State.errMod(mut st, mod, line, m)
+      }
+      let et = try storedType(mut st, mod, elem, true)
+      return R.R.Ok(Tys.array(mut st.tys, et, count))
+    }
+    Ast.TypeExpr.Slice(elem, line) => {
+      let et = try storedType(mut st, mod, elem, true)
+      return R.R.Ok(Tys.slice(mut st.tys, et))
+    }
+    Ast.TypeExpr.Vec(elem, line) => {
+      st.usesVec = true
+      let et = try storedType(mut st, mod, elem, true)
+      return R.R.Ok(Tys.vecOf(mut st.tys, et))
+    }
+    Ast.TypeExpr.Fn(start, n, ret, line) => {
+      var params: [*]i32 = []
+      var any = false
+      var i = 0
+      while i < n {
+        let pt = try typeOf(mut st, mod, st.ast.lists[start + i])
+        if Layout.hasVec(mut st.tys, pt) { any = true }
+        vec.push(mut params, pt)
+        i += 1
+      }
+      var rt = Tys.UNIT
+      if ret >= 0 { rt = try typeOf(mut st, mod, ret) }
+      if Layout.hasVec(mut st.tys, rt) { any = true }
+      if any {
+        return State.errMod(
+          mut st,
+          mod,
+          line,
+          "a function value cannot take or return a [*]T (or a value that owns one)",
+        )
+      }
+      return R.R.Ok(Tys.fnTy(mut st.tys, params, rt))
+    }
+    Ast.TypeExpr.Name(qmod, name, line) => {
+      return typeOfName(mut st, mod, qmod, name, line)
+    }
+  }
+}
+
+// 名字形式的类型
+pub fn typeOfName(mut st: State.State, mod: i32, qmod: i32, name: i32, line: i32) R.R {
+  if qmod < 0 {
+    if Strs.eq(mut st.strs, name, "i64") || Strs.eq(mut st.strs, name, "u64") {
+      return int64Type(mut st, mod, name, line)
+    }
+    if Strs.eq(mut st.strs, name, "f64") { return f64Type(mut st, mod, line) }
+    if aliasTy(mut st, name) >= 0 && !Names.has(mut st.mods[mod].index, name) {
+      return R.R.Ok(aliasTy(mut st, name))
+    }
+    if scalarTy(mut st, name) >= 0 { return R.R.Ok(scalarTy(mut st, name)) }
+  }
+  var target = mod
+  if qmod >= 0 {
+    target = module(mut st, mod, qmod)
+    if target < 0 {
+      var m: [*]u8 = vec.copy("unknown module ")
+      let shown = Path.shown(mut st.strs, qmod)
+      Strs.append(mut st.strs, shown, mut m)
+      Text.append(mut m, " (")
+      moduleHint(mut st, mod, qmod, mut m)
+      Text.append(mut m, ")")
+      return State.errMod(mut st, mod, line, m)
+    }
+  }
+  let f = Names.get(mut st.mods[target].index, name)
+  var isType = false
+  if f.ok {
+    if st.items[f.value].kind == State.IT_TYPE { isType = true }
+  }
+  if !isType {
+    var m: [*]u8 = vec.copy("unknown type ")
+    if qmod >= 0 {
+      let shown = Path.shown(mut st.strs, qmod)
+      Strs.append(mut st.strs, shown, mut m)
+      vec.push(mut m, '.')
+    }
+    Strs.append(mut st.strs, name, mut m)
+    Text.append(mut m, " (")
+    // 参考实现的 `TYPE_HINTS[name] ?? TYPE_LIST`（两张表都在 sema/Show.phx）
+    if !Show.appendTypeHint(mut st.strs, name, mut m) { Text.append(mut m, Show.TYPE_LIST) }
+    Text.append(mut m, ")")
+    return State.errMod(mut st, mod, line, m)
+  }
+  if target != mod && !st.items[f.value].isPub {
+    return fail2(mut st, mod, line, "type ", st.items[f.value].full, " is not pub")
+  }
+  return typeId(mut st, st.items[f.value].full)
+}
+
+// 能存进字段、数组元素、变量的类型（参考实现的 storedType）：不能是视图和 ()
+pub fn storedType(mut st: State.State, mod: i32, te: i32, allowVec: bool) R.R {
+  let ty = try typeOf(mut st, mod, te)
+  let line = teLine(mut st, te)
+  let k = Tys.kind(mut st.tys, ty)
+  if k == Tys.K_STR || k == Tys.K_SLICE || k == Tys.K_UNIT {
+    return failTy(mut st, mod, line, "", ty, " can only be a parameter type")
+  }
+  if k == Tys.K_VEC && !allowVec {
+    return failTy(
+      mut st, mod, line, "", ty,
+      " can only be a local variable, a parameter, a return type, a struct field or an array element (not a module variable or constant)",
+    )
+  }
+  if k == Tys.K_STRUCT || k == Tys.K_ENUM {
+    try defineType(mut st, Tys.nameOf(mut st.tys, ty))
+  }
+  if k == Tys.K_ARRAY {
+    var el = ty
+    while Tys.kind(mut st.tys, el) == Tys.K_ARRAY { el = Tys.elem(mut st.tys, el) }
+    let ek = Tys.kind(mut st.tys, el)
+    if ek == Tys.K_STRUCT || ek == Tys.K_ENUM {
+      try defineType(mut st, Tys.nameOf(mut st.tys, el))
+    }
+  }
+  return R.R.Ok(ty)
+}
+
+// 定义一个结构体/枚举的字段（参考实现的 defineType）。state 1 = 正在定义，所以“包含自己”在这里发现。
+fn defineType(mut st: State.State, full: i32) R.R {
+  let at = Names.get(mut st.typeAstIndex, full).value
+  if st.typeAsts[at].state == 2 { return R.R.Ok(0) }
+  let mod = st.typeAsts[at].mod
+  let node = st.typeAsts[at].item
+  if st.typeAsts[at].state == 1 {
+    let line = itemLine(mut st, node)
+    return fail2(mut st, mod, line, "type ", full, " contains itself")
+  }
+  st.typeAsts[at].state = 1
+  let ty = try typeId(mut st, full)
+  match st.ast.items[node] {
+    Ast.Item.Struct(a, b, fs, fn_, line) => {
+      var seen: [*]i32 = []
+      var names: [*]i32 = []
+      var fts: [*]i32 = []
+      var i = 0
+      while i < fn_ {
+        // 字段池是专属池：fs 直接是 ast.fields 的下标（Ast.phx 顶部 2026-11-13 的裁定）
+        let fld = st.ast.fields[fs + i]
+        if State.setHas(seen, fld.name) {
+          return fail1(mut st, mod, line, "duplicate field ", fld.name)
+        }
+        vec.push(mut seen, fld.name)
+        let ft = try storedType(mut st, mod, fld.ty, true)
+        vec.push(mut names, fld.name)
+        vec.push(mut fts, ft)
+        i += 1
+      }
+      Tys.defineStruct(mut st.tys, ty, names, fts)
+    }
+    Ast.Item.Enum(a, b, vs, vn, line) => {
+      if vn == 0 {
+        return State.errMod(mut st, mod, line, "an enum needs at least one variant")
+      }
+      var seen: [*]i32 = []
+      var vnames: [*]i32 = []
+      var vfts: [*][*]i32 = []
+      var i = 0
+      while i < vn {
+        let vd = st.ast.variants[vs + i]
+        if State.setHas(seen, vd.name) {
+          return fail1(mut st, mod, line, "duplicate variant ", vd.name)
+        }
+        vec.push(mut seen, vd.name)
+        var vs2: [*]i32 = []
+        var k = 0
+        while k < vd.n {
+          let ft = try storedType(mut st, mod, st.ast.lists[vd.fields + k], true)
+          vec.push(mut vs2, ft)
+          k += 1
+        }
+        vec.push(mut vnames, vd.name)
+        vec.push(mut vfts, move vs2)
+        i += 1
+      }
+      // 字段类型解析可能会递归定义别的类型（结构体字段也是先全部解析、最后一起追加）：
+      // Tys.variants 里一个枚举的变体必须连成一段，所以先解析完再追加。
+      Tys.beginEnum(mut st.tys, ty)
+      i = 0
+      while i < len(vnames) {
+        Tys.addVariant(mut st.tys, ty, vnames[i], vfts[i])
+        i += 1
+      }
+      Tys.endEnum(mut st.tys, ty)
+    }
+    _ => {}
+  }
+  st.typeAsts[at].state = 2
+  return R.R.Ok(0)
+}
+
+fn defineAllTypes(mut st: State.State) R.R {
+  var i = 0
+  while i < len(st.typeAsts) {
+    let full = st.items[st.typeAsts[i].itemInfo].full
+    try defineType(mut st, full)
+    i += 1
+  }
+  return R.R.Ok(0)
+}
+
+// ---------------------------------------------------------------- 4：函数签名
+
+fn signature(mut st: State.State, id: i32) R.R {
+  let mod = st.decls[id].mod
+  let d = st.ast.fns[st.decls[id].fnDecl]
+  var seen: [*]i32 = []
+  let start = len(st.tir.params)
+  var i = 0
+  while i < d.nparams {
+    let p = st.ast.params[d.params + i]
+    if State.setHas(seen, p.name) {
+      return fail1(mut st, mod, p.line, "duplicate parameter ", p.name)
+    }
+    vec.push(mut seen, p.name)
+    let ty = try typeOf(mut st, mod, p.ty)
+    let k = Tys.kind(mut st.tys, ty)
+    if k == Tys.K_UNIT {
+      return State.errMod(mut st, mod, p.line, "a parameter cannot have type ()")
+    }
+    if k == Tys.K_VEC && !p.isMut {
+      return failTy(
+        mut st, mod, p.line, "a [*]T parameter must be mut; to only read it, take a []",
+        Tys.elem(mut st.tys, ty), "",
+      )
+    }
+    if k != Tys.K_VEC && Layout.hasVec(mut st.tys, ty) && !p.isMut {
+      return failTy(
+        mut st, mod, p.line, "a ", ty, " parameter owns a [*]T, so it must be mut",
+      )
+    }
+    if p.isMut && k == Tys.K_STR {
+      return State.errMod(mut st, mod, p.line, "str is read-only; use mut []u8")
+    }
+    if p.isMut && k == Tys.K_FN {
+      return State.errMod(mut st, mod, p.line, "a function value cannot be mut")
+    }
+    vec.push(mut st.tir.params, Tir.Param{slot: i, ty: ty, isMut: p.isMut})
+    i += 1
+  }
+  st.tir.fns[id].params = start
+  st.tir.fns[id].nparams = d.nparams
+  var rt = Tys.UNIT
+  if d.ret >= 0 { rt = try typeOf(mut st, mod, d.ret) }
+  st.tir.fns[id].ret = rt
+  let rk = Tys.kind(mut st.tys, rt)
+  if rk == Tys.K_SLICE || rk == Tys.K_STR {
+    return failTy(mut st, mod, d.line, "a function cannot return ", rt, "")
+  }
+  if d.isExtern {
+    if d.isPure {
+      return State.errMod(mut st, mod, d.line, "an extern fn cannot be pure")
+    }
+    if !Layout.scalarLike(mut st.tys, rt) && rk != Tys.K_UNIT {
+      return State.errMod(mut st, mod, d.line, "an extern fn returns a scalar or nothing")
+    }
+    var has = false
+    var j = 0
+    while j < d.nparams {
+      if Layout.hasVec(mut st.tys, st.tir.params[start + j].ty) { has = true }
+      j += 1
+    }
+    if has {
+      return State.errMod(
+        mut st, mod, d.line, "an extern fn cannot take a [*]T (pass it as a []T slice)",
+      )
+    }
+  }
+  writeLocals(mut st, id)
+  return R.R.Ok(0)
+}
+
+fn signatures(mut st: State.State) R.R {
+  var id = 0
+  while id < len(st.decls) {
+    try signature(mut st, id)
+    id += 1
+  }
+  return R.R.Ok(0)
+}
+
+// 局部变量号 → 类型号，写进 Tir.lists 并挂到 Fn.locals。有 Ctx 用 Ctx 的（参数在 0..nparams），
+// 没有函数体的（extern）就是参数表。签名阶段写一次参数，每个函数体检查完再写一次全量。
+fn writeLocals(mut st: State.State, id: i32) {
+  let start = len(st.tir.lists)
+  var n = 0
+  let ci = st.fnCtx[id]
+  if ci >= 0 {
+    var k = 0
+    while k < len(st.ctxs[ci].slotTys) {
+      let ty = st.ctxs[ci].slotTys[k]
+      vec.push(mut st.tir.lists, ty)
+      n += 1
+      k += 1
+    }
+  } else {
+    let p0 = st.tir.fns[id].params
+    var k = 0
+    while k < st.tir.fns[id].nparams {
+      let ty = st.tir.params[p0 + k].ty
+      vec.push(mut st.tir.lists, ty)
+      n += 1
+      k += 1
+    }
+  }
+  st.tir.fns[id].locals = start
+  st.tir.fns[id].nlocals = n
+}
+
+// ---------------------------------------------------------------- 5：模块变量
+
+fn moduleVars(mut st: State.State, addr0: i32) R.R {
+  var addr = addr0
+  var mi = 0
+  while mi < len(st.mods) {
+    var k = 0
+    while k < len(st.mods[mi].order) {
+      let ii = st.mods[mi].order[k]
+      k += 1
+      if st.items[ii].kind != State.IT_VAR { continue }
+      match st.ast.items[st.items[ii].node] {
+        Ast.Item.Var(name, isPub, te, value, line) => {
+          let ty = try typeOf(mut st, mi, te)
+          let tk = Tys.kind(mut st.tys, ty)
+          if tk == Tys.K_SLICE || tk == Tys.K_STR || tk == Tys.K_UNIT ||
+          Layout.hasVec(mut st.tys, ty) {
+            return failTy(mut st, mi, line, "a module variable cannot have type ", ty, "")
+          }
+          let c = State.newCtx(mut st, mi, -1)
+          let e0 = try CheckExpr.expr(mut st, c, value, ty)
+          let e1 = try CheckExpr.coerce(mut st, c, e0, ty, line)
+          let cv = try constVal(mut st, mi, e1, line)
+          st.items[ii].global = len(st.tir.globals)
+          vec.push(mut st.tir.globals, Tir.Global{
+              name: st.items[ii].full, ty: ty, init: cv, addr: addr,
+          })
+          vec.push(mut st.globalReadonly, false)
+          vec.push(mut st.globalMod, mi)
+          addr += Layout.sizeOf(mut st.tys, ty)
+        }
+        _ => {}
+      }
+    }
+    mi += 1
+  }
+  return R.R.Ok(addr)
+}
+
+// ---------------------------------------------------------------- 6：常量
+
+pub fn constant(mut st: State.State, mod: i32, ii: i32) R.R {
+  if st.items[ii].state == 2 { return R.R.Ok(0) }
+  match st.ast.items[st.items[ii].node] {
+    Ast.Item.Const(name, isPub, te, value, line) => {
+      if st.items[ii].state == 1 {
+        return fail2(mut st, mod, line, "constant ", name, " depends on itself")
+      }
+      st.items[ii].state = 1
+      let ty = try typeOf(mut st, mod, te)
+      let tk = Tys.kind(mut st.tys, ty)
+      if tk == Tys.K_SLICE || tk == Tys.K_UNIT || Layout.hasVec(mut st.tys, ty) {
+        return failTy(mut st, mod, line, "a constant cannot have type ", ty, "")
+      }
+      let c = State.newCtx(mut st, mod, -1)
+      let e0 = try CheckExpr.expr(mut st, c, value, ty)
+      let e = try CheckExpr.coerce(mut st, c, e0, ty, line)
+      st.items[ii].ty = ty
+      if tk == Tys.K_STR {
+        var isStr = false
+        match st.tir.exprs[e] {
+          Tir.Expr.Str(a, b, c2) => { isStr = true }
+          _ => {}
+        }
+        if !isStr {
+          return State.errMod(mut st, mod, line, "a str constant must be a string literal")
+        }
+        st.items[ii].value = e
+      } else if Layout.scalarLike(mut st.tys, ty) {
+        let cv = try constVal(mut st, mod, e, line)
+        let bits = cvalNum(mut st.tir, cv)
+        let k = State.cst(mut st, ty, bits)
+        st.items[ii].value = k
+      } else {
+        let cv = try constVal(mut st, mod, e, line)
+        st.items[ii].global = len(st.tir.globals)
+        vec.push(mut st.tir.globals, Tir.Global{
+            name: st.items[ii].full, ty: ty, init: cv, addr: 0,
+        })
+        vec.push(mut st.globalReadonly, true)
+        vec.push(mut st.globalMod, mod)
+      }
+      st.items[ii].state = 2
+      return R.R.Ok(0)
+    }
+    _ => {}
+  }
+  return R.R.Ok(0)
+}
+
+fn constants(mut st: State.State) R.R {
+  var mi = 0
+  while mi < len(st.mods) {
+    var k = 0
+    while k < len(st.mods[mi].order) {
+      let ii = st.mods[mi].order[k]
+      k += 1
+      if st.items[ii].kind != State.IT_CONST { continue }
+      try constant(mut st, mi, ii)
+    }
+    mi += 1
+  }
+  return R.R.Ok(0)
+}
+
+// 只读的聚合常量排在模块变量之后，地址按它们进 globals 的顺序分配
+fn readonlyAddrs(mut st: State.State, addr0: i32) i32 {
+  var addr = addr0
+  var i = 0
+  while i < len(st.tir.globals) {
+    if st.globalReadonly[i] {
+      st.tir.globals[i].addr = addr
+      addr += Layout.sizeOf(mut st.tys, st.tir.globals[i].ty)
+    }
+    i += 1
+  }
+  return addr
+}
+
+// ---------------------------------------------------------------- 7：函数体
+
+// 每个函数体至多一条错误：一条原样返回，多条合成一组（与参考实现的 errors.length 分支相同）。
+fn bodies(mut st: State.State) R.R {
+  var errs: [*]Diag.Err = []
+  var id = 0
+  while id < len(st.decls) {
+    let mod = st.decls[id].mod
+    let r = CheckStmt.body(mut st, mod, id)
+    match move r {
+      R.R.Ok(v) => {}
+      R.R.Err(list) => {
+        var got = move list
+        Diag.collect(mut errs, mut got)
+      }
+    }
+    writeLocals(mut st, id)
+    id += 1
+  }
+  if len(errs) > 0 { return R.R.Err(Diag.Errs{list: move errs}) }
+  return R.R.Ok(0)
+}
+
+// ---------------------------------------------------------------- 8：模块变量的地址规则
+
+// 沿调用图：函数 id 以及它（传递地）调用的函数按名字访问过哪些模块变量。
+// 用一张“函数号 × 全局变量号”的位矩阵代替 参考实现的 Set，固定点迭代的方式与参考实现相同。
+fn reachVisit(
+  mut st: State.State,
+  mut reach: [*]i32,
+  mut done: [*]bool,
+  id: i32,
+  ng: i32,
+) {
+  if done[id] { return }
+  done[id] = true
+  let ci = st.fnCtx[id]
+  if ci < 0 { return }
+  var i = 0
+  while i < len(st.ctxs[ci].touched) {
+    let g = st.ctxs[ci].touched[i]
+    reach[id * ng + g] = 1
+    i += 1
+  }
+  var k = 0
+  while k < len(st.ctxs[ci].callees) {
+    let cal = st.ctxs[ci].callees[k]
+    reachVisit(mut st, mut reach, mut done, cal, ng)
+    var g = 0
+    while g < ng {
+      if reach[cal * ng + g] != 0 { reach[id * ng + g] = 1 }
+      g += 1
+    }
+    k += 1
+  }
+}
+
+fn reachCount(mut reach: [*]i32, id: i32, ng: i32) i32 {
+  var n = 0
+  var g = 0
+  while g < ng {
+    if reach[id * ng + g] != 0 { n += 1 }
+    g += 1
+  }
+  return n
+}
+
+fn checkAddressRule(mut st: State.State) R.R {
+  let nf = len(st.tir.fns)
+  let ng = len(st.tir.globals)
+  var reach: [*]i32 = []
+  var done: [*]bool = []
+  var i = 0
+  while i < nf {
+    vec.push(mut done, false)
+    var g = 0
+    while g < ng {
+      vec.push(mut reach, 0)
+      g += 1
+    }
+    i += 1
+  }
+  i = 0
+  while i < nf {
+    reachVisit(mut st, mut reach, mut done, i, ng)
+    i += 1
+  }
+  // 不动点：递归调用时第一次 visit 拿到的集合可能不完整，反复合并直到不变
+  var changed = true
+  while changed {
+    changed = false
+    var f = 0
+    while f < nf {
+      let before = reachCount(mut reach, f, ng)
+      let ci = st.fnCtx[f]
+      if ci >= 0 {
+        var k = 0
+        while k < len(st.ctxs[ci].callees) {
+          let cal = st.ctxs[ci].callees[k]
+          var g = 0
+          while g < ng {
+            if reach[cal * ng + g] != 0 { reach[f * ng + g] = 1 }
+            g += 1
+          }
+          k += 1
+        }
+      }
+      if reachCount(mut reach, f, ng) != before { changed = true }
+      f += 1
+    }
+  }
+  var id = 0
+  while id < nf {
+    let ci = st.fnCtx[id]
+    if ci >= 0 {
+      var k = 0
+      while k < len(st.ctxs[ci].byAddr) {
+        let gl = st.ctxs[ci].byAddr[k].global
+        let cal = st.ctxs[ci].byAddr[k].callee
+        let line = st.ctxs[ci].byAddr[k].line
+        if reach[cal * ng + gl] != 0 {
+          var m: [*]u8 = []
+          Strs.append(mut st.strs, st.tir.fns[cal].name, mut m)
+          Text.append(mut m, " uses ")
+          Strs.append(mut st.strs, st.tir.globals[gl].name, mut m)
+          Text.append(
+            mut m,
+            " by name, so it cannot also receive it as an argument (copy it into a local first)",
+          )
+          return State.errMod(mut st, st.ctxs[ci].mod, line, m)
+        }
+        k += 1
+      }
+    }
+    id += 1
+  }
+  return R.R.Ok(0)
+}
+
+// ---------------------------------------------------------------- 9：布局
+
+fn layout(mut st: State.State, strBase: i32) R.R {
+  st.tir.strBase = strBase
+  let dataEnd = (strBase + len(st.tir.strings) + 3) & -4
+  st.tir.dataEnd = dataEnd
+  var stackBytes = Tir.STACK_BYTES
+  if st.opts.hasStack { stackBytes = st.opts.stackBytes }
+  let stackPages = (dataEnd + stackBytes + 65535) / 65536
+  if !st.usesVec {
+    // 没有堆：内存就是数据区 + 栈（pages 选项可以把栈加大）
+    var pages = stackPages
+    if st.opts.hasPages { pages = st.opts.pages }
+    if dataEnd > pages * 65536 {
+      var m: [*]u8 = vec.copy("data area (")
+      let a = Text.fromInt(dataEnd)
+      Text.append(mut m, a)
+      Text.append(mut m, " bytes) does not fit in ")
+      let b = Text.fromInt(pages)
+      Text.append(mut m, b)
+      Text.append(mut m, " pages")
+      return Diag.fail(-1, 0, m)
+    }
+    st.tir.pages = pages
+    st.tir.stackTop = pages * 65536
+    st.tir.maxPages = pages
+    return R.R.Ok(0)
+  }
+  // 有堆：初始内存 = 数据区 + 栈 + 一页堆；pages 选项是初始页数，多出来的给堆
+  var pages = stackPages + 1
+  if st.opts.hasPages { pages = st.opts.pages }
+  if pages < stackPages + 1 {
+    var m: [*]u8 = vec.copy("")
+    let a = Text.fromInt(pages)
+    Text.append(mut m, a)
+    Text.append(mut m, " pages is too small: the data area and the ")
+    let b = Text.fromInt(stackBytes)
+    Text.append(mut m, b)
+    Text.append(mut m, "-byte stack need ")
+    let c = Text.fromInt(stackPages)
+    Text.append(mut m, c)
+    Text.append(mut m, ", and the heap at least one more")
+    return Diag.fail(-1, 0, m)
+  }
+  st.tir.pages = pages
+  st.tir.stackTop = stackPages * 65536
+  var maxPages = Tir.DEFAULT_MAX_PAGES
+  if st.opts.hasMaxPages { maxPages = st.opts.maxPages }
+  if pages > maxPages { maxPages = pages }
+  if maxPages > 65535 { return Diag.fail(-1, 0, "maxPages must be at most 65535") }
+  st.tir.maxPages = maxPages
+  return R.R.Ok(0)
+}
+
+// 导出：没有 extern、参数和结果都是标量、而且 pub 的函数（宿主能直接调）
+fn exported(mut st: State.State, mut fnItem: [*]i32) R.R {
+  var i = 0
+  while i < len(st.tir.fns) {
+    var scalarOnly = true
+    let p0 = st.tir.fns[i].params
+    var k = 0
+    while k < st.tir.fns[i].nparams {
+      let ty = st.tir.params[p0 + k].ty
+      if st.tir.params[p0 + k].isMut || !Layout.scalarLike(mut st.tys, ty) {
+        scalarOnly = false
+      }
+      k += 1
+    }
+    let rt = st.tir.fns[i].ret
+    if Tys.kind(mut st.tys, rt) != Tys.K_UNIT && !Layout.scalarLike(mut st.tys, rt) {
+      scalarOnly = false
+    }
+    var ex = false
+    if !st.tir.fns[i].isExtern && scalarOnly && st.items[fnItem[i]].isPub { ex = true }
+    st.tir.fns[i].exported = ex
+    i += 1
+  }
+  return R.R.Ok(0)
+}
+
+// 函数号 → 它的 ItemInfo 号（参考实现 按名字去模块的 items 里查 pub，这里按登记的条目）
+fn fnItems(mut st: State.State) [*]i32 {
+  var out: [*]i32 = []
+  var i = 0
+  while i < len(st.tir.fns) {
+    vec.push(mut out, -1)
+    i += 1
+  }
+  var mi = 0
+  while mi < len(st.mods) {
+    var k = 0
+    while k < len(st.mods[mi].order) {
+      let ii = st.mods[mi].order[k]
+      if st.items[ii].kind == State.IT_FN { out[st.items[ii].fnId] = ii }
+      k += 1
+    }
+    mi += 1
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- 入口
+
+// 一个 Tir 常量值的位模式（CVal.Num）
+fn cvalNum(mut t: Tir.Tir, cv: i32) i32 {
+  match t.cvals[cv] {
+    Tir.CVal.Num(b) => { return b }
+    _ => { return 0 }
+  }
+}
+
+// 只做声明阶段（1..6）。Ok 里是字符串区的起点 strBase。
+pub fn declare(mut st: State.State) R.R {
+  try registerModules(mut st)
+  try defineAllTypes(mut st)
+  try signatures(mut st)
+  let addr = try moduleVars(mut st, Tir.DATA_BASE)
+  try constants(mut st)
+  // 导出标记只看函数签名和 pub，跟布局无关，所以放在声明阶段末尾：
+  // 这样只跑声明阶段也能和 参考实现 对上（参考实现 是在 run() 的布局之后算的，结果一样）。
+  var fnItem = fnItems(mut st)
+  try exported(mut st, mut fnItem)
+  return R.R.Ok(readonlyAddrs(mut st, addr))
+}
+
+// 整条检查（1..9）：st.tir 填好，或者返回一组诊断。
+pub fn check(mut st: State.State) R.R {
+  let strBase = try declare(mut st)
+  try bodies(mut st)
+  try checkAddressRule(mut st)
+  try layout(mut st, strBase)
+  st.tir.usesVec = st.usesVec
+  return R.R.Ok(0)
+}

@@ -1,0 +1,40 @@
+/*
+ * Frame：Wasm → x86-64 翻译的寄存器与栈帧约定（和 rv64/Frame 同一套想法，寄存器换成 x86-64 的，数量更少）。
+ *
+ * 验证过的 Wasm 在每条指令处的操作数栈高度都是静态已知的，所以栈槽 i 固定映射到一个位置：
+ *   栈槽 0..5   → rsi, rdi, r8, r9, r10, r11（调用者保存）
+ *   栈槽 6..    → 当前栈帧里的溢出区 SPILL + 4*i(rsp)
+ *   局部变量 0..3 → rbx, rbp, r12, r13（被调用者保存），4.. → 栈帧里
+ *   固定寄存器：r15 = 线性内存基址，r14 = 全局变量区基址；内存字节数和栈下限在宿主页里（见 x64/Abi）
+ *   rax、rcx、rdx 是翻译器的临时寄存器：除法要用 rax/rdx，旋转要用 cl，syscall 破坏 rcx/r11，所以不分给栈槽
+ * 调用约定：第 j 个实参放在“被调用者的栈槽 j”，第 6 个以后放在调用者栈帧底部 4*(j-6)(rsp)，被调用者从 rsp + F + 8 + 4*(j-6)
+ * 取（越过 call 压的返回地址）；结果在栈槽 0 的寄存器 rsi。Wasm 的 i32 一律用 32 位形式读写（写 32 位寄存器会把高 32 位清零），
+ * 所以寄存器里的 i32 一直是零扩展的值，直接当地址用。
+ */
+use Isa = x64/Isa
+
+pub const N_SLOT_REGS: i32 = 6
+pub const N_LOCAL_REGS: i32 = 4
+
+pub const T0: i32 = Isa.RAX
+pub const T1: i32 = Isa.RCX
+pub const T2: i32 = Isa.RDX
+pub const MEMBASE: i32 = Isa.R15
+pub const GLOBALS: i32 = Isa.R14
+
+// 栈槽 i（0..5）的寄存器
+pub fn slotReg(i: i32) i32 {
+  if i == 0 { return Isa.RSI }
+  if i == 1 { return Isa.RDI }
+  return Isa.R8 + i - 2
+}
+
+// 局部变量 j（0..3）的寄存器
+pub fn localReg(j: i32) i32 {
+  if j == 0 { return Isa.RBX }
+  if j == 1 { return Isa.RBP }
+  return Isa.R12 + j - 2
+}
+
+// 函数的结果寄存器：栈槽 0
+pub const A0: i32 = Isa.RSI

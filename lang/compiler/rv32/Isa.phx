@@ -1,0 +1,227 @@
+/*
+ * Isa：RISC-V 指令的编码：RV32 的部分对应 参考实现的 enc* 和伪指令的展开；
+ * 文件末尾是 RV64 目标（rv64/）用的：W 后缀的 32 位运算、ld/sd/lwu、Zba（add.uw）、Zbb（clzw、ctzw、cpopw、sext、rolw、rorw）、
+ * F 扩展（浮点寄存器 f0..f31 用同样的 0..31 编号，运算指令与上面的 Zfinx 子集编码相同，只是操作数是浮点寄存器）。
+ *
+ * 每个函数返回一条 32 位指令字。立即数不检查范围：调用者（backend/Translate）保证栈帧不超过 2032 字节，
+ * 所以所有帧内偏移都放得进 12 位；放不下的常量走 li（lui + addi），在 rv32/Emit 里处理。
+ *
+ * 寄存器用 ABI 号：zero=0 ra=1 sp=2 gp=3 tp=4 t0..t2=5..7 s0=8 s1=9 a0..a7=10..17 s2..s11=18..27 t3..t6=28..31。
+ * 可观测性：无（纯编码）；RV32 部分的字节与 参考汇编器逐字节相同，由 相关测试 对拍；
+ * RV64 部分没有第二个汇编器可比，由 相关测试 用 QEMU 自带的反汇编器核对。
+ */
+
+pub const ZERO: i32 = 0
+pub const RA: i32 = 1
+pub const SP: i32 = 2
+pub const GP: i32 = 3
+pub const TP: i32 = 4
+pub const T0: i32 = 5
+pub const T1: i32 = 6
+pub const T2: i32 = 7
+pub const S0: i32 = 8
+pub const S1: i32 = 9
+pub const A0: i32 = 10
+pub const A1: i32 = 11
+pub const A2: i32 = 12
+pub const A3: i32 = 13
+pub const A4: i32 = 14
+pub const A5: i32 = 15
+pub const A6: i32 = 16
+pub const A7: i32 = 17
+pub const S2: i32 = 18
+pub const S10: i32 = 26
+pub const S11: i32 = 27
+pub const T3: i32 = 28
+pub const T4: i32 = 29
+pub const T5: i32 = 30
+pub const T6: i32 = 31
+
+pub const OP_IMM: i32 = 0x13
+pub const OP_LOAD: i32 = 0x03
+pub const OP_STORE: i32 = 0x23
+pub const OP_REG: i32 = 0x33
+pub const OP_FP: i32 = 0x53
+
+pub fn encR(f7: i32, rs2: i32, rs1: i32, f3: i32, rd: i32, op: i32) i32 {
+  return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+}
+
+pub fn encI(imm: i32, rs1: i32, f3: i32, rd: i32, op: i32) i32 {
+  return ((imm & 0xfff) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+}
+
+pub fn encS(imm: i32, rs2: i32, rs1: i32, f3: i32, op: i32) i32 {
+  return (((imm >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | ((imm & 31) << 7) | op
+}
+
+pub fn encB(imm: i32, rs2: i32, rs1: i32, f3: i32) i32 {
+  return (((imm >> 12) & 1) << 31) | (((imm >> 5) & 0x3f) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (((imm >> 1) & 0xf) << 8) | (((imm >> 11) & 1) << 7) | 0x63
+}
+
+pub fn encU(imm: i32, rd: i32, op: i32) i32 {
+  return (imm & -4096) | (rd << 7) | op
+}
+
+pub fn encJ(imm: i32, rd: i32) i32 {
+  return (((imm >> 20) & 1) << 31) | (((imm >> 1) & 0x3ff) << 21) | (((imm >> 11) & 1) << 20) | (((imm >> 12) & 0xff) << 12) | (rd << 7) | 0x6f
+}
+
+// %hi / %lo 拆分：lo 是有符号 12 位，hi 补上 lo 的符号进位
+pub fn hi20(v: i32) i32 {
+  return (v + 0x800) & -4096
+}
+
+pub fn lo12(v: i32) i32 {
+  return (v << 20) >> 20
+}
+
+pub fn fits12(v: i32) bool {
+  return v >= -2048 && v <= 2047
+}
+
+// li 展开成几个字节：放得进 12 位或低 12 位为 0 用一条，否则两条
+pub fn liSize(v: i32) i32 {
+  if fits12(v) || lo12(v) == 0 { return 4 }
+  return 8
+}
+
+// ---------------------------------------------------------------- 助记符
+
+pub fn add(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 0, rd, OP_REG) }
+pub fn sub(rd: i32, a: i32, b: i32) i32 { return encR(0x20, b, a, 0, rd, OP_REG) }
+pub fn sll(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 1, rd, OP_REG) }
+pub fn slt(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 2, rd, OP_REG) }
+pub fn sltu(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 3, rd, OP_REG) }
+pub fn xor(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 4, rd, OP_REG) }
+pub fn srl(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 5, rd, OP_REG) }
+pub fn sra(rd: i32, a: i32, b: i32) i32 { return encR(0x20, b, a, 5, rd, OP_REG) }
+pub fn or(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 6, rd, OP_REG) }
+pub fn and(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 7, rd, OP_REG) }
+pub fn mul(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 0, rd, OP_REG) }
+pub fn mulh(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 1, rd, OP_REG) }
+pub fn mulhu(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 3, rd, OP_REG) }
+pub fn div(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 4, rd, OP_REG) }
+pub fn divu(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 5, rd, OP_REG) }
+pub fn rem(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 6, rd, OP_REG) }
+pub fn remu(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 7, rd, OP_REG) }
+
+pub fn addi(rd: i32, rs: i32, imm: i32) i32 { return encI(imm, rs, 0, rd, OP_IMM) }
+pub fn xori(rd: i32, rs: i32, imm: i32) i32 { return encI(imm, rs, 4, rd, OP_IMM) }
+pub fn andi(rd: i32, rs: i32, imm: i32) i32 { return encI(imm, rs, 7, rd, OP_IMM) }
+pub fn slli(rd: i32, rs: i32, sh: i32) i32 { return encR(0, sh, rs, 1, rd, OP_IMM) }
+pub fn srli(rd: i32, rs: i32, sh: i32) i32 { return encR(0, sh, rs, 5, rd, OP_IMM) }
+pub fn srai(rd: i32, rs: i32, sh: i32) i32 { return encR(0x20, sh, rs, 5, rd, OP_IMM) }
+
+pub fn lb(rd: i32, imm: i32, base: i32) i32 { return encI(imm, base, 0, rd, OP_LOAD) }
+pub fn lh(rd: i32, imm: i32, base: i32) i32 { return encI(imm, base, 1, rd, OP_LOAD) }
+pub fn lw(rd: i32, imm: i32, base: i32) i32 { return encI(imm, base, 2, rd, OP_LOAD) }
+pub fn lbu(rd: i32, imm: i32, base: i32) i32 { return encI(imm, base, 4, rd, OP_LOAD) }
+pub fn lhu(rd: i32, imm: i32, base: i32) i32 { return encI(imm, base, 5, rd, OP_LOAD) }
+pub fn sb(rs: i32, imm: i32, base: i32) i32 { return encS(imm, rs, base, 0, OP_STORE) }
+pub fn sh(rs: i32, imm: i32, base: i32) i32 { return encS(imm, rs, base, 1, OP_STORE) }
+pub fn sw(rs: i32, imm: i32, base: i32) i32 { return encS(imm, rs, base, 2, OP_STORE) }
+
+// lui rd, imm20（imm20 是高 20 位的值，例如 0x80000）
+pub fn lui(rd: i32, imm20: i32) i32 { return encU(imm20 << 12, rd, 0x37) }
+
+pub fn mv(rd: i32, rs: i32) i32 { return encI(0, rs, 0, rd, OP_IMM) }
+pub fn neg(rd: i32, rs: i32) i32 { return encR(0x20, rs, 0, 0, rd, OP_REG) }
+pub fn seqz(rd: i32, rs: i32) i32 { return encI(1, rs, 3, rd, OP_IMM) }
+pub fn snez(rd: i32, rs: i32) i32 { return encR(0, rs, 0, 3, rd, OP_REG) }
+
+// jalr rd, imm(rs)；jr rs = jalr zero, 0(rs)；jalr rs = jalr ra, 0(rs)；ret = jr ra
+pub fn jalr(rd: i32, rs: i32, imm: i32) i32 { return encI(imm, rs, 0, rd, 0x67) }
+pub fn jr(rs: i32) i32 { return jalr(ZERO, rs, 0) }
+pub fn ret() i32 { return jalr(ZERO, RA, 0) }
+
+pub fn ecall() i32 { return 0x00000073 }
+pub fn ebreak() i32 { return 0x00100073 }
+// semihosting 序列（Arm 规范，RISC-V 沿用）：slli x0,x0,0x1f / ebreak / srai x0,x0,7。a0 = 操作号，a1 = 参数块，结果在 a0。
+// 生成器（Translate、Sysimp）和模拟器（Cpu.isSemihost）都从这里取，序列只写这一处。
+pub fn semihost() [*]i32 {
+  var w: [*]i32 = []
+  vec.push(mut w, slli(0, 0, 31))
+  vec.push(mut w, ebreak())
+  vec.push(mut w, srai(0, 0, 7))
+  return w
+}
+// halt = j .（跳到自己，机器看到 pc 不动就停）
+pub fn halt() i32 { return encJ(0, 0) }
+
+// Zfinx 子集（浮点运算用整数寄存器）
+pub fn fadd(rd: i32, a: i32, b: i32) i32 { return encR(0x00, b, a, 0, rd, OP_FP) }
+pub fn fsub(rd: i32, a: i32, b: i32) i32 { return encR(0x04, b, a, 0, rd, OP_FP) }
+pub fn fmul(rd: i32, a: i32, b: i32) i32 { return encR(0x08, b, a, 0, rd, OP_FP) }
+pub fn fdiv(rd: i32, a: i32, b: i32) i32 { return encR(0x0c, b, a, 0, rd, OP_FP) }
+pub fn fsqrt(rd: i32, a: i32) i32 { return encR(0x2c, 0, a, 0, rd, OP_FP) }
+pub fn fle(rd: i32, a: i32, b: i32) i32 { return encR(0x50, b, a, 0, rd, OP_FP) }
+pub fn flt(rd: i32, a: i32, b: i32) i32 { return encR(0x50, b, a, 1, rd, OP_FP) }
+pub fn feq(rd: i32, a: i32, b: i32) i32 { return encR(0x50, b, a, 2, rd, OP_FP) }
+
+// ---------------------------------------------------------------- RV64（以及 F 扩展、Zba、Zbb）
+
+pub const OP_IMM32: i32 = 0x1b
+pub const OP_REG32: i32 = 0x3b
+pub const OP_SYSTEM: i32 = 0x73
+
+// 32 位运算：结果取低 32 位再符号扩展到 64 位，所以 Wasm 的 i32 一直以“符号扩展的 64 位”放在寄存器里
+pub fn addw(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 0, rd, OP_REG32) }
+pub fn subw(rd: i32, a: i32, b: i32) i32 { return encR(0x20, b, a, 0, rd, OP_REG32) }
+pub fn sllw(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 1, rd, OP_REG32) }
+pub fn srlw(rd: i32, a: i32, b: i32) i32 { return encR(0, b, a, 5, rd, OP_REG32) }
+pub fn sraw(rd: i32, a: i32, b: i32) i32 { return encR(0x20, b, a, 5, rd, OP_REG32) }
+pub fn mulw(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 0, rd, OP_REG32) }
+pub fn divw(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 4, rd, OP_REG32) }
+pub fn divuw(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 5, rd, OP_REG32) }
+pub fn remw(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 6, rd, OP_REG32) }
+pub fn remuw(rd: i32, a: i32, b: i32) i32 { return encR(1, b, a, 7, rd, OP_REG32) }
+pub fn addiw(rd: i32, rs: i32, imm: i32) i32 { return encI(imm, rs, 0, rd, OP_IMM32) }
+
+pub fn lwu(rd: i32, imm: i32, base: i32) i32 { return encI(imm, base, 6, rd, OP_LOAD) }
+pub fn ld(rd: i32, imm: i32, base: i32) i32 { return encI(imm, base, 3, rd, OP_LOAD) }
+pub fn sd(rs: i32, imm: i32, base: i32) i32 { return encS(imm, rs, base, 3, OP_STORE) }
+
+// Zba：rd = 零扩展(a 的低 32 位) + b。线性内存的有效地址 = 基址 + 零扩展的 Wasm 地址，一条指令
+pub fn addUw(rd: i32, a: i32, b: i32) i32 { return encR(0x04, b, a, 0, rd, OP_REG32) }
+
+// Zbb：32 位的前导零、尾随零、置位数，符号扩展，循环移位
+pub fn clzw(rd: i32, rs: i32) i32 { return encI(0x600, rs, 1, rd, OP_IMM32) }
+pub fn ctzw(rd: i32, rs: i32) i32 { return encI(0x601, rs, 1, rd, OP_IMM32) }
+pub fn cpopw(rd: i32, rs: i32) i32 { return encI(0x602, rs, 1, rd, OP_IMM32) }
+pub fn sextB(rd: i32, rs: i32) i32 { return encI(0x604, rs, 1, rd, OP_IMM) }
+pub fn sextH(rd: i32, rs: i32) i32 { return encI(0x605, rs, 1, rd, OP_IMM) }
+pub fn rolw(rd: i32, a: i32, b: i32) i32 { return encR(0x30, b, a, 1, rd, OP_REG32) }
+pub fn rorw(rd: i32, a: i32, b: i32) i32 { return encR(0x30, b, a, 5, rd, OP_REG32) }
+
+// F 扩展（单精度）。fadd/fsub/fmul/fdiv/fsqrt/feq/flt/fle 在上面，操作数换成浮点寄存器号即可
+pub fn fmvWX(fd: i32, rs: i32) i32 { return encR(0x78, 0, rs, 0, fd, OP_FP) }
+pub fn fmvXW(rd: i32, fs: i32) i32 { return encR(0x70, 0, fs, 0, rd, OP_FP) }
+pub fn fmin(rd: i32, a: i32, b: i32) i32 { return encR(0x14, b, a, 0, rd, OP_FP) }
+pub fn fmax(rd: i32, a: i32, b: i32) i32 { return encR(0x14, b, a, 1, rd, OP_FP) }
+pub fn fsgnj(rd: i32, a: i32, b: i32) i32 { return encR(0x10, b, a, 0, rd, OP_FP) }
+pub fn fsgnjx(rd: i32, a: i32, b: i32) i32 { return encR(0x10, b, a, 2, rd, OP_FP) }
+
+// 取整方式（rm）：0 就近偶数，1 向零，2 向下，3 向上
+pub const RM_RNE: i32 = 0
+pub const RM_RTZ: i32 = 1
+pub const RM_RDN: i32 = 2
+pub const RM_RUP: i32 = 3
+
+// f32 → i32 / u32（结果符号扩展到 64 位；越界和 NaN 饱和，由调用者决定要不要陷阱）
+pub fn fcvtWS(rd: i32, fs: i32, rm: i32) i32 { return encR(0x60, 0, fs, rm, rd, OP_FP) }
+pub fn fcvtWuS(rd: i32, fs: i32, rm: i32) i32 { return encR(0x60, 1, fs, rm, rd, OP_FP) }
+// i32 / u32 → f32
+pub fn fcvtSW(fd: i32, rs: i32, rm: i32) i32 { return encR(0x68, 0, rs, rm, fd, OP_FP) }
+pub fn fcvtSWu(fd: i32, rs: i32, rm: i32) i32 { return encR(0x68, 1, rs, rm, fd, OP_FP) }
+
+// CSR 指令：csrrs rd, csr, rs 读 CSR 到 rd，并把 rs 里为 1 的位置进 CSR；csrs 是 rd = x0 的写法（开浮点单元用）；
+// csrrw 把 rs 写进 CSR，旧值给 rd
+pub fn csrrs(rd: i32, csr: i32, rs: i32) i32 { return encI(csr, rs, 2, rd, OP_SYSTEM) }
+pub fn csrrw(rd: i32, csr: i32, rs: i32) i32 { return encI(csr, rs, 1, rd, OP_SYSTEM) }
+pub fn csrs(csr: i32, rs: i32) i32 { return csrrs(ZERO, csr, rs) }
+// 浮点异常标志（NV 是第 4 位：无效操作，浮点转整数遇到 NaN 或越界时置位）
+pub const CSR_FFLAGS: i32 = 0x001
+// sext.w：i32 的结果符号扩展到 64 位
+pub fn sextW(rd: i32, rs: i32) i32 { return addiw(rd, rs, 0) }
+pub const CSR_MSTATUS: i32 = 0x300

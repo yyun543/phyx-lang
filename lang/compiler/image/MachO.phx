@@ -1,0 +1,267 @@
+/*
+ * MachO：把一个“位置无关的平坦镜像”包成 macOS 能直接运行的 Mach-O 可执行文件（带 ad-hoc 签名）。
+ *
+ *   let file = MachO.wrap(MachO.ARM64, Layout{...}, code, names)
+ *
+ * 本机实测（NOTES 的 P0.0 记录）过的最小集合：__PAGEZERO、__TEXT（r-x）、可写的数据段、LC_MAIN、LC_LOAD_DYLINKER、
+ * LC_UUID、LC_LOAD_DYLIB（libSystem）、LC_DYLD_CHAINED_FIXUPS（把 libSystem 的函数绑进数据段的指针表）、
+ * __LINKEDIT、LC_CODE_SIGNATURE；符号表、动态符号表、函数起点表都可以省。
+ *
+ * 虚拟地址布局（相对镜像基址 0x100000000，PIE 所以 dyld 会整体平移，镜像里不能有绝对地址）：
+ *   __TEXT      [0, textVm)             文件里是头 + 代码（header 字节起是代码，入口 = header），其余是零填充的空档
+ *   __STACK     [textVm, +stackVm)      只有虚拟大小的可写段（零页）：翻译器的栈和全局变量区
+ *   __DATA      [.., +dataVm)           文件里的第一页放导入指针表（链式 fixups），后面零填充：宿主页、入口参数、线性内存
+ *   __LINKEDIT  文件尾：fixups 表和签名
+ * 代码段和数据段分开是 macOS 的要求（W^X）：本机实测 __TEXT 标可写，dyld 拒绝；代码往自己所在页写，进程收到 SIGBUS。
+ * 页大小 16 KiB（arm64 的 macOS）；x86_64 的 macOS 页大小是 4 KiB，也能装 16 KiB 对齐的段。
+ */
+use Bytes = std/Bytes
+use CodeSign = image/CodeSign
+use Sha256 = std/Sha256
+use Text = std/Text
+
+pub const ARM64: i32 = 0x0100000c
+pub const X86_64: i32 = 0x01000007
+// cpusubtype：arm64 的 ALL 是 0，x86_64 的 ALL 是 3
+const SUBTYPE_X86_64_ALL: i32 = 3
+
+const PAGE: i32 = 16384
+// 加载命令个数：PAGEZERO、TEXT、STACK、DATA、LINKEDIT、FIXUPS、DYLINKER、UUID、MAIN、DYLIB、CODE_SIGNATURE
+const N_CMDS: i32 = 11
+const MH_MAGIC_64: i32 = 0xfeedfacf
+const MH_EXECUTE: i32 = 2
+// NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
+const MH_FLAGS: i32 = 0x200085
+const LC_SEGMENT_64: i32 = 0x19
+const LC_LOAD_DYLINKER: i32 = 0xe
+const LC_LOAD_DYLIB: i32 = 0xc
+const LC_UUID: i32 = 0x1b
+const LC_CODE_SIGNATURE: i32 = 0x1d
+const LC_MAIN: i32 = 0x80000028
+const LC_DYLD_CHAINED_FIXUPS: i32 = 0x80000034
+const PROT_R: i32 = 1
+const PROT_RW: i32 = 3
+const PROT_RX: i32 = 5
+// 指针表的 section：S_NON_LAZY_SYMBOL_POINTERS
+const S_NON_LAZY_POINTERS: i32 = 6
+const S_ATTR_REGULAR_CODE: i32 = 0x80000400
+// 链式 fixups 的指针格式 DYLD_CHAINED_PTR_64_OFFSET
+const PTR_FORMAT: i32 = 6
+
+// 布局：全部是相对镜像基址的字节数，调用者（a64/Abi 和 cli/Exec）给出
+pub struct Layout {
+  // 文件开头留给头和加载命令的字节数；代码从这里起，也是入口的文件偏移
+  header: i32,
+  // __TEXT 的虚拟大小（header + 代码区）
+  textVm: i32,
+  // __STACK 的虚拟大小
+  stackVm: i32,
+  // __DATA 的虚拟大小
+  dataVm: i32,
+  // 指针表在 __DATA 里的偏移
+  gotOff: i32,
+}
+
+fn roundPage(n: i32) i32 {
+  return (n + PAGE - 1) & -PAGE
+}
+
+fn name16(mut out: [*]u8, s: []u8) {
+  for i in 0..16 {
+    if i < len(s) { vec.push(mut out, s[i]) } else { vec.push(mut out, 0) }
+  }
+}
+
+// 相对镜像基址的虚拟地址：基址是 0x100000000，所以高 32 位恒为 1
+fn vmaddr(mut out: [*]u8, rel: i32) {
+  Bytes.put64x(mut out, rel, 1)
+}
+
+fn size64(mut out: [*]u8, n: i32) {
+  Bytes.put64x(mut out, n, 0)
+}
+
+fn segment(mut cmds: [*]u8, name: []u8, rel: i32, vmsize: i32, fileoff: i32, filesize: i32, prot: i32, nsects: i32) {
+  Bytes.put32(mut cmds, LC_SEGMENT_64)
+  Bytes.put32(mut cmds, 72 + 80 * nsects)
+  name16(mut cmds, name)
+  vmaddr(mut cmds, rel)
+  size64(mut cmds, vmsize)
+  size64(mut cmds, fileoff)
+  size64(mut cmds, filesize)
+  Bytes.put32(mut cmds, prot)
+  Bytes.put32(mut cmds, prot)
+  Bytes.put32(mut cmds, nsects)
+  Bytes.put32(mut cmds, 0)
+}
+
+// __PAGEZERO：地址 0 起 4 GiB 不可访问，所以镜像基址是 0x100000000
+fn pageZero(mut cmds: [*]u8) {
+  Bytes.put32(mut cmds, LC_SEGMENT_64)
+  Bytes.put32(mut cmds, 72)
+  name16(mut cmds, "__PAGEZERO")
+  Bytes.put64x(mut cmds, 0, 0)
+  Bytes.put64x(mut cmds, 0, 1)
+  Bytes.put64(mut cmds, 0)
+  Bytes.put64(mut cmds, 0)
+  for i in 0..4 { Bytes.put32(mut cmds, 0) }
+}
+
+fn section(mut cmds: [*]u8, sect: []u8, seg: []u8, rel: i32, size: i32, off: i32, align: i32, flags: i32) {
+  name16(mut cmds, sect)
+  name16(mut cmds, seg)
+  vmaddr(mut cmds, rel)
+  size64(mut cmds, size)
+  Bytes.put32(mut cmds, off)
+  Bytes.put32(mut cmds, align)
+  Bytes.put32(mut cmds, 0)
+  Bytes.put32(mut cmds, 0)
+  Bytes.put32(mut cmds, flags)
+  Bytes.put32(mut cmds, 0)
+  Bytes.put32(mut cmds, 0)
+  Bytes.put32(mut cmds, 0)
+}
+
+// 字符串命令（dylinker、dylib）：定长部分之后放 NUL 结尾的路径，补零到 8 的整数倍
+fn pathCmd(mut cmds: [*]u8, cmd: i32, fixed: i32, path: []u8) {
+  var n = fixed + len(path) + 1
+  n = (n + 7) & -8
+  Bytes.put32(mut cmds, cmd)
+  Bytes.put32(mut cmds, n)
+  Bytes.put32(mut cmds, fixed)
+  if cmd == LC_LOAD_DYLIB {
+    // 时间戳、当前版本、兼容版本
+    Bytes.put32(mut cmds, 2)
+    Bytes.put32(mut cmds, 0x054c0000)
+    Bytes.put32(mut cmds, 0x00010000)
+  }
+  for c in path { vec.push(mut cmds, c) }
+  for i in fixed + len(path)..n { vec.push(mut cmds, 0) }
+}
+
+// 链式 fixups 表：只有数据段（第 dataIndex 个段）有链，链上每一项绑定 libSystem 的一个函数
+fn fixups(names: []u8, nseg: i32, dataIndex: i32, dataRel: i32, gotOff: i32, fixPage: i32) [*]u8 {
+  let list = Text.split(names, 10)
+  var syms: [*]u8 = []
+  vec.push(mut syms, 0)
+  var imports: [*]u8 = []
+  for q in 0..len(list) {
+    // 导入项：库序号 1（libSystem）| 符号名偏移 << 9
+    Bytes.put32(mut imports, 1 | (len(syms) << 9))
+    for c in list[q] { vec.push(mut syms, c) }
+    vec.push(mut syms, 0)
+  }
+  var starts: [*]u8 = []
+  Bytes.put32(mut starts, nseg)
+  for s in 0..nseg {
+    if s == dataIndex { Bytes.put32(mut starts, 4 + 4 * nseg) } else { Bytes.put32(mut starts, 0) }
+  }
+  // seg_starts_in_segment：大小、页大小、指针格式、段在镜像里的偏移、最大有效指针、页数、第 0 页第一项的页内偏移
+  Bytes.put32(mut starts, 24)
+  Bytes.put16(mut starts, fixPage)
+  Bytes.put16(mut starts, PTR_FORMAT)
+  Bytes.put64(mut starts, dataRel)
+  Bytes.put32(mut starts, 0)
+  Bytes.put16(mut starts, 1)
+  Bytes.put16(mut starts, gotOff)
+  while len(starts) % 4 != 0 { vec.push(mut starts, 0) }
+  let importsOff = 32 + len(starts)
+  let symsOff = importsOff + len(imports)
+  var out: [*]u8 = []
+  // 头：版本、starts 偏移、imports 偏移、symbols 偏移、导入个数、导入格式 1、符号格式 0
+  Bytes.put32(mut out, 0)
+  Bytes.put32(mut out, 32)
+  Bytes.put32(mut out, importsOff)
+  Bytes.put32(mut out, symsOff)
+  Bytes.put32(mut out, len(list))
+  Bytes.put32(mut out, 1)
+  Bytes.put32(mut out, 0)
+  while len(out) < 32 { vec.push(mut out, 0) }
+  for c in starts { vec.push(mut out, c) }
+  for c in imports { vec.push(mut out, c) }
+  for c in syms { vec.push(mut out, c) }
+  while len(out) % 8 != 0 { vec.push(mut out, 0) }
+  return out
+}
+
+// 数据段第一页：指针表，每项是一个“绑定”的链式指针：bit 63 = 1，bit 51..62 = 到下一项的 4 字节步数，低 24 位 = 导入序号
+fn gotPage(n: i32, gotOff: i32) [*]u8 {
+  var page: [*]u8 = []
+  for i in 0..gotOff { vec.push(mut page, 0) }
+  for k in 0..n {
+    var next = 2
+    if k == n - 1 { next = 0 }
+    Bytes.put32(mut page, k)
+    Bytes.put32(mut page, 0x80000000 | (next << 19))
+  }
+  while len(page) < PAGE { vec.push(mut page, 0) }
+  return page
+}
+
+pub fn wrap(cpu: i32, l: Layout, code: []u8, names: []u8) [*]u8 {
+  let list = Text.split(names, 10)
+  let nimp = len(list)
+  let textFile = roundPage(l.header + len(code))
+  let dataRel = l.textVm + l.stackVm
+  let linkRel = dataRel + l.dataVm
+  let linkOff = textFile + PAGE
+  // dyld 按处理器的虚拟内存页大小解释链：x86-64 是 4 KiB，arm64 是 16 KiB
+  var fixPage = PAGE
+  if cpu == X86_64 { fixPage = 4096 }
+  let fx = fixups(names, 5, 3, dataRel, l.gotOff, fixPage)
+  let limit = linkOff + len(fx)
+  // x86_64 不强制签名，但本机实测没有签名的文件在 Rosetta 下会挂起；所以两种处理器都签，只是标志不同（见 CodeSign）
+  var flags = CodeSign.FLAGS_ARM64
+  if cpu == X86_64 { flags = CodeSign.FLAGS_ADHOC }
+  let sigLen = CodeSign.size(limit)
+  // UUID：代码的 SHA-256 前 16 字节，同样的输入得到同样的文件
+  let uuid = Sha256.hash(code, 0, len(code))
+  var cmds: [*]u8 = []
+  pageZero(mut cmds)
+  segment(mut cmds, "__TEXT", 0, l.textVm, 0, textFile, PROT_RX, 1)
+  section(mut cmds, "__text", "__TEXT", l.header, len(code), l.header, 2, S_ATTR_REGULAR_CODE)
+  segment(mut cmds, "__STACK", l.textVm, l.stackVm, 0, 0, PROT_RW, 0)
+  segment(mut cmds, "__DATA", dataRel, l.dataVm, textFile, PAGE, PROT_RW, 1)
+  section(mut cmds, "__got", "__DATA", dataRel + l.gotOff, 8 * nimp, textFile + l.gotOff, 3, S_NON_LAZY_POINTERS)
+  segment(mut cmds, "__LINKEDIT", linkRel, roundPage(len(fx) + sigLen), linkOff, len(fx) + sigLen, PROT_R, 0)
+  Bytes.put32(mut cmds, LC_DYLD_CHAINED_FIXUPS)
+  Bytes.put32(mut cmds, 16)
+  Bytes.put32(mut cmds, linkOff)
+  Bytes.put32(mut cmds, len(fx))
+  pathCmd(mut cmds, LC_LOAD_DYLINKER, 12, "/usr/lib/dyld")
+  Bytes.put32(mut cmds, LC_UUID)
+  Bytes.put32(mut cmds, 24)
+  for i in 0..16 { vec.push(mut cmds, uuid[i]) }
+  Bytes.put32(mut cmds, LC_MAIN)
+  Bytes.put32(mut cmds, 24)
+  Bytes.put64(mut cmds, l.header)
+  Bytes.put64(mut cmds, 0)
+  pathCmd(mut cmds, LC_LOAD_DYLIB, 24, "/usr/lib/libSystem.B.dylib")
+  Bytes.put32(mut cmds, LC_CODE_SIGNATURE)
+  Bytes.put32(mut cmds, 16)
+  Bytes.put32(mut cmds, limit)
+  Bytes.put32(mut cmds, sigLen)
+  var file: [*]u8 = []
+  Bytes.put32(mut file, MH_MAGIC_64)
+  Bytes.put32(mut file, cpu)
+  if cpu == X86_64 {
+    Bytes.put32(mut file, SUBTYPE_X86_64_ALL)
+  } else {
+    Bytes.put32(mut file, 0)
+  }
+  Bytes.put32(mut file, MH_EXECUTE)
+  Bytes.put32(mut file, N_CMDS)
+  Bytes.put32(mut file, len(cmds))
+  Bytes.put32(mut file, MH_FLAGS)
+  Bytes.put32(mut file, 0)
+  for c in cmds { vec.push(mut file, c) }
+  while len(file) < l.header { vec.push(mut file, 0) }
+  for c in code { vec.push(mut file, c) }
+  while len(file) < textFile { vec.push(mut file, 0) }
+  let page = gotPage(nimp, l.gotOff)
+  for c in page { vec.push(mut file, c) }
+  for c in fx { vec.push(mut file, c) }
+  let sig = CodeSign.sign(file, limit, textFile, flags)
+  for c in sig { vec.push(mut file, c) }
+  return file
+}

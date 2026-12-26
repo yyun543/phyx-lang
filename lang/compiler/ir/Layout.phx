@@ -1,0 +1,361 @@
+/*
+ * Layout：Phyx 值的内存布局。
+ *
+ *   标量（i32 u32 i8 u8 i16 u16 char bool f32 函数值 简单枚举）：4 字节，小端；窄整数在寄存器和 4 字节槽里总是规范化的
+ *   （有符号的符号扩展，无符号的零扩展）
+ *   [N]T：N 个元素连续存放；i8 u8 元素占 1 字节，i16 u16 占 2 字节，其余占 4 字节；总大小向上取到 4 的倍数
+ *   struct：字段按声明顺序连续存放（每个字段的大小都是 4 的倍数，所以都 4 字节对齐）
+ *   带数据的 enum：4 字节标签 + 载荷区（载荷区大小 = 各变体字段大小之和的最大值）
+ *
+ * 这里的“类型”是 Tys 里的类型号（同一个类型只有一份，类型号相等就是同一个类型）。
+ * 函数名与参考实现相同；Types 参数换成 mut t: Tys.Tys（表里拥有缓冲区，读也要写 mut）。
+ * CVal 用 Tir.cvals 的下标表示：调用者直接把整个 cvals 池传进来，值就是池里的一个编号。
+ *
+ * 有几个 参考实现 用 throw 报的错只可能在数据被写坏时出现（decode 读到越界的枚举标签、把视图存进内存、
+ * 对 vec 求零值），这里陷阱（trap）；正常编译出来的程序走不到。
+ */
+use T = ir/Tys
+use Tir = ir/Tir
+
+/// [*]T 的头部（只存在于函数的栈帧里）：+0 缓冲区地址，+4 元素个数，+8 缓冲区大小档位 k。
+pub const VEC_HEADER: i32 = 12
+
+fn align4(n: i32) i32 { return (n + 3) & -4 }
+
+fn store32(mut mem: [*]u8, addr: i32, v: i32) {
+  mem[addr] = u8(v & 0xff)
+  mem[addr + 1] = u8((v >> 8) & 0xff)
+  mem[addr + 2] = u8((v >> 16) & 0xff)
+  mem[addr + 3] = u8((v >> 24) & 0xff)
+}
+
+fn load32(mem: []u8, addr: i32) i32 {
+  return i32(mem[addr]) | (i32(mem[addr + 1]) << 8) | (i32(mem[addr + 2]) << 16) | (i32(mem[addr + 3]) << 24)
+}
+
+/// 没有任何变体带数据的枚举直接用标签表示。
+pub fn simpleEnum(mut t: T.Tys, ty: i32) bool {
+  let n = T.variantCount(mut t, ty)
+  for i in 0..n {
+    if T.variantFieldCount(mut t, ty, i) != 0 { return false }
+  }
+  return true
+}
+
+/// 在内存里按“标量”处理的类型（4 字节，一个 Wasm 值）。
+pub fn scalarLike(mut t: T.Tys, ty: i32) bool {
+  let k = T.kind(mut t, ty)
+  if k == T.K_ARRAY || k == T.K_STRUCT || k == T.K_SLICE || k == T.K_STR || k == T.K_UNIT || k == T.K_VEC {
+    return false
+  }
+  if k == T.K_ENUM { return simpleEnum(mut t, ty) }
+  return true
+}
+
+/// 这个类型的值是不是拥有某个 [*]T 的缓冲区（自己是 [*]T，或者结构体字段、数组元素、枚举某个变体的载荷里有）。
+/// 类型还没定义完时按“不拥有”处理（对应 参考实现 里 map 查不到的情形）。
+pub fn hasVec(mut t: T.Tys, ty: i32) bool {
+  let k = T.kind(mut t, ty)
+  if k == T.K_VEC { return true }
+  if k == T.K_ARRAY {
+    let e = T.elem(mut t, ty)
+    return hasVec(mut t, e)
+  }
+  if k == T.K_STRUCT {
+    if !T.isDefined(mut t, ty) { return false }
+    let n = T.fieldCount(mut t, ty)
+    for i in 0..n {
+      let f = T.fieldTy(mut t, ty, i)
+      if hasVec(mut t, f) { return true }
+    }
+    return false
+  }
+  if k == T.K_ENUM {
+    if !T.isDefined(mut t, ty) { return false }
+    let n = T.variantCount(mut t, ty)
+    for v in 0..n {
+      let m = T.variantFieldCount(mut t, ty, v)
+      for i in 0..m {
+        let f = T.variantFieldTy(mut t, ty, v, i)
+        if hasVec(mut t, f) { return true }
+      }
+    }
+    return false
+  }
+  return false
+}
+
+pub fn sizeOf(mut t: T.Tys, ty: i32) i32 {
+  let k = T.kind(mut t, ty)
+  if k == T.K_ARRAY {
+    let e = T.elem(mut t, ty)
+    let n = T.arrayLen(mut t, ty)
+    if T.isNarrow(mut t, e) { return align4(n * T.elemWidth(mut t, e)) }
+    return n * sizeOf(mut t, e)
+  }
+  if k == T.K_STRUCT {
+    let n = T.fieldCount(mut t, ty)
+    var s = 0
+    for i in 0..n {
+      let f = T.fieldTy(mut t, ty, i)
+      s += sizeOf(mut t, f)
+    }
+    return s
+  }
+  if k == T.K_ENUM {
+    if simpleEnum(mut t, ty) { return 4 }
+    let n = T.variantCount(mut t, ty)
+    var max = 0
+    for v in 0..n {
+      var s = 0
+      let m = T.variantFieldCount(mut t, ty, v)
+      for i in 0..m {
+        let f = T.variantFieldTy(mut t, ty, v, i)
+        s += sizeOf(mut t, f)
+      }
+      if s > max { max = s }
+    }
+    return 4 + max
+  }
+  if k == T.K_UNIT { return 0 }
+  if k == T.K_VEC { return VEC_HEADER }
+  if k == T.K_SLICE || k == T.K_STR {
+    trap()
+  }
+  return 4
+}
+
+/// 数组元素的字节数（窄整数是 1 或 2，其余是元素类型的大小）。
+pub fn strideOf(mut t: T.Tys, elem: i32) i32 {
+  if T.isNarrow(mut t, elem) { return T.elemWidth(mut t, elem) }
+  return sizeOf(mut t, elem)
+}
+
+/// 窄整数作为数组元素写进内存（小端）。ty 必须是窄整数。
+pub fn storeNarrow(mut mem: [*]u8, addr: i32, ty: i32, v: i32) {
+  let w = narrowWidth(ty)
+  if w == 1 {
+    mem[addr] = u8(v & 255)
+    return
+  }
+  mem[addr] = u8(v & 255)
+  mem[addr + 1] = u8((v >> 8) & 255)
+}
+
+/// 从内存读一个窄整数数组元素：有符号的符号扩展，无符号的零扩展。
+pub fn loadNarrow(mem: []u8, addr: i32, ty: i32) i32 {
+  let b0 = i32(mem[addr])
+  if ty == T.U8 { return b0 }
+  if ty == T.I8 { return (b0 << 24) >> 24 }
+  let v = b0 | (i32(mem[addr + 1]) << 8)
+  if ty == T.U16 { return v }
+  return (v << 16) >> 16
+}
+
+fn narrowWidth(ty: i32) i32 {
+  if ty == T.U8 || ty == T.I8 { return 1 }
+  return 2
+}
+
+/// 结构体（类型号必须是 struct）第 index 个字段的偏移。
+pub fn fieldOffset(mut t: T.Tys, ty: i32, index: i32) i32 {
+  var off = 0
+  for i in 0..index {
+    let f = T.fieldTy(mut t, ty, i)
+    off += sizeOf(mut t, f)
+  }
+  return off
+}
+
+/// 带数据的枚举：变体 tag 的第 i 个字段相对值起点的偏移。
+pub fn payloadOffset(mut t: T.Tys, ty: i32, tag: i32, index: i32) i32 {
+  var off = 4
+  for i in 0..index {
+    let f = T.variantFieldTy(mut t, ty, tag, i)
+    off += sizeOf(mut t, f)
+  }
+  return off
+}
+
+/// 把一个常量值写进内存（小端）。cv 是 cvals 里的下标。
+pub fn encode(mut t: T.Tys, mut mem: [*]u8, addr: i32, ty: i32, cvals: []Tir.CVal, cv: i32) {
+  if scalarLike(mut t, ty) {
+    match cvals[cv] {
+      Tir.CVal.Num(b) => { store32(mut mem, addr, b) }
+      _ => {}
+    }
+    return
+  }
+  let v = cvals[cv]
+  match v {
+    Tir.CVal.Num(b) => { return }
+    Tir.CVal.List(start, n) => {
+      let k = T.kind(mut t, ty)
+      if k == T.K_ARRAY {
+        let elem = T.elem(mut t, ty)
+        let stride = strideOf(mut t, elem)
+        let len0 = T.arrayLen(mut t, ty)
+        for i in 0..len0 {
+          if T.isNarrow(mut t, elem) {
+            let x = numAt(cvals, start + i)
+            storeNarrow(mut mem, addr + i * stride, elem, x)
+          } else {
+            encode(mut t, mut mem, addr + i * stride, elem, cvals, start + i)
+          }
+        }
+        if T.isNarrow(mut t, elem) {
+          let size = sizeOf(mut t, ty)
+          for i in len0 * stride..size { mem[addr + i] = 0 }
+        }
+      } else if k == T.K_STRUCT {
+        let cnt = T.fieldCount(mut t, ty)
+        var off = 0
+        for i in 0..cnt {
+          let f = T.fieldTy(mut t, ty, i)
+          encode(mut t, mut mem, addr + off, f, cvals, start + i)
+          off += sizeOf(mut t, f)
+        }
+      } else if k == T.K_ENUM {
+        let tag = numAt(cvals, start)
+        store32(mut mem, addr, tag)
+        let cnt = T.variantFieldCount(mut t, ty, tag)
+        var off = 4
+        for i in 0..cnt {
+          let f = T.variantFieldTy(mut t, ty, tag, i)
+          encode(mut t, mut mem, addr + off, f, cvals, start + 1 + i)
+          off += sizeOf(mut t, f)
+        }
+        let size = sizeOf(mut t, ty)
+        while off < size {
+          store32(mut mem, addr + off, 0)
+          off += 4
+        }
+      }
+    }
+  }
+}
+
+fn numAt(cvals: []Tir.CVal, i: i32) i32 {
+  match cvals[i] {
+    Tir.CVal.Num(b) => { return b }
+    _ => { return 0 }
+  }
+}
+
+/// 从内存读出一个值，返回新放进 cvals 的编号。
+pub fn decode(mut t: T.Tys, mem: []u8, addr: i32, ty: i32, mut cvals: [*]Tir.CVal) i32 {
+  if scalarLike(mut t, ty) {
+    let v = load32(mem, addr)
+    vec.push(mut cvals, Tir.CVal.Num(v))
+    return len(cvals) - 1
+  }
+  let k = T.kind(mut t, ty)
+  if k == T.K_ARRAY {
+    let elem = T.elem(mut t, ty)
+    let stride = strideOf(mut t, elem)
+    let n = T.arrayLen(mut t, ty)
+    var ids: [*]i32 = []
+    for i in 0..n {
+      if T.isNarrow(mut t, elem) {
+        let v = loadNarrow(mem, addr + i * stride, elem)
+        vec.push(mut cvals, Tir.CVal.Num(v))
+        vec.push(mut ids, len(cvals) - 1)
+      } else {
+        let x = decode(mut t, mem, addr + i * stride, elem, mut cvals)
+        vec.push(mut ids, x)
+      }
+    }
+    return closeList(mut cvals, ids)
+  }
+  if k == T.K_STRUCT {
+    let n = T.fieldCount(mut t, ty)
+    var ids: [*]i32 = []
+    var off = 0
+    for i in 0..n {
+      let f = T.fieldTy(mut t, ty, i)
+      let x = decode(mut t, mem, addr + off, f, mut cvals)
+      vec.push(mut ids, x)
+      off += sizeOf(mut t, f)
+    }
+    return closeList(mut cvals, ids)
+  }
+  if k == T.K_ENUM {
+    let tag = load32(mem, addr)
+    if tag < 0 || tag >= T.variantCount(mut t, ty) { trap() }
+    let n = T.variantFieldCount(mut t, ty, tag)
+    vec.push(mut cvals, Tir.CVal.Num(tag))
+    var ids: [*]i32 = []
+    vec.push(mut ids, len(cvals) - 1)
+    var off = 4
+    for i in 0..n {
+      let f = T.variantFieldTy(mut t, ty, tag, i)
+      let x = decode(mut t, mem, addr + off, f, mut cvals)
+      vec.push(mut ids, x)
+      off += sizeOf(mut t, f)
+    }
+    return closeList(mut cvals, ids)
+  }
+  trap()
+  return -1
+}
+
+/// 把 ids 里的值复制成池里连续的一段，再放一个 List 指向它。Tir 的 List 要求 n 个子节点紧接着，
+/// 而递归 decode 是子节点先入池、父节点后入池（不连续），所以复制一份排好。
+/// 子节点自己是 List 时，它的 start 指向它自己那段连续的块，复制过来仍然有效。
+fn closeList(mut cvals: [*]Tir.CVal, ids: []i32) i32 {
+  let start = len(cvals)
+  for i in 0..len(ids) {
+    match cvals[ids[i]] {
+      Tir.CVal.Num(b) => { vec.push(mut cvals, Tir.CVal.Num(b)) }
+      Tir.CVal.List(s, n) => { vec.push(mut cvals, Tir.CVal.List(s, n)) }
+    }
+  }
+  vec.push(mut cvals, Tir.CVal.List(start, len(ids)))
+  return len(cvals) - 1
+}
+
+/// 一个类型的零值，返回新放进 cvals 的编号。
+pub fn zeroOf(mut t: T.Tys, mut cvals: [*]Tir.CVal, ty: i32) i32 {
+  if scalarLike(mut t, ty) {
+    vec.push(mut cvals, Tir.CVal.Num(0))
+    return len(cvals) - 1
+  }
+  let k = T.kind(mut t, ty)
+  if k == T.K_VEC {
+    vec.push(mut cvals, Tir.CVal.List(len(cvals), 0))
+    return len(cvals) - 1
+  }
+  if k == T.K_ARRAY {
+    let elem = T.elem(mut t, ty)
+    let n = T.arrayLen(mut t, ty)
+    let start = len(cvals)
+    for i in 0..n {
+      let x = zeroOf(mut t, mut cvals, elem)
+    }
+    vec.push(mut cvals, Tir.CVal.List(start, n))
+    return len(cvals) - 1
+  }
+  if k == T.K_STRUCT {
+    let n = T.fieldCount(mut t, ty)
+    let start = len(cvals)
+    for i in 0..n {
+      let f = T.fieldTy(mut t, ty, i)
+      let x = zeroOf(mut t, mut cvals, f)
+    }
+    vec.push(mut cvals, Tir.CVal.List(start, n))
+    return len(cvals) - 1
+  }
+  if k == T.K_ENUM {
+    let n = T.variantFieldCount(mut t, ty, 0)
+    let start = len(cvals)
+    vec.push(mut cvals, Tir.CVal.Num(0))
+    for i in 0..n {
+      let f = T.variantFieldTy(mut t, ty, 0, i)
+      let x = zeroOf(mut t, mut cvals, f)
+    }
+    vec.push(mut cvals, Tir.CVal.List(start, n + 1))
+    return len(cvals) - 1
+  }
+  trap()
+  return -1
+}

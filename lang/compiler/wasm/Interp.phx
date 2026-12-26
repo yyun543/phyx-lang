@@ -1,0 +1,707 @@
+/*
+ * Interp：Wasm 子集的解释器。
+ *
+ * 只读 wasm/Decode 解出来的 Wasm.Module（函数体是字序列，见 wasm/Model.phx）。值栈放 i32，f32 存位模式，
+ * 所以 reinterpret、load/store、abs/neg/copysign 逐位精确；算术结果是 NaN 时一律给规范 NaN 0x7fc00000，
+ * 与参考实现、软件浮点、Zfinx 仿真一致，几种实现可以逐位比较。
+ *
+ * 用法（驱动方是调用者，解释器不回调宿主，因为 Phyx 没有闭包）：
+ *
+ *   var it = Interp.new()
+ *   let t = Interp.init(mut m, mut it, 0, 0)        // 0 = 成功；否则是启动时的陷阱种类（数据段越界）
+ *   Interp.pushArg(mut it, 5)                        // 参数先压进值栈
+ *   var st = Interp.begin(mut m, mut it, f)          // f 是函数下标（含导入）
+ *   while st == Interp.HOST {                        // 程序调用了导入函数 it.hostFunc
+ *     ...读 it.vals[it.sp - n ..]，Interp.hostReturn(mut it, n, hasResult, value)
+ *     st = Interp.resume(mut m, mut it)
+ *   }
+ *   // st == Interp.DONE：结果在 it.vals[it.sp - 1]；st == Interp.TRAPPED：陷阱种类在 it.trapKind
+ *
+ * 与参考实现相同的计数：it.steps 数执行过的指令条数（block、loop、if 各算一条；else 和 end 不算；函数体走到末尾
+ * 的隐含 return 算一条）。调用深度到 maxDepth（默认 10000）陷阱 call stack exhausted。
+ *
+ * 控制流不预编译：块的入口在运行时压一条控制项（跳转目标、带几个值、进入时的栈高、是不是 loop），br 按深度找项。
+ * init 只做一次预扫描：每个块起点对应的 end 位置和 else 位置。验证（wasm/Validate）保证了结构合法。
+ * 可观测性：陷阱停下时帧栈原样保留，Interp.frames 给出最里层在前的（函数, 指令位置）；陷阱种类有名字 trapName。
+ */
+use Wasm = wasm/Model
+use Strs = base/Strs
+use Trap = wasm/Trap
+use Code = wasm/Code
+
+pub const DONE: i32 = 0
+pub const TRAPPED: i32 = 1
+pub const HOST: i32 = 2
+
+const PAGE: i32 = 65536
+// 每个函数体后面补的一个哨兵字：走到它就是隐含的 return
+const RET: i32 = 0x10000
+
+pub struct Inst {
+  code: [*]i32,
+  jt: [*]i32,
+  fstart: [*]i32,
+  fend: [*]i32,
+  mem: [*]u8,
+  globals: [*]i32,
+  vals: [*]i32,
+  sp: i32,
+  ls: [*]i32,
+  lsp: i32,
+  frames: [*]i32,
+  nf: i32,
+  cs: [*]i32,
+  csp: i32,
+  f: i32,
+  pc: i32,
+  lb: i32,
+  sb: i32,
+  cb: i32,
+  active: bool,
+  depth: i32,
+  maxDepth: i32,
+  maxPages: i32,
+  trapKind: i32,
+  hostFunc: i32,
+  steps: u32,
+  stepsHi: i32,
+  at: i32,
+}
+
+pub fn new() Inst {
+  return Inst{
+    code: [], jt: [], fstart: [], fend: [], mem: [], globals: [],
+    vals: [], sp: 0, ls: [], lsp: 0, frames: [], nf: 0, cs: [], csp: 0,
+    f: 0, pc: 0, lb: 0, sb: 0, cb: 0, active: false,
+    depth: 0, maxDepth: 10000, maxPages: PAGE,
+    trapKind: 0, hostFunc: -1, steps: 0, stepsHi: 0, at: 0,
+  }
+}
+
+// ---------------------------------------------------------------- 值栈
+
+fn pushV(mut it: Inst, x: i32) {
+  if it.sp == len(it.vals) { vec.push(mut it.vals, 0) }
+  it.vals[it.sp] = x
+  it.sp += 1
+}
+
+fn popV(mut it: Inst) i32 {
+  it.sp -= 1
+  return it.vals[it.sp]
+}
+
+pub fn pushArg(mut it: Inst, x: i32) {
+  pushV(mut it, x)
+}
+
+// 宿主函数返回：弹出 n 个参数，有结果就压入结果
+pub fn hostReturn(mut it: Inst, n: i32, hasResult: bool, value: i32) {
+  it.sp -= n
+  if hasResult { pushV(mut it, value) }
+}
+
+fn raise(mut it: Inst, kind: i32) {
+  if it.trapKind == 0 { it.trapKind = kind }
+}
+
+// ---------------------------------------------------------------- 数值运算
+
+fn fo(x: i32) f32 {
+  return f32.from_bits(u32(x))
+}
+
+// f32 → 位模式；NaN 一律规范成 0x7fc00000
+fn bo(x: f32) i32 {
+  if x != x { return 0x7fc00000 }
+  return i32(f32.bits(x))
+}
+
+fn b2i(c: bool) i32 {
+  if c { return 1 }
+  return 0
+}
+
+fn cmpI(op: i32, a: i32, b: i32) i32 {
+  if op == 0x46 { return b2i(a == b) }
+  if op == 0x47 { return b2i(a != b) }
+  if op == 0x48 { return b2i(a < b) }
+  if op == 0x49 { return b2i(u32(a) < u32(b)) }
+  if op == 0x4a { return b2i(a > b) }
+  if op == 0x4b { return b2i(u32(a) > u32(b)) }
+  if op == 0x4c { return b2i(a <= b) }
+  if op == 0x4d { return b2i(u32(a) <= u32(b)) }
+  if op == 0x4e { return b2i(a >= b) }
+  return b2i(u32(a) >= u32(b))
+}
+
+fn cmpF(op: i32, a: i32, b: i32) i32 {
+  let x = fo(a)
+  let y = fo(b)
+  if op == 0x5b { return b2i(x == y) }
+  if op == 0x5c { return b2i(x != y) }
+  if op == 0x5d { return b2i(x < y) }
+  if op == 0x5e { return b2i(x > y) }
+  if op == 0x5f { return b2i(x <= y) }
+  return b2i(x >= y)
+}
+
+fn intOp(mut it: Inst, op: i32, a: i32, b: i32) i32 {
+  if op == 0x6a { return a + b }
+  if op == 0x6b { return a - b }
+  if op == 0x6c { return a * b }
+  if op == 0x71 { return a & b }
+  if op == 0x72 { return a | b }
+  if op == 0x73 { return a ^ b }
+  if op == 0x74 { return a << (b & 31) }
+  if op == 0x75 { return a >> (b & 31) }
+  if op == 0x76 { return i32(u32(a) >> u32(b & 31)) }
+  if op == 0x67 { return i32(u32.clz(u32(a))) }
+  if op == 0x68 { return i32(u32.ctz(u32(a))) }
+  if op == 0x69 { return i32(u32.popcnt(u32(a))) }
+  if op == 0x77 { return i32(u32.rotl(u32(a), u32(b))) }
+  if op == 0x78 { return i32(u32.rotr(u32(a), u32(b))) }
+  if b == 0 {
+    raise(mut it, Trap.DIV_ZERO)
+    return 0
+  }
+  if op == 0x6d {
+    if a == -2147483647 - 1 && b == -1 {
+      raise(mut it, Trap.OVERFLOW)
+      return 0
+    }
+    return a / b
+  }
+  if op == 0x6e { return i32(u32(a) / u32(b)) }
+  if op == 0x6f {
+    if b == -1 { return 0 }
+    return a % b
+  }
+  return i32(u32(a) % u32(b))
+}
+
+fn fltOp(op: i32, a: i32, b: i32) i32 {
+  if op == 0x8b { return a & 0x7fffffff }
+  if op == 0x8c { return a ^ (1 << 31) }
+  if op == 0x98 { return (a & 0x7fffffff) | (b & (1 << 31)) }
+  let x = fo(a)
+  let y = fo(b)
+  if op == 0x8d { return bo(f32.ceil(x)) }
+  if op == 0x8e { return bo(f32.floor(x)) }
+  if op == 0x8f { return bo(f32.trunc(x)) }
+  if op == 0x90 { return bo(f32.nearest(x)) }
+  if op == 0x91 { return bo(f32.sqrt(x)) }
+  if op == 0x92 { return bo(x + y) }
+  if op == 0x93 { return bo(x - y) }
+  if op == 0x94 { return bo(x * y) }
+  if op == 0x95 { return bo(x / y) }
+  if op == 0x96 { return bo(f32.min(x, y)) }
+  return bo(f32.max(x, y))
+}
+
+fn truncS(mut it: Inst, a: i32) i32 {
+  let x = fo(a)
+  if x != x {
+    raise(mut it, Trap.CONVERSION)
+    return 0
+  }
+  let t = f32.trunc(x)
+  if t < -2147483648.0 || t >= 2147483648.0 {
+    raise(mut it, Trap.OVERFLOW)
+    return 0
+  }
+  return i32(t)
+}
+
+fn truncU(mut it: Inst, a: i32) i32 {
+  let x = fo(a)
+  if x != x {
+    raise(mut it, Trap.CONVERSION)
+    return 0
+  }
+  let t = f32.trunc(x)
+  if t < 0.0 || t >= 4294967296.0 {
+    raise(mut it, Trap.OVERFLOW)
+    return 0
+  }
+  return i32(u32(t))
+}
+
+fn convOp(mut it: Inst, op: i32, a: i32) i32 {
+  if op == 0xa8 { return truncS(mut it, a) }
+  if op == 0xa9 { return truncU(mut it, a) }
+  if op == 0xb2 { return bo(f32(a)) }
+  if op == 0xb3 { return bo(f32(u32(a))) }
+  if op == 0xbc || op == 0xbe { return a }
+  if op == 0xc0 { return (a << 24) >> 24 }
+  if op == 0xc1 { return (a << 16) >> 16 }
+  if op == 0xfc00 { return i32(fo(a)) }
+  return i32(u32(fo(a)))
+}
+
+// 一元运算：eqz、clz/ctz/popcnt、f32 一元、转换、扩展
+fn isUnary(op: i32) bool {
+  return op == 0x45 || (op >= 0x67 && op <= 0x69) || (op >= 0x8b && op <= 0x91) || op >= 0xa8
+}
+
+fn numeric(mut it: Inst, op: i32, a: i32, b: i32) i32 {
+  if op == 0x45 { return b2i(a == 0) }
+  if op <= 0x4f { return cmpI(op, a, b) }
+  if op >= 0x5b && op <= 0x60 { return cmpF(op, a, b) }
+  if op >= 0x67 && op <= 0x78 { return intOp(mut it, op, a, b) }
+  if op >= 0x8b && op <= 0x98 { return fltOp(op, a, b) }
+  return convOp(mut it, op, a)
+}
+
+// 一次运算的结果；陷阱种类记在 it.trapKind（参考解释器 ref/ 借这个函数做数值运算，和 Wasm 解释器逐位相同）
+pub fn evalOp(mut it: Inst, op: i32, a: i32, b: i32) i32 {
+  return numeric(mut it, op, a, b)
+}
+
+// 测试用：一次运算的结果；陷阱时返回 0，陷阱种类放进 trapOut
+pub struct NumOut { value: i32, trapKind: i32 }
+
+pub fn numericOp(op: i32, a: i32, b: i32) NumOut {
+  var it = new()
+  let v = numeric(mut it, op, a, b)
+  return NumOut{value: v, trapKind: it.trapKind}
+}
+
+// ---------------------------------------------------------------- 内存
+
+// 有效地址；越界返回 -1 并记陷阱。size 是访问的字节数
+fn ea(mut it: Inst, addr: i32, offset: i32, size: i32) i32 {
+  let n = u32(len(it.mem))
+  let sz = u32(size)
+  if sz > n {
+    raise(mut it, Trap.OOB)
+    return -1
+  }
+  let a = u32(addr)
+  let off = u32(offset)
+  if off > n - sz {
+    raise(mut it, Trap.OOB)
+    return -1
+  }
+  if a > n - sz - off {
+    raise(mut it, Trap.OOB)
+    return -1
+  }
+  return i32(a + off)
+}
+
+fn byteAt(mut it: Inst, at: i32) i32 {
+  return i32(it.mem[at])
+}
+
+fn load(mut it: Inst, op: i32, at: i32) i32 {
+  if op == 0x2c { return (byteAt(mut it, at) << 24) >> 24 }
+  if op == 0x2d { return byteAt(mut it, at) }
+  if op == 0x2e { return ((byteAt(mut it, at) | (byteAt(mut it, at + 1) << 8)) << 16) >> 16 }
+  if op == 0x2f { return byteAt(mut it, at) | (byteAt(mut it, at + 1) << 8) }
+  return byteAt(mut it, at) | (byteAt(mut it, at + 1) << 8) | (byteAt(mut it, at + 2) << 16) | (byteAt(mut it, at + 3) << 24)
+}
+
+fn store(mut it: Inst, op: i32, at: i32, x: i32) {
+  it.mem[at] = u8(x & 0xff)
+  if op == 0x3a { return }
+  it.mem[at + 1] = u8((x >> 8) & 0xff)
+  if op == 0x3b { return }
+  it.mem[at + 2] = u8((x >> 16) & 0xff)
+  it.mem[at + 3] = u8((x >> 24) & 0xff)
+}
+
+// memory.grow：成功返回旧页数，失败返回 -1
+fn grow(mut it: Inst, n: i32) i32 {
+  let old = len(it.mem) / PAGE
+  let room = it.maxPages - old
+  if room < 0 || u32(n) > u32(room) { return -1 }
+  var k = u32(n) * u32(PAGE)
+  while k > 0 {
+    vec.push(mut it.mem, 0)
+    k -= 1
+  }
+  return old
+}
+
+// ---------------------------------------------------------------- 函数类型和调用
+
+fn typeOf(mut m: Wasm.Module, f: i32) i32 {
+  let nImp = len(m.imports)
+  if f < nImp { return m.imports[f].ty }
+  return m.funcs[f - nImp].ty
+}
+
+fn sameType(mut m: Wasm.Module, a: i32, b: i32) bool {
+  if a == b { return true }
+  if len(m.types[a].params) != len(m.types[b].params) { return false }
+  if len(m.types[a].results) != len(m.types[b].results) { return false }
+  for i in 0..len(m.types[a].params) {
+    if m.types[a].params[i] != m.types[b].params[i] { return false }
+  }
+  for i in 0..len(m.types[a].results) {
+    if m.types[a].results[i] != m.types[b].results[i] { return false }
+  }
+  return true
+}
+
+// 控制项：每项四个字 [跳转目标, 带几个值, 进入时的栈高, 是不是 loop]
+fn pushCtrl(mut it: Inst, target: i32, arity: i32, height: i32, isLoop: i32) {
+  let at = it.csp * 4
+  if at + 4 > len(it.cs) {
+    vec.push(mut it.cs, 0)
+    vec.push(mut it.cs, 0)
+    vec.push(mut it.cs, 0)
+    vec.push(mut it.cs, 0)
+  }
+  it.cs[at] = target
+  it.cs[at + 1] = arity
+  it.cs[at + 2] = height
+  it.cs[at + 3] = isLoop
+  it.csp += 1
+}
+
+// 进入定义的函数 f（f 是定义函数的序号，不含导入）。参数已在值栈顶。栈太深返回 false 并记陷阱。
+fn enter(mut m: Wasm.Module, mut it: Inst, fi: i32) bool {
+  if it.depth >= it.maxDepth {
+    raise(mut it, Trap.STACK)
+    return false
+  }
+  if it.active {
+    let at = it.nf * 5
+    if at + 5 > len(it.frames) {
+      for k in 0..5 { vec.push(mut it.frames, 0) }
+    }
+    it.frames[at] = it.f
+    it.frames[at + 1] = it.pc
+    it.frames[at + 2] = it.lb
+    it.frames[at + 3] = it.sb
+    it.frames[at + 4] = it.cb
+    it.nf += 1
+  }
+  let ty = m.funcs[fi].ty
+  let np = len(m.types[ty].params)
+  let nl = len(m.funcs[fi].locals)
+  it.f = fi
+  it.pc = it.fstart[fi]
+  it.sb = it.sp - np
+  it.lb = it.lsp
+  it.cb = it.csp
+  while it.lsp + np + nl > len(it.ls) { vec.push(mut it.ls, 0) }
+  for i in 0..np { it.ls[it.lb + i] = it.vals[it.sb + i] }
+  for i in 0..nl { it.ls[it.lb + np + i] = 0 }
+  it.lsp = it.lb + np + nl
+  it.sp = it.sb
+  pushCtrl(mut it, it.fend[fi], len(m.types[ty].results), it.sb, 0)
+  it.active = true
+  it.depth += 1
+  return true
+}
+
+// 从当前函数返回。返回 DONE（最外层返回了）或 -1（继续执行调用者）
+fn doReturn(mut m: Wasm.Module, mut it: Inst) i32 {
+  let ty = m.funcs[it.f].ty
+  let n = len(m.types[ty].results)
+  var v = 0
+  if n == 1 { v = it.vals[it.sp - 1] }
+  it.sp = it.sb
+  if n == 1 { pushV(mut it, v) }
+  it.lsp = it.lb
+  it.csp = it.cb
+  it.depth -= 1
+  if it.nf == 0 {
+    it.active = false
+    return DONE
+  }
+  it.nf -= 1
+  let at = it.nf * 5
+  it.f = it.frames[at]
+  it.pc = it.frames[at + 1]
+  it.lb = it.frames[at + 2]
+  it.sb = it.frames[at + 3]
+  it.cb = it.frames[at + 4]
+  return -1
+}
+
+// 调用函数 f（含导入）。返回 -1 继续；HOST 要宿主处理；TRAPPED 陷阱
+fn callFunc(mut m: Wasm.Module, mut it: Inst, f: i32) i32 {
+  let nImp = len(m.imports)
+  if f < nImp {
+    if it.depth >= it.maxDepth {
+      raise(mut it, Trap.STACK)
+      return TRAPPED
+    }
+    it.hostFunc = f
+    return HOST
+  }
+  if !enter(mut m, mut it, f - nImp) { return TRAPPED }
+  return -1
+}
+
+// br：跳到深度 d 的标号，带上该标号要的值，回退到进入时的栈高
+fn branch(mut it: Inst, d: i32) {
+  let ci = it.csp - 1 - d
+  let at = ci * 4
+  let arity = it.cs[at + 1]
+  let height = it.cs[at + 2]
+  if arity == 1 {
+    let v = it.vals[it.sp - 1]
+    it.vals[height] = v
+    it.sp = height + 1
+  } else {
+    it.sp = height
+  }
+  it.pc = it.cs[at]
+  if it.cs[at + 3] == 1 {
+    it.csp = ci + 1
+  } else {
+    it.csp = ci
+  }
+}
+
+// ---------------------------------------------------------------- 执行
+
+fn blockArity(bt: i32) i32 {
+  if bt == 0x40 { return 0 }
+  return 1
+}
+
+// 从当前状态一直执行到：最外层返回（DONE）、陷阱（TRAPPED）、要宿主处理（HOST）。
+pub fn run(mut m: Wasm.Module, mut it: Inst) i32 {
+  while true {
+    it.at = it.pc
+    var op = it.code[it.pc]
+    it.pc += 1
+    if op == 0x0b {
+      it.csp -= 1
+      continue
+    }
+    if op == 0x05 {
+      it.csp -= 1
+      it.pc = it.jt[it.pc - 1] + 1
+      continue
+    }
+    it.steps += 1
+    if it.steps == 0 { it.stepsHi += 1 }
+    if op == 0x20 {
+      let x = it.ls[it.lb + it.code[it.pc]]
+      it.pc += 1
+      pushV(mut it, x)
+    } else if op == 0x21 {
+      let x = popV(mut it)
+      it.ls[it.lb + it.code[it.pc]] = x
+      it.pc += 1
+    } else if op == 0x22 {
+      it.ls[it.lb + it.code[it.pc]] = it.vals[it.sp - 1]
+      it.pc += 1
+    } else if op == 0x41 || op == 0x43 {
+      let x = it.code[it.pc]
+      it.pc += 1
+      pushV(mut it, x)
+    } else if op >= 0x45 && op != RET {
+      if op == 0xfc {
+        op = 0xfc00 | it.code[it.pc]
+        it.pc += 1
+      }
+      if isUnary(op) {
+        let a = popV(mut it)
+        let r = numeric(mut it, op, a, 0)
+        if it.trapKind != 0 { return TRAPPED }
+        pushV(mut it, r)
+      } else {
+        let b = popV(mut it)
+        let a = popV(mut it)
+        let r = numeric(mut it, op, a, b)
+        if it.trapKind != 0 { return TRAPPED }
+        pushV(mut it, r)
+      }
+    } else if op == 0x0d {
+      let d = it.code[it.pc]
+      it.pc += 1
+      let c = popV(mut it)
+      if c != 0 { branch(mut it, d) }
+    } else if op == 0x04 {
+      let at = it.pc - 1
+      let c = popV(mut it)
+      let bt = it.code[it.pc]
+      it.pc += 1
+      if c != 0 {
+        pushCtrl(mut it, it.jt[at] + 1, blockArity(bt), it.sp, 0)
+      } else if it.jt[at + 1] >= 0 {
+        pushCtrl(mut it, it.jt[at] + 1, blockArity(bt), it.sp, 0)
+        it.pc = it.jt[at + 1] + 1
+      } else {
+        it.pc = it.jt[at] + 1
+      }
+    } else if op == 0x02 {
+      let at = it.pc - 1
+      let bt = it.code[it.pc]
+      it.pc += 1
+      pushCtrl(mut it, it.jt[at] + 1, blockArity(bt), it.sp, 0)
+    } else if op == 0x03 {
+      it.pc += 1
+      pushCtrl(mut it, it.pc, 0, it.sp, 1)
+    } else if op == 0x0c {
+      let d = it.code[it.pc]
+      it.pc += 1
+      branch(mut it, d)
+    } else if op == 0x10 {
+      let f = it.code[it.pc]
+      it.pc += 1
+      let s = callFunc(mut m, mut it, f)
+      if s >= 0 { return s }
+    } else if op >= 0x28 && op <= 0x3b {
+      let offset = it.code[it.pc + 1]
+      it.pc += 2
+      if op >= 0x36 {
+        let x = popV(mut it)
+        let addr = popV(mut it)
+        let at = ea(mut it, addr, offset, Code.accessSize(op))
+        if it.trapKind != 0 { return TRAPPED }
+        store(mut it, op, at, x)
+      } else {
+        let addr = popV(mut it)
+        let at = ea(mut it, addr, offset, Code.accessSize(op))
+        if it.trapKind != 0 { return TRAPPED }
+        let x = load(mut it, op, at)
+        pushV(mut it, x)
+      }
+    } else if op == 0x23 {
+      let x = it.globals[it.code[it.pc]]
+      it.pc += 1
+      pushV(mut it, x)
+    } else if op == 0x24 {
+      let x = popV(mut it)
+      it.globals[it.code[it.pc]] = x
+      it.pc += 1
+    } else if op == RET || op == 0x0f {
+      let s = doReturn(mut m, mut it)
+      if s >= 0 { return s }
+    } else if op == 0x1a {
+      it.sp -= 1
+    } else if op == 0x1b {
+      let c = popV(mut it)
+      let b = popV(mut it)
+      if c == 0 { it.vals[it.sp - 1] = b }
+    } else if op == 0x0e {
+      let n = it.code[it.pc]
+      let i = popV(mut it)
+      var d = it.code[it.pc + 1 + n]
+      if u32(i) < u32(n) { d = it.code[it.pc + 1 + i] }
+      branch(mut it, d)
+    } else if op == 0x11 {
+      let ty = it.code[it.pc]
+      it.pc += 1
+      let i = popV(mut it)
+      if u32(i) >= u32(len(m.table)) || m.table[i] < 0 {
+        raise(mut it, Trap.UNDEF_ELEM)
+        return TRAPPED
+      }
+      let f = m.table[i]
+      if !sameType(mut m, typeOf(mut m, f), ty) {
+        raise(mut it, Trap.INDIRECT_TYPE)
+        return TRAPPED
+      }
+      let s = callFunc(mut m, mut it, f)
+      if s >= 0 { return s }
+    } else if op == 0x3f {
+      pushV(mut it, len(it.mem) / PAGE)
+    } else if op == 0x40 {
+      let n = popV(mut it)
+      let r = grow(mut it, n)
+      pushV(mut it, r)
+    } else if op == 0x00 {
+      raise(mut it, Trap.UNREACHABLE)
+      return TRAPPED
+    }
+    // 0x01 nop：什么也不做
+  }
+  return DONE
+}
+
+pub fn resume(mut m: Wasm.Module, mut it: Inst) i32 {
+  return run(mut m, mut it)
+}
+
+// 从外部调用函数 f（含导入）。参数已经用 pushArg 压进值栈。
+pub fn begin(mut m: Wasm.Module, mut it: Inst, f: i32) i32 {
+  it.trapKind = 0
+  let s = callFunc(mut m, mut it, f)
+  if s >= 0 { return s }
+  return run(mut m, mut it)
+}
+
+// ---------------------------------------------------------------- 装载
+
+// 初始化：内存、全局变量、每个函数体的跳转表。maxPages / maxDepth 为 0 取默认值。
+// 返回 0；数据段放不进内存返回陷阱种类 Trap.OOB。验证要由调用者先做。
+pub fn init(mut m: Wasm.Module, mut it: Inst, maxPages: i32, maxDepth: i32) i32 {
+  if maxDepth > 0 { it.maxDepth = maxDepth }
+  var cap = PAGE
+  if m.hasMax { cap = m.memMax }
+  if maxPages > 0 && u32(maxPages) < u32(cap) { cap = maxPages }
+  it.maxPages = cap
+  if m.hasMem {
+    var k = u32(m.memMin) * u32(PAGE)
+    while k > 0 {
+      vec.push(mut it.mem, 0)
+      k -= 1
+    }
+  }
+  for g in m.globals { vec.push(mut it.globals, g.init) }
+  for fi in 0..len(m.funcs) {
+    let base = len(it.code)
+    vec.push(mut it.fstart, base)
+    for w in m.funcs[fi].body {
+      vec.push(mut it.code, w)
+      vec.push(mut it.jt, -1)
+    }
+    vec.push(mut it.fend, len(it.code))
+    vec.push(mut it.code, RET)
+    vec.push(mut it.jt, -1)
+    // 预扫描：块起点 → end 的位置，起点+1 → else 的位置，else → end 的位置
+    var open: [*]i32 = []
+    var pos = base
+    let stop = len(it.code) - 1
+    while pos < stop {
+      let op = it.code[pos]
+      if op == 0x02 || op == 0x03 || op == 0x04 {
+        vec.push(mut open, pos)
+        it.jt[pos + 1] = -1
+      } else if op == 0x05 {
+        let s = open[len(open) - 1]
+        it.jt[s + 1] = pos
+      } else if op == 0x0b {
+        let s = vec.pop(mut open)
+        it.jt[s] = pos
+        let e = it.jt[s + 1]
+        if op == 0x0b && e >= 0 && it.code[s] == 0x04 { it.jt[e] = pos }
+      }
+      pos += 1 + Code.immWords(it.code, pos, op)
+    }
+  }
+  for k in 0..len(m.data) {
+    let off = u32(m.data[k].offset)
+    let size = u32(len(m.data[k].bytes))
+    let n = u32(len(it.mem))
+    if size > n || off > n - size { return Trap.OOB }
+    for i in 0..len(m.data[k].bytes) { it.mem[i32(off) + i] = m.data[k].bytes[i] }
+  }
+  return 0
+}
+
+// 最里层在前的（定义函数序号, 指令位置）对，位置是函数体字序列里的下标
+pub fn frames(mut it: Inst) [*]i32 {
+  var out: [*]i32 = []
+  if !it.active { return out }
+  vec.push(mut out, it.f)
+  vec.push(mut out, it.at - it.fstart[it.f])
+  var k = it.nf
+  while k > 0 {
+    k -= 1
+    let f = it.frames[k * 5]
+    vec.push(mut out, f)
+    vec.push(mut out, it.frames[k * 5 + 1] - 2 - it.fstart[f])
+  }
+  return out
+}

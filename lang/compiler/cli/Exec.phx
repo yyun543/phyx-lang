@@ -1,0 +1,498 @@
+/*
+ * Exec：在一个后端上运行一个导出函数，给 phx run / test / prof 用。
+ *
+ *   后端  phyx    参考解释器（ref/，按定义复制值，陷阱带原因）
+ *         interp  Phyx 写的 Wasm 解释器（wasm/Interp）
+ *         engine  interp 的别名（参考实现的 engine 是宿主的 Wasm 引擎；命令行工具里没有宿主引擎，名字保留是为了用法兼容）
+ *         rv32    翻译成 RV32 再在 Phyx 写的仿真器上跑（backend/ + rv32/）
+ *
+ * 程序若有导入函数（extern fn），这里提供不了：陷阱 missing host function。
+ * 结果 Outcome：trap 是种类名（空 = 没有陷阱），trapAt 是位置，value 是返回值，hasValue 为假表示函数没有返回值。
+ */
+use Text = std/Text
+use Strs = base/Strs
+use State = sema/State
+use T = ir/Tys
+use Wasm = wasm/Model
+use Decode = wasm/Decode
+use Interp = wasm/Interp
+use Lower = backend/Lower
+use Translate = backend/Translate
+use Run = rv32/Run
+use Trap = wasm/Trap
+use Cpu = rv32/Cpu
+use Symbols = observe/Symbols
+use Place = observe/Place
+use RefRun = ref/Run
+use Pipeline = driver/Pipeline
+use R = base/R
+use Source = tool/Source
+use F32Src = backend/F32Src
+use Sysimp = backend/Sysimp
+use Isa = rv32/Isa
+use CodeArea = base/CodeArea
+use Abi = rv32/Abi
+use A64 = a64/Translate
+use A64Isa = a64/Isa
+use A64Abi = a64/Abi
+use SysFns = base/SysFns
+use A64Os = a64/Os
+use Target = cli/Target
+use Env = base/Env
+use Elf = image/Elf
+use MachO = image/MachO
+use A64Mac = a64/Mac
+use Darwin = base/Darwin
+use Layout = base/Layout
+use Rv64 = rv64/Translate
+use Rv64Os = rv64/Os
+use Rv64Abi = rv64/Abi
+use X64 = x64/Translate
+use X64Os = x64/Os
+use X64Abi = x64/Abi
+
+pub const B_PHYX: i32 = 0
+pub const B_INTERP: i32 = 1
+pub const B_RV32: i32 = 2
+
+pub struct Outcome {
+  // 非空：运行不了（解码、翻译失败），内容是说明
+  err: [*]u8,
+  trap: [*]u8,
+  trapAt: [*]u8,
+  hasValue: bool,
+  value: i32,
+  steps: i32,
+}
+
+pub fn backendOf(name: []u8) i32 {
+  if Text.eq(name, "phyx") { return B_PHYX }
+  if Text.eq(name, "interp") { return B_INTERP }
+  if Text.eq(name, "engine") { return B_INTERP }
+  if Text.eq(name, "rv32") { return B_RV32 }
+  return -1
+}
+
+fn blank() Outcome {
+  return Outcome{err: [], trap: [], trapAt: [], hasValue: false, value: 0, steps: 0}
+}
+
+fn broken(msg: []u8) Outcome {
+  var o = blank()
+  o.err = vec.copy(msg)
+  return o
+}
+
+// ---------------------------------------------------------------- 参考解释器
+
+pub fn viaPhyx(mut st: State.State, name: []u8, args: []i32) Outcome {
+  let f = RefRun.find(mut st.tir, mut st.strs, name)
+  if f < 0 { return broken("no such exported function") }
+  var r = RefRun.run(mut st, f, args, 2000000000, 0)
+  var o = blank()
+  o.steps = r.steps
+  if r.trap != 0 {
+    o.trap = RefRun.trapName(r.trap)
+    o.trapAt = vec.copy(r.trapAt)
+    return o
+  }
+  o.hasValue = r.hasValue
+  o.value = r.value
+  return o
+}
+
+// ---------------------------------------------------------------- Wasm 解释器
+
+fn entryResults(mut m: Wasm.Module, f: i32) i32 {
+  var ty = 0
+  if f < len(m.imports) { ty = m.imports[f].ty } else { ty = m.funcs[f - len(m.imports)].ty }
+  return len(m.types[ty].results)
+}
+
+// 解释器停在陷阱时：栈帧换成 "函数 line N" 的位置
+fn wasmSite(mut m: Wasm.Module, mut s: Strs.Strs, mut it: Interp.Inst) [*]u8 {
+  let fr = Interp.frames(mut it)
+  var frames: [*][*]u8 = []
+  var q = 0
+  while q < len(fr) {
+    let fi = fr[q]
+    let at = fr[q + 1]
+    var t: [*]u8 = []
+    if m.funcs[fi].name >= 0 {
+      t = Strs.copy(mut s, m.funcs[fi].name)
+    } else {
+      t = vec.copy("f")
+      let k = Text.fromInt(len(m.imports) + fi)
+      Text.append(mut t, k)
+    }
+    // 行号：最后一个位置不超过 at 的记录
+    var line = 0
+    var li = 0
+    while li < len(m.funcs[fi].lines) && m.funcs[fi].lines[li] <= at {
+      line = m.funcs[fi].lines[li + 1]
+      li += 2
+    }
+    if line > 0 {
+      Text.append(mut t, " line ")
+      let n = Text.fromInt(line)
+      Text.append(mut t, n)
+    }
+    vec.push(mut frames, move t)
+    q += 2
+  }
+  return Place.format(mut frames)
+}
+
+pub fn viaInterp(wasm: []u8, name: []u8, args: []i32) Outcome {
+  var s = Strs.new()
+  var m = Wasm.newModule()
+  let err = Decode.decode(mut m, mut s, wasm)
+  if len(err) > 0 { return broken(err) }
+  let f = Wasm.findExport(mut m, mut s, name, 0)
+  if f < 0 { return broken("no such exported function") }
+  if len(m.imports) > 0 { return missingHost(mut m, mut s) }
+  var it = Interp.new()
+  var o = blank()
+  var st = Interp.DONE
+  let initTrap = Interp.init(mut m, mut it, 0, 0)
+  if initTrap != 0 {
+    st = Interp.TRAPPED
+    it.trapKind = initTrap
+  } else if m.hasStart {
+    st = Interp.begin(mut m, mut it, m.start)
+  }
+  if st == Interp.DONE {
+    for i in 0..len(args) { Interp.pushArg(mut it, args[i]) }
+    st = Interp.begin(mut m, mut it, f)
+  }
+  o.steps = i32(it.steps)
+  if st == Interp.TRAPPED {
+    o.trap = Trap.name(it.trapKind)
+    o.trapAt = wasmSite(mut m, mut s, mut it)
+    return o
+  }
+  if entryResults(mut m, f) == 1 {
+    o.hasValue = true
+    o.value = it.vals[it.sp - 1]
+  }
+  return o
+}
+
+fn missingHost(mut m: Wasm.Module, mut s: Strs.Strs) Outcome {
+  var t = vec.copy("the program calls host functions (extern fn), which phx run cannot provide: host.")
+  let nm = Strs.copy(mut s, m.imports[0].name)
+  Text.append(mut t, nm)
+  return broken(t)
+}
+
+// ---------------------------------------------------------------- RV32
+
+// 软件浮点库：F32Src 里的源码经同一条流水线编成 Wasm，再解码
+fn softLib(mut lib: Wasm.Module, mut ls: Strs.Strs) [*]u8 {
+  var files = Source.Files{rel: [], src: []}
+  vec.push(mut files.rel, vec.copy("F32.phx"))
+  vec.push(mut files.src, vec.copy(F32Src.SRC))
+  var st = State.new(State.newOpts())
+  var out: [*]u8 = []
+  let r = Pipeline.compile(mut st, mut files, mut out)
+  match move r {
+    R.R.Ok(v) => {}
+    R.R.Err(list) => { return vec.copy("the embedded software float library does not compile") }
+  }
+  return Decode.decode(mut lib, mut ls, out)
+}
+
+// 解码、软浮点下沉：成功时 err 为空，m 是（下沉后的）模块，f 是入口的函数下标。
+// imports 为假时有导入函数就拒绝（phx run 提供不了宿主函数）；为真时留着，由调用者接到 Sys 上。
+pub struct Front { err: [*]u8, f: i32 }
+
+// hard：目标有全部 f32 运算的硬件指令（AArch64），不做软件浮点下沉
+fn front(mut m: Wasm.Module, mut s: Strs.Strs, wasm: []u8, name: []u8, zfinx: bool, imports: bool, hard: bool) Front {
+  let err = Decode.decode(mut m, mut s, wasm)
+  if len(err) > 0 { return Front{err: vec.copy(err), f: -1} }
+  let f = Wasm.findExport(mut m, mut s, name, 0)
+  if f < 0 { return Front{err: vec.copy("no such exported function"), f: -1} }
+  if !imports && len(m.imports) > 0 {
+    var h = vec.copy("the program calls host functions (extern fn), which phx cannot provide: host.")
+    let nm = Strs.copy(mut s, m.imports[0].name)
+    Text.append(mut h, nm)
+    return Front{err: move h, f: -1}
+  }
+  if !hard && Lower.uses(mut m, zfinx) {
+    var lib = Wasm.newModule()
+    var ls = Strs.new()
+    let le = softLib(mut lib, mut ls)
+    if len(le) > 0 { return Front{err: vec.copy(le), f: -1} }
+    let lw = Lower.lower(mut m, mut s, mut lib, mut ls, zfinx)
+    if len(lw) > 0 { return Front{err: vec.copy(lw), f: -1} }
+  }
+  return Front{err: [], f: f}
+}
+
+// 解码、软浮点下沉、翻译：成功时 m 是（下沉后的）模块，t 是翻译结果，f 是入口的函数下标；返回空串，否则是说明
+fn prepare(
+  mut m: Wasm.Module, mut s: Strs.Strs, mut t: Translate.Out, mut opts: Translate.Opts,
+  wasm: []u8, name: []u8, zfinx: bool,
+) [*]u8 {
+  let fr = front(mut m, mut s, wasm, name, zfinx, false, false)
+  if len(fr.err) > 0 { return vec.copy(fr.err) }
+  let f = fr.f
+  opts = Translate.defaults(f)
+  opts.zfinx = zfinx
+  var noWords: [*]i32 = []
+  var starts: [*]i32 = []
+  vec.push(mut starts, 0)
+  t = Translate.translate(mut m, opts, noWords, starts)
+  return vec.copy(t.err)
+}
+
+fn noOut() Translate.Out {
+  return Translate.Out{
+    err: [], bytes: [], frames: [], funcAddr: [], lineAddr: [], lineVal: [],
+    entryParams: 0, entryResults: 0, globalsAddr: 0,
+  }
+}
+
+pub fn viaRv32(wasm: []u8, name: []u8, args: []i32, zfinx: bool) Outcome {
+  var s = Strs.new()
+  var m = Wasm.newModule()
+  var t = noOut()
+  var opts = Translate.defaults(0)
+  let err = prepare(mut m, mut s, mut t, mut opts, wasm, name, zfinx)
+  if len(err) > 0 { return broken(err) }
+  var c = Run.load(t.bytes, opts.ramBytes, zfinx, args)
+  let r = Run.go(mut c, 2000000000)
+  var o = blank()
+  o.steps = r.steps
+  if r.kind == Run.TRAP {
+    o.trap = Trap.name(r.trap)
+    var sym = Symbols.build(mut m, mut s, mut t)
+    var site = Symbols.trapSite(mut sym, mut c)
+    o.trapAt = Symbols.showTrapSite(mut site)
+    return o
+  }
+  if r.kind != Run.DONE { return broken("the RV32 program did not finish") }
+  if t.entryResults == 1 {
+    o.hasValue = true
+    o.value = r.value
+  }
+  return o
+}
+
+// phx prof：在 RV32 上数每个函数、每一行执行了多少条指令。成功时 text 是输出（第一行总览，后面最热的几行），否则 err 是说明
+pub struct Profiled { err: [*]u8, text: [*]u8 }
+
+pub fn profile(wasm: []u8, name: []u8, args: []i32, maxSteps: i32) Profiled {
+  var s = Strs.new()
+  var m = Wasm.newModule()
+  var t = noOut()
+  var opts = Translate.defaults(0)
+  let err = prepare(mut m, mut s, mut t, mut opts, wasm, name, false)
+  if len(err) > 0 { return Profiled{err: vec.copy(err), text: []} }
+  var sym = Symbols.build(mut m, mut s, mut t)
+  var prof = Symbols.newProfile(mut sym, "runtime")
+  var c = Run.load(t.bytes, opts.ramBytes, false, args)
+  var n = 0
+  while c.status == Cpu.RUNNING {
+    if n >= maxSteps {
+      var e = vec.copy("profile: did not halt within ")
+      let k = Text.fromInt(maxSteps)
+      Text.append(mut e, k)
+      Text.append(mut e, " steps")
+      return Profiled{err: move e, text: []}
+    }
+    let pc = c.pc
+    let before = c.instret
+    Cpu.step(mut c)
+    if c.instret != before { Symbols.sample(mut prof, mut sym, pc) }
+    n += 1
+  }
+  var text = Symbols.profileLine(mut prof, mut sym, 8)
+  var lines = Symbols.byLine(mut prof, mut sym)
+  var shown = len(lines.names)
+  if shown > 8 { shown = 8 }
+  for q in 0..shown {
+    vec.push(mut text, 10)
+    Text.append(mut text, lines.names[q])
+    var pad = len(lines.names[q])
+    while pad < 28 {
+      vec.push(mut text, ' ')
+      pad += 1
+    }
+    vec.push(mut text, ' ')
+    let k = Text.fromInt(lines.counts[q])
+    Text.append(mut text, k)
+  }
+  return Profiled{err: [], text: move text}
+}
+
+// 入口的参数和结果里有 f32：命令行的参数是整数，结果要按 参考实现的数字格式写，这里不做；返回说明，空串表示可以运行
+pub fn floatEntry(mut st: State.State, name: []u8) [*]u8 {
+  let f = RefRun.find(mut st.tir, mut st.strs, name)
+  if f < 0 { return [] }
+  let fd = st.tir.fns[f]
+  var has = fd.ret == T.F32
+  for i in 0..fd.nparams {
+    if st.tir.params[fd.params + i].ty == T.F32 { has = true }
+  }
+  if !has { return [] }
+  var t = vec.copy("entry ")
+  Text.append(mut t, name)
+  Text.append(mut t, " has f32 parameters or result; phx run, test and prof accept integer entries only")
+  return t
+}
+
+// 参数个数补成入口函数的个数（缺的补 0，多的丢掉）：和 JS 调用 Wasm 导出函数的约定一样
+fn padded(mut st: State.State, name: []u8, args: []i32) [*]i32 {
+  var out: [*]i32 = []
+  let f = RefRun.find(mut st.tir, mut st.strs, name)
+  if f < 0 { return vec.copy(args) }
+  for i in 0..st.tir.fns[f].nparams {
+    if i < len(args) { vec.push(mut out, args[i]) } else { vec.push(mut out, 0) }
+  }
+  return out
+}
+
+pub fn run(mut st: State.State, wasm: []u8, backend: i32, name: []u8, given: []i32) Outcome {
+  let args = padded(mut st, name, given)
+  if backend == B_PHYX { return viaPhyx(mut st, name, args) }
+  if backend == B_RV32 { return viaRv32(wasm, name, args, false) }
+  return viaInterp(wasm, name, args)
+}
+
+// ---------------------------------------------------------------- 镜像（phx build --target 名字）
+
+pub struct Imaged { err: [*]u8, bytes: [*]u8 }
+
+fn imageFailed(msg: []u8) Imaged {
+  return Imaged{err: vec.copy(msg), bytes: []}
+}
+
+// QEMU 的 virt 机器把 RAM 放在这个地址；RV32 镜像装在这里，翻译时用它作 base（所有绝对地址随之平移）
+pub const RAM_BASE: i32 = 0x80000000
+
+// 目标 t 的导入函数体：Sys 的四个 extern fn 由处理器后端和运行环境给出，别的 extern fn（例如 Host.phx）得到一条断点指令，
+// 真被调用时机器停下。starts 的第 i 项到第 i + 1 项是第 i 个导入的机器字
+struct Imports { words: [*]i32, starts: [*]i32 }
+
+fn importsFor(mut m: Wasm.Module, mut s: Strs.Strs, t: Target.Target) Imports {
+  var r = Imports{words: [], starts: []}
+  for i in 0..len(m.imports) {
+    let nm = Strs.copy(mut s, m.imports[i].name)
+    vec.push(mut r.starts, len(r.words))
+    var body: [*]i32 = []
+    if t.cpu == Target.A64 {
+      let k = SysFns.which(nm)
+      if k >= 0 { body = A64Os.body(t.env, k) } else { vec.push(mut body, A64Isa.brk(1)) }
+    } else if t.cpu == Target.X64 {
+      let k = SysFns.which(nm)
+      if k >= 0 { body = X64Os.body(t.env, k) } else { vec.push(mut body, 0xcccccccc) }
+    } else if t.cpu == Target.RV64 {
+      let k = SysFns.which(nm)
+      if k >= 0 { body = Rv64Os.body(t.env, k) } else { vec.push(mut body, Isa.ebreak()) }
+    } else {
+      let k = SysFns.which(nm)
+      if k >= 0 { body = Sysimp.body(k) } else { vec.push(mut body, Isa.ebreak()) }
+    }
+    for q in 0..len(body) { vec.push(mut r.words, body[q]) }
+  }
+  vec.push(mut r.starts, len(r.words))
+  return r
+}
+
+// macOS：代码和可写区分成不同的段（布局见 a64/Abi），可写区的虚拟大小由代码区和线性内存决定
+fn machoOf(cpu: i32, code: []u8, codeBytes: i32, ramMiB: i32) [*]u8 {
+  let sh = CodeArea.shift(codeBytes)
+  let limit = CodeArea.limit(codeBytes)
+  let host = Layout.MAC_HOST + sh
+  let l = MachO.Layout{
+    header: Layout.MAC_HEADER,
+    textVm: limit,
+    stackVm: host - limit,
+    dataVm: A64Abi.MEM_BASE + sh + ramMiB * 1048576 - host,
+    gotOff: Layout.MAC_GOT,
+  }
+  let names = Darwin.importNames()
+  return MachO.wrap(cpu, l, code, names)
+}
+
+// 一次翻译：成功返回镜像字节；代码区放不下时 tooBig 为真（调用者加倍后重试）
+struct Attempt { err: [*]u8, bytes: [*]u8, tooBig: bool }
+
+fn attempt(mut m: Wasm.Module, f: i32, t: Target.Target, mut im: Imports, codeBytes: i32, ramMiB: i32) Attempt {
+  var err: [*]u8 = []
+  var bytes: [*]u8 = []
+  if t.cpu == Target.A64 {
+    var opts = A64.defaults(f, t.env)
+    opts.codeBytes = codeBytes
+    opts.ramBytes = A64Abi.MEM_BASE + CodeArea.shift(codeBytes) + ramMiB * 1048576
+    let out = A64.translate(mut m, opts, im.words, im.starts)
+    err = vec.copy(out.err)
+    if len(err) == 0 {
+      bytes = vec.copy(out.bytes)
+      if t.env == Env.LINUX { bytes = Elf.wrap(Elf.AARCH64, opts.base, out.bytes, opts.ramBytes) }
+      if t.env == Env.MACOS { bytes = machoOf(MachO.ARM64, out.bytes, codeBytes, ramMiB) }
+    }
+  } else if t.cpu == Target.X64 {
+    var opts = X64.defaults(f, t.env)
+    opts.codeBytes = codeBytes
+    opts.ramBytes = X64Abi.MEM_BASE + CodeArea.shift(codeBytes) + ramMiB * 1048576
+    let out = X64.translate(mut m, opts, im.words, im.starts)
+    err = vec.copy(out.err)
+    if len(err) == 0 {
+      bytes = vec.copy(out.bytes)
+      if t.env == Env.LINUX { bytes = Elf.wrap(Elf.X86_64, opts.base, out.bytes, opts.ramBytes) }
+      if t.env == Env.MACOS { bytes = machoOf(MachO.X86_64, out.bytes, codeBytes, ramMiB) }
+    }
+  } else if t.cpu == Target.RV64 {
+    var opts = Rv64.defaults(f, t.env)
+    opts.codeBytes = codeBytes
+    opts.ramBytes = Rv64Abi.MEM_BASE + CodeArea.shift(codeBytes) + ramMiB * 1048576
+    let out = Rv64.translate(mut m, opts, im.words, im.starts)
+    err = vec.copy(out.err)
+    if len(err) == 0 {
+      bytes = vec.copy(out.bytes)
+      if t.env == Env.LINUX { bytes = Elf.wrap(Elf.RISCV, opts.base, out.bytes, opts.ramBytes) }
+    }
+  } else {
+    var opts = Translate.defaults(f)
+    opts.base = RAM_BASE
+    opts.semihost = true
+    opts.codeBytes = codeBytes
+    opts.ramBytes = ramBytesFor(codeBytes, ramMiB)
+    let out = Translate.translate(mut m, opts, im.words, im.starts)
+    err = vec.copy(out.err)
+    if len(err) == 0 { bytes = vec.copy(out.bytes) }
+  }
+  let tooBig = Text.startsWith(err, "program too large")
+  return Attempt{err: move err, bytes: move bytes, tooBig: tooBig}
+}
+
+// 程序（含 Sys 导入）翻成目标 t 的可执行文件：裸机目标是平坦镜像（从第一个字节开始执行，入口返回或陷阱时退出；
+// 退出码是入口的返回值，陷阱是 128 + 陷阱码），Linux 目标是静态 ELF。f32 在 RV32 上下沉成软件浮点，在 AArch64 上用硬件指令。
+// 代码区放不下就逐次加倍（1 MiB 起）；ramMiB 是线性内存的 MiB 数。
+pub fn buildImage(wasm: []u8, name: []u8, ramMiB: i32, t: Target.Target) Imaged {
+  var s = Strs.new()
+  var m = Wasm.newModule()
+  let fr = front(mut m, mut s, wasm, name, false, true, t.cpu != Target.RV32)
+  if len(fr.err) > 0 { return imageFailed(fr.err) }
+  var im = importsFor(mut m, mut s, t)
+  var codeBytes = 0
+  var tries = 0
+  while tries < 8 {
+    let a = attempt(mut m, fr.f, t, mut im, codeBytes, ramMiB)
+    if len(a.err) == 0 { return Imaged{err: [], bytes: vec.copy(a.bytes)} }
+    if !a.tooBig { return imageFailed(a.err) }
+    if codeBytes == 0 { codeBytes = 1048576 } else { codeBytes = codeBytes * 2 }
+    tries += 1
+  }
+  var msg = vec.copy("the program does not fit in the largest code area of ")
+  let tn = Target.nameOf(t)
+  Text.append(mut msg, tn)
+  return imageFailed(msg)
+}
+
+// 整台机器要多少 RAM：线性内存之前的部分（代码、栈、邮箱，随代码区后移）加线性内存
+pub fn ramBytesFor(codeBytes: i32, ramMiB: i32) i32 {
+  return Abi.MEM_BASE + CodeArea.shift(codeBytes) + ramMiB * 1048576
+}

@@ -1,0 +1,168 @@
+/*
+ * Tir：检查之后的程序。
+ *
+ * 名字都已解析，类型都已确定（类型号见 ir/Tys.phx），隐式转换都已写明。代码生成只读这一层。
+ * 和 Ast 一样，树放在池里，子节点用整数下标；一串子节点是 (start, n)，start 指向 Tir.lists。
+ * 数值运算 op 就是 Wasm 操作码（ir/Ops.phx），没有第二套枚举。
+ *
+ * 与参考实现的对应：
+ *   TExpr 的每个变体  → Expr 的同名变体，第一个字段总是类型号 ty
+ *   wrap: Narrow|null → Wrap 枚举（None / U8 / I8 / U16 / I16）
+ *   CVal（数或数组）  → CVal：Num(位模式) 或 List(start, n)，List 的 n 个元素是 Tir.cvals[start..start+n]（连续，不经过 lists）
+ *   TStmt（带 line）  → Stmt 结构体，line + 具体语句 body
+ */
+
+pub enum Wrap { None, U8, I8, U16, I16 }
+
+pub enum Expr {
+  Const(i32, i32),                         // ty, bits
+  Str(i32, i32, i32),                      // ty, offset, len（地址 = strBase + offset）
+  Local(i32, i32),                         // ty, slot
+  Global(i32, i32),                        // ty, id
+  Field(i32, i32, i32),                    // ty, base, index
+  Index(i32, i32, i32),                    // ty, base, index
+  Slice(i32, i32, i32, i32),               // ty, base, lo (-1), hi (-1)
+  View(i32, i32),                          // ty, base
+  Len(i32, i32),                           // ty, base
+  Op(i32, i32, i32, i32, Wrap),            // ty, op (Wasm 操作码), args start, args n, wrap
+  Same(i32, i32),                          // ty, arg
+  And(i32, i32, i32),                      // ty, a, b
+  Or(i32, i32, i32),                       // ty, a, b
+  Not(i32, i32),                           // ty, arg
+  CharCk(i32, i32),                        // ty, arg
+  Call(i32, i32, i32, i32),                // ty, fn, args start, args n（args 在 Tir.args）
+  CallI(i32, i32, i32, i32),               // ty, f, args start, args n
+  FnRef(i32, i32),                         // ty, fn
+  Struct(i32, i32, i32),                   // ty, fields start, n（lists 里放 Expr 下标）
+  Array(i32, i32, i32),                    // ty, elems start, n
+  Repeat(i32, i32, i32),                   // ty, value, n
+  Tab(i32, i32, i32, i32, i32),            // ty, slot, lo, n, body
+  Variant(i32, i32, i32, i32),             // ty, tag, args start, n
+  Trap(i32, i32),                          // ty, msg（符号，-1 = 没有）
+  VecNew(i32),                             // ty
+  VecCopy(i32, i32),                       // ty, src
+  VecPush(i32, i32, i32),                  // ty, vec, x
+  VecPop(i32, i32),                        // ty, vec
+  Move(i32, i32),                          // ty, slot
+}
+
+pub struct Arg { isMut: bool, e: i32 }
+
+pub enum Pat {
+  Wild,
+  Bind(i32),                               // slot
+  Eq(i32),                                 // bits
+  Range(i32, i32, bool),                   // lo, hi, signed
+  Variant(i32, i32, i32),                  // tag, args start, n（lists 里放 Pat 下标）
+  Or(i32, i32),                            // alts start, n
+}
+
+// match 的一个分支
+pub struct Arm { pat: i32, body: i32, n: i32 }
+
+pub enum StmtBody {
+  Let(i32, i32),                           // slot, init
+  Assign(i32, i32, i32, Wrap),             // target, value, op (-1 = 普通赋值), wrap
+  Expr(i32),                               // e
+  If(i32, i32, i32, i32, i32),             // c, then start, then n, else start, else n
+  While(i32, i32, i32),                    // c, body start, n
+  Range(i32, i32, i32, bool, i32, i32),    // slot, lo, hi, signed, body start, n
+  Each(i32, i32, i32, i32),                // slot, seq, body start, n
+  Chars(i32, i32, i32, i32),               // slot, s, body start, n
+  Match(i32, i32, i32, bool),              // arg, arms start, arms n, consume
+  Return(i32),                             // e (-1 = 没有)
+  Break,
+  Continue,
+  Block(i32, i32),                         // body start, n
+}
+
+// line：源码行号，0 = 没有（参考实现 里是 undefined）
+pub struct Stmt { line: i32, body: StmtBody }
+
+pub struct Param { slot: i32, ty: i32, isMut: bool }
+
+// 函数。body 在 Tir.lists 里：Stmt 下标的 (body, nbody)；hasBody 为 false 是 extern fn
+pub struct Fn {
+  id: i32, name: i32,
+  params: i32, nparams: i32,
+  ret: i32,
+  locals: i32, nlocals: i32,                // 局部变量号 → 类型号，放在 Tir.lists
+  hasBody: bool, body: i32, nbody: i32,
+  isPure: bool, isExtern: bool, exported: bool,
+}
+
+pub enum CVal { Num(i32), List(i32, i32) }  // List 的元素是 cvals[start + i]，连续的一段
+
+pub struct Global { name: i32, ty: i32, init: i32, addr: i32 }   // init 是 Tir.cvals 的下标
+
+pub struct Tir {
+  exprs: [*]Expr,
+  pats: [*]Pat,
+  stmts: [*]Stmt,
+  args: [*]Arg,
+  arms: [*]Arm,
+  params: [*]Param,
+  fns: [*]Fn,
+  globals: [*]Global,
+  cvals: [*]CVal,
+  lists: [*]i32,
+  // 字符串字面量区（UTF-8），放在 strBase 开始的地方
+  strings: [*]u8,
+  strBase: i32,
+  dataEnd: i32,
+  table: [*]i32,                            // 函数表：用作函数值的函数 id，按第一次出现的顺序
+  pages: i32,
+  stackTop: i32,
+  maxPages: i32,
+  usesVec: bool,
+}
+
+pub fn new() Tir {
+  return Tir{
+    exprs: [], pats: [], stmts: [], args: [], arms: [], params: [], fns: [], globals: [],
+    cvals: [], lists: [], strings: [], strBase: 0, dataEnd: 0, table: [], pages: 0,
+    stackTop: 0, maxPages: 0, usesVec: false,
+  }
+}
+
+// 与参考实现同名的常量
+pub const HEAP_LISTS: i32 = 128
+pub const STACK_BYTES: i32 = 65536
+pub const DEFAULT_MAX_PAGES: i32 = 256
+pub const DATA_BASE: i32 = 8
+
+// 表达式的类型号（每个变体的第一个字段）
+pub fn tyOf(mut t: Tir, id: i32) i32 {
+  match t.exprs[id] {
+    Expr.Const(ty, a) => { return ty }
+    Expr.Str(ty, a, b) => { return ty }
+    Expr.Local(ty, a) => { return ty }
+    Expr.Global(ty, a) => { return ty }
+    Expr.Field(ty, a, b) => { return ty }
+    Expr.Index(ty, a, b) => { return ty }
+    Expr.Slice(ty, a, b, c) => { return ty }
+    Expr.View(ty, a) => { return ty }
+    Expr.Len(ty, a) => { return ty }
+    Expr.Op(ty, a, b, c, w) => { return ty }
+    Expr.Same(ty, a) => { return ty }
+    Expr.And(ty, a, b) => { return ty }
+    Expr.Or(ty, a, b) => { return ty }
+    Expr.Not(ty, a) => { return ty }
+    Expr.CharCk(ty, a) => { return ty }
+    Expr.Call(ty, a, b, c) => { return ty }
+    Expr.CallI(ty, a, b, c) => { return ty }
+    Expr.FnRef(ty, a) => { return ty }
+    Expr.Struct(ty, a, b) => { return ty }
+    Expr.Array(ty, a, b) => { return ty }
+    Expr.Repeat(ty, a, b) => { return ty }
+    Expr.Tab(ty, a, b, c, d) => { return ty }
+    Expr.Variant(ty, a, b, c) => { return ty }
+    Expr.Trap(ty, a) => { return ty }
+    Expr.VecNew(ty) => { return ty }
+    Expr.VecCopy(ty, a) => { return ty }
+    Expr.VecPush(ty, a, b) => { return ty }
+    Expr.VecPop(ty, a) => { return ty }
+    Expr.Move(ty, a) => { return ty }
+  }
+  return 0
+}

@@ -1,0 +1,421 @@
+/*
+ * Encode：Wasm 二进制编码器（设计方案第 16.12 节，自举的第一块）。
+ *
+ * 输入是一串小端 32 位字（[]u8，长度是 4 的倍数），输出是 .wasm 的字节。输入的布局按段的顺序：
+ *   类型     n，每个 np 参数... nr 结果...                    （参数和结果是值类型字节 0x7f / 0x7d）
+ *   导入     n，每个 模块名 函数名 类型号                      （名字 = 长度 + 每个字节一个字）
+ *   函数     n，每个 类型号
+ *   表       有无，长度，每项函数号（-1 为空）                 （元素段由它算出来：连续的非空项合成一段）
+ *   内存     有无，min，有无 max，max
+ *   全局     n，每个 值类型 可变 初值（f32 是位模式）
+ *   导出     n，每个 名字 种类字节 下标
+ *   起始     有无，函数号
+ *   代码     n，每个 局部变量数 各个值类型 指令字数 指令字...
+ *   数据     n，每个 偏移 长度 每个字节一个字
+ *   函数名   n，每个 函数号 名字
+ * 指令字：操作码字节，后面跟这条指令的立即数，每个立即数一个字。有立即数的指令：
+ *   block loop if            块类型字节
+ *   br br_if call local.* global.*   一个 u32
+ *   br_table                 n，n 个 u32，default
+ *   call_indirect            类型号（表号 0 由编码器补）
+ *   访存指令 0x28..0x3b      align offset
+ *   memory.size/grow         无（编码器补 0x00）
+ *   i32.const                有符号 LEB128；f32.const 是位模式，写成 4 个小端字节
+ *   0xfc                     饱和转换的子操作码
+ * block/if/else/end 的结构由输入里的 0x02 0x03 0x04 0x05 0x0b 自己带着，编码器不检查配对。
+ * 输入不完整时读越界，程序陷阱，不会写出半个模块。
+ */
+
+use Text = std/Text
+use Bytes = std/Bytes
+
+// 长度 + 每个字节一个字，输出为 LEB128 长度加字节
+fn name(mut out: [*]u8, src: []u8, mut pos: i32) {
+  let n = Bytes.read32(src, mut pos)
+  Bytes.uleb(mut out, n)
+  for i in 0..n {
+    let c = Bytes.read32(src, mut pos)
+    vec.push(mut out, u8(c))
+  }
+}
+
+fn constExpr(mut out: [*]u8, ty: i32, v: i32) {
+  if ty == 0x7f {
+    vec.push(mut out, 0x41)
+    Bytes.sleb(mut out, v)
+  } else {
+    vec.push(mut out, 0x43)
+    Bytes.put32(mut out, v)
+  }
+  vec.push(mut out, 0x0b)
+}
+
+fn section(mut out: [*]u8, id: i32, body: []u8) {
+  vec.push(mut out, u8(id))
+  Bytes.uleb(mut out, len(body))
+  Text.append(mut out, body)
+}
+
+fn typeSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let n = Bytes.read32(src, mut pos)
+  if n == 0 { return b }
+  Bytes.uleb(mut b, n)
+  for i in 0..n {
+    vec.push(mut b, 0x60)
+    let np = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut b, np)
+    for j in 0..np {
+      let t = Bytes.read32(src, mut pos)
+      vec.push(mut b, u8(t))
+    }
+    let nr = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut b, nr)
+    for j in 0..nr {
+      let t = Bytes.read32(src, mut pos)
+      vec.push(mut b, u8(t))
+    }
+  }
+  return b
+}
+
+fn importSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let n = Bytes.read32(src, mut pos)
+  if n == 0 { return b }
+  Bytes.uleb(mut b, n)
+  for i in 0..n {
+    name(mut b, src, mut pos)
+    name(mut b, src, mut pos)
+    vec.push(mut b, 0x00)
+    let t = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut b, t)
+  }
+  return b
+}
+
+fn funcSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let n = Bytes.read32(src, mut pos)
+  if n == 0 { return b }
+  Bytes.uleb(mut b, n)
+  for i in 0..n {
+    let t = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut b, t)
+  }
+  return b
+}
+
+// 表的长度；顺带把 pos 移过整张表
+fn tableSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let has = Bytes.read32(src, mut pos)
+  if has == 0 { return b }
+  let n = Bytes.read32(src, mut pos)
+  pos = pos + 4 * n
+  Bytes.uleb(mut b, 1)
+  vec.push(mut b, 0x70)
+  vec.push(mut b, 0x00)
+  Bytes.uleb(mut b, n)
+  return b
+}
+
+fn entry(src: []u8, base: i32, i: i32) i32 {
+  var q = base + 4 * i
+  return Bytes.read32(src, mut q)
+}
+
+// 元素段：表里连续的非空项各成一段。at 是表在输入里的位置（重新读一遍，不动主游标）
+fn elemSec(src: []u8, at: i32) [*]u8 {
+  var b: [*]u8 = []
+  var pos = at
+  let has = Bytes.read32(src, mut pos)
+  if has == 0 { return b }
+  let n = Bytes.read32(src, mut pos)
+  let base = pos
+  var runs = 0
+  var i = 0
+  while i < n {
+    if entry(src, base, i) >= 0 {
+      runs += 1
+      while i < n && entry(src, base, i) >= 0 { i += 1 }
+    } else {
+      i += 1
+    }
+  }
+  if runs == 0 { return b }
+  Bytes.uleb(mut b, runs)
+  i = 0
+  while i < n {
+    if entry(src, base, i) >= 0 {
+      let first = i
+      while i < n && entry(src, base, i) >= 0 { i += 1 }
+      vec.push(mut b, 0x00)
+      constExpr(mut b, 0x7f, first)
+      Bytes.uleb(mut b, i - first)
+      for k in first..i { Bytes.uleb(mut b, entry(src, base, k)) }
+    } else {
+      i += 1
+    }
+  }
+  return b
+}
+
+fn memSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let has = Bytes.read32(src, mut pos)
+  let min = Bytes.read32(src, mut pos)
+  let hasMax = Bytes.read32(src, mut pos)
+  let max = Bytes.read32(src, mut pos)
+  if has == 0 { return b }
+  Bytes.uleb(mut b, 1)
+  if hasMax == 0 { vec.push(mut b, 0x00) } else { vec.push(mut b, 0x01) }
+  Bytes.uleb(mut b, min)
+  if hasMax != 0 { Bytes.uleb(mut b, max) }
+  return b
+}
+
+fn globalSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let n = Bytes.read32(src, mut pos)
+  if n == 0 { return b }
+  Bytes.uleb(mut b, n)
+  for i in 0..n {
+    let ty = Bytes.read32(src, mut pos)
+    let m = Bytes.read32(src, mut pos)
+    let init = Bytes.read32(src, mut pos)
+    vec.push(mut b, u8(ty))
+    vec.push(mut b, u8(m))
+    constExpr(mut b, ty, init)
+  }
+  return b
+}
+
+fn exportSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let n = Bytes.read32(src, mut pos)
+  if n == 0 { return b }
+  Bytes.uleb(mut b, n)
+  for i in 0..n {
+    name(mut b, src, mut pos)
+    let kind = Bytes.read32(src, mut pos)
+    let idx = Bytes.read32(src, mut pos)
+    vec.push(mut b, u8(kind))
+    Bytes.uleb(mut b, idx)
+  }
+  return b
+}
+
+fn startSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let has = Bytes.read32(src, mut pos)
+  let f = Bytes.read32(src, mut pos)
+  if has != 0 { Bytes.uleb(mut b, f) }
+  return b
+}
+
+// 一条指令：操作码，再按操作码带上立即数
+// 行号标记字：指令流里的伪指令，LINE_MARK | 行号。它不产生字节，只改变“当前行”（见 gen/Gen.phx 的 markLine）。
+// 带行号的指令各记一条 (函数体内字节偏移, 行号)，最后写成自定义段 phyx.lines；没有标记字就没有这个段，
+// 所以没开 -g 时输出的字节和 参考实现 逐字节相同。
+pub const LINE_MARK: i32 = 0x1000000
+
+fn emit(mut out: [*]u8, src: []u8, mut pos: i32, mut cur: i32, mut marks: [*]i32) {
+  let op = Bytes.read32(src, mut pos)
+  if op >= LINE_MARK {
+    cur = op - LINE_MARK
+    return
+  }
+  // else 和 end 不是独立的指令，参考实现的编码器不给它们记行号
+  if cur > 0 && op != 0x05 && op != 0x0b {
+    vec.push(mut marks, len(out))
+    vec.push(mut marks, cur)
+  }
+  vec.push(mut out, u8(op))
+  if op == 0x02 || op == 0x03 || op == 0x04 {
+    let t = Bytes.read32(src, mut pos)
+    vec.push(mut out, u8(t))
+  } else if op == 0x0c || op == 0x0d || op == 0x10 || (op >= 0x20 && op <= 0x24) || op == 0xfc {
+    let x = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut out, x)
+  } else if op == 0x0e {
+    let n = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut out, n)
+    for i in 0..n + 1 {
+      let d = Bytes.read32(src, mut pos)
+      Bytes.uleb(mut out, d)
+    }
+  } else if op == 0x11 {
+    let x = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut out, x)
+    vec.push(mut out, 0x00)
+  } else if op >= 0x28 && op <= 0x3b {
+    let align = Bytes.read32(src, mut pos)
+    let offset = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut out, align)
+    Bytes.uleb(mut out, offset)
+  } else if op == 0x3f || op == 0x40 {
+    vec.push(mut out, 0x00)
+  } else if op == 0x41 {
+    let v = Bytes.read32(src, mut pos)
+    Bytes.sleb(mut out, v)
+  } else if op == 0x43 {
+    let v = Bytes.read32(src, mut pos)
+    Bytes.put32(mut out, v)
+  }
+}
+
+// 每个函数的行号记录追加进 lines：函数序号、记录数、每条 (函数体内字节偏移, 行号)
+fn codeSec(src: []u8, mut pos: i32, mut lines: [*]i32) [*]u8 {
+  var b: [*]u8 = []
+  let n = Bytes.read32(src, mut pos)
+  if n == 0 { return b }
+  Bytes.uleb(mut b, n)
+  for f in 0..n {
+    var fb: [*]u8 = []
+    let nl = Bytes.read32(src, mut pos)
+    var ts: [*]i32 = []
+    for j in 0..nl {
+      let t = Bytes.read32(src, mut pos)
+      vec.push(mut ts, t)
+    }
+    var groups = 0
+    for j in 0..nl {
+      if j == 0 || ts[j] != ts[j - 1] { groups += 1 }
+    }
+    Bytes.uleb(mut fb, groups)
+    var j = 0
+    while j < nl {
+      var k = j
+      while k < nl && ts[k] == ts[j] { k += 1 }
+      Bytes.uleb(mut fb, k - j)
+      vec.push(mut fb, u8(ts[j]))
+      j = k
+    }
+    let nw = Bytes.read32(src, mut pos)
+    let stop = pos + 4 * nw
+    var cur = 0
+    var marks: [*]i32 = []
+    while pos < stop { emit(mut fb, src, mut pos, mut cur, mut marks) }
+    vec.push(mut fb, 0x0b)
+    if len(marks) > 0 {
+      vec.push(mut lines, f)
+      vec.push(mut lines, len(marks) / 2)
+      for k in 0..len(marks) { vec.push(mut lines, marks[k]) }
+    }
+    Bytes.uleb(mut b, len(fb))
+    Text.append(mut b, fb)
+  }
+  return b
+}
+
+fn dataSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let n = Bytes.read32(src, mut pos)
+  if n == 0 { return b }
+  Bytes.uleb(mut b, n)
+  for i in 0..n {
+    let offset = Bytes.read32(src, mut pos)
+    let size = Bytes.read32(src, mut pos)
+    vec.push(mut b, 0x00)
+    constExpr(mut b, 0x7f, offset)
+    Bytes.uleb(mut b, size)
+    for k in 0..size {
+      let c = Bytes.read32(src, mut pos)
+      vec.push(mut b, u8(c))
+    }
+  }
+  return b
+}
+
+// 自定义段 name 里的函数名子段
+fn nameSec(src: []u8, mut pos: i32) [*]u8 {
+  var b: [*]u8 = []
+  let n = Bytes.read32(src, mut pos)
+  if n == 0 { return b }
+  Bytes.uleb(mut b, 4)
+  Text.append(mut b, "name")
+  var sub: [*]u8 = []
+  Bytes.uleb(mut sub, n)
+  for i in 0..n {
+    let idx = Bytes.read32(src, mut pos)
+    Bytes.uleb(mut sub, idx)
+    name(mut sub, src, mut pos)
+  }
+  vec.push(mut b, 1)
+  Bytes.uleb(mut b, len(sub))
+  Text.append(mut b, sub)
+  return b
+}
+
+// 自定义段 phyx.lines：带记录的函数数；每个 函数下标、记录数、每条 (与上一条的偏移差, 行号)。
+// 偏移从函数体（局部变量声明）开头算。参考实现是参考实现的 encode(m, {lines: true})。
+fn linesSec(lines: []i32, nImports: i32) [*]u8 {
+  var b: [*]u8 = []
+  if len(lines) == 0 { return b }
+  var nfuncs = 0
+  var q = 0
+  while q < len(lines) {
+    nfuncs += 1
+    q += 2 + 2 * lines[q + 1]
+  }
+  Bytes.uleb(mut b, 10)
+  Text.append(mut b, "phyx.lines")
+  Bytes.uleb(mut b, nfuncs)
+  q = 0
+  while q < len(lines) {
+    let n = lines[q + 1]
+    Bytes.uleb(mut b, lines[q] + nImports)
+    Bytes.uleb(mut b, n)
+    var prev = 0
+    for k in 0..n {
+      let at = lines[q + 2 + 2 * k]
+      Bytes.uleb(mut b, at - prev)
+      Bytes.uleb(mut b, lines[q + 3 + 2 * k])
+      prev = at
+    }
+    q += 2 + 2 * n
+  }
+  return b
+}
+
+pub fn encode(src: []u8) [*]u8 {
+  var out: [*]u8 = []
+  var pos = 0
+  Text.append(mut out, "\0asm")
+  vec.push(mut out, 1)
+  vec.push(mut out, 0)
+  vec.push(mut out, 0)
+  vec.push(mut out, 0)
+  let types = typeSec(src, mut pos)
+  if len(types) > 0 { section(mut out, 1, types) }
+  var peek = pos
+  let nImports = Bytes.read32(src, mut peek)
+  let imports = importSec(src, mut pos)
+  if len(imports) > 0 { section(mut out, 2, imports) }
+  let funcs = funcSec(src, mut pos)
+  if len(funcs) > 0 { section(mut out, 3, funcs) }
+  let tablePos = pos
+  let table = tableSec(src, mut pos)
+  if len(table) > 0 { section(mut out, 4, table) }
+  let mem = memSec(src, mut pos)
+  if len(mem) > 0 { section(mut out, 5, mem) }
+  let globals = globalSec(src, mut pos)
+  if len(globals) > 0 { section(mut out, 6, globals) }
+  let exports = exportSec(src, mut pos)
+  if len(exports) > 0 { section(mut out, 7, exports) }
+  let start = startSec(src, mut pos)
+  if len(start) > 0 { section(mut out, 8, start) }
+  let elems = elemSec(src, tablePos)
+  if len(elems) > 0 { section(mut out, 9, elems) }
+  var lines: [*]i32 = []
+  let code = codeSec(src, mut pos, mut lines)
+  let lineTable = linesSec(lines, nImports)
+  if len(lineTable) > 0 { section(mut out, 0, lineTable) }
+  if len(code) > 0 { section(mut out, 10, code) }
+  let data = dataSec(src, mut pos)
+  if len(data) > 0 { section(mut out, 11, data) }
+  let names = nameSec(src, mut pos)
+  if len(names) > 0 { section(mut out, 0, names) }
+  return out
+}

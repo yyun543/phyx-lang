@@ -1,0 +1,42 @@
+/*
+ * Code：Wasm 函数体字序列的格式知识（一条指令 = 操作码字 + 若干立即数字，见 wasm/Model.phx）。
+ * 解码器、验证器、解释器、RV32 翻译器都要问“这条指令有几个立即数字”“这条访存指令访问几个字节”，
+ * 答案只放在这里。
+ */
+
+// 访存指令（立即数是 align 和 offset）
+pub fn isMemOp(op: i32) bool {
+  return op >= 0x28 && op <= 0x3b
+}
+
+// 本实现支持的访存指令（i32/f32 的 load、store 和 8/16 位变体）；其余 0x28..0x3b 里的（i64、f64）解码和验证时拒绝
+pub fn isKnownMem(op: i32) bool {
+  return op == 0x28 || op == 0x2a || (op >= 0x2c && op <= 0x2f) || op == 0x36 || op == 0x38 || op == 0x3a || op == 0x3b
+}
+
+// 访存指令访问的字节数
+pub fn accessSize(op: i32) i32 {
+  if op == 0x2c || op == 0x2d || op == 0x3a { return 1 }
+  if op == 0x2e || op == 0x2f || op == 0x3b { return 2 }
+  return 4
+}
+
+// 位置 pos 处操作码 op 之后有几个立即数字
+pub fn immWords(code: []i32, pos: i32, op: i32) i32 {
+  if op == 0x02 || op == 0x03 || op == 0x04 { return 1 }
+  if op == 0x0c || op == 0x0d || op == 0x10 || op == 0x11 { return 1 }
+  if op >= 0x20 && op <= 0x24 { return 1 }
+  if op == 0x0e { return code[pos + 1] + 2 }
+  if op >= 0x28 && op <= 0x3b { return 2 }
+  if op == 0x41 || op == 0x43 || op == 0xfc { return 1 }
+  return 0
+}
+
+// code 是从指令边界开始的字序列，里面除了指令还可能有行号标记字（>= mark，见 wasm/Encode.LINE_MARK）。
+// 有没有至少一条真正的指令：前面的标记字之后的第一个字一定是操作码，所以碰到第一个非标记字就够了，不会读到立即数。
+pub fn hasInstr(code: []i32, mark: i32) bool {
+  for w in code {
+    if w < mark { return true }
+  }
+  return false
+}

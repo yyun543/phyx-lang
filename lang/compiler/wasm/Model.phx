@@ -1,0 +1,172 @@
+/*
+ * Wasm：Wasm 模块的池式表示。
+ *
+ * 指令不建树：一条指令就是“操作码字 + 立即数字”，一段指令是一个扁平的 [*]i32；块用 begin/end 标记
+ * （0x02 block、0x03 loop、0x04 if、0x05 else、0x0b end），和 Encode 的输入一致。这样 Gen 里组合指令
+ * 就是拼接数组，“压平”只是按段顺序把各个池写出来。
+ *
+ *   var m = Wasm.newModule()
+ *   vec.push(mut m.funcs, Wasm.Func{ty: 0, locals: [], name: sym, body: body, lines: []})
+ *   let words = Wasm.flatten(mut m, mut strs)     // Encode.encode 的输入
+ *   let bytes = Wasm.wordsToBytes(words)
+ *
+ * 名字（导入的模块名和函数名、导出名、函数名段）都是 Strs 的符号，压平时才取字节。
+ */
+use S = base/Strs
+
+pub const I32: i32 = 0x7f
+pub const F32: i32 = 0x7d
+pub const EMPTY_BLOCK: i32 = 0x40
+
+pub struct FuncType { params: [*]i32, results: [*]i32 }
+pub struct Import { module: i32, name: i32, ty: i32 }
+// lines：（指令的字位置，源码行号）成对排列，升序；只有解码带 phyx.lines 段的 .wasm 时才有，没有就是空的。
+// 位置是 body 里操作码字的下标，行号对从它起到下一对之前的指令都有效（Gen 自己的输出把行号写在 body 里，见 wasm/Encode.LINE_MARK）
+pub struct Func { ty: i32, locals: [*]i32, name: i32, body: [*]i32, lines: [*]i32 }
+pub struct Global { ty: i32, isMut: bool, init: i32 }
+pub struct Export { name: i32, kind: i32, index: i32 }
+pub struct DataSeg { offset: i32, bytes: [*]u8 }
+
+pub struct Module {
+  types: [*]FuncType,
+  imports: [*]Import,
+  funcs: [*]Func,
+  hasTable: bool,
+  table: [*]i32,
+  hasMem: bool,
+  memMin: i32,
+  hasMax: bool,
+  memMax: i32,
+  globals: [*]Global,
+  exports: [*]Export,
+  hasStart: bool,
+  start: i32,
+  data: [*]DataSeg,
+}
+
+pub fn newModule() Module {
+  return Module{
+    types: [], imports: [], funcs: [],
+    hasTable: false, table: [],
+    hasMem: false, memMin: 0, hasMax: false, memMax: 0,
+    globals: [], exports: [], hasStart: false, start: -1, data: [],
+  }
+}
+
+// 名字：长度 + 每个字节一个字（与 Encode 的输入约定一致）
+fn name(mut out: [*]i32, mut s: S.Strs, sym: i32) {
+  let n = S.length(mut s, sym)
+  vec.push(mut out, n)
+  for i in 0..n { vec.push(mut out, i32(S.byteAt(mut s, sym, i))) }
+}
+
+/// 按 Encode 文件头写的段顺序把模块压平成 32 位字序列。
+pub fn flatten(mut m: Module, mut s: S.Strs) [*]i32 {
+  var out: [*]i32 = []
+  vec.push(mut out, len(m.types))
+  for i in 0..len(m.types) {
+    vec.push(mut out, len(m.types[i].params))
+    for j in 0..len(m.types[i].params) { vec.push(mut out, m.types[i].params[j]) }
+    vec.push(mut out, len(m.types[i].results))
+    for j in 0..len(m.types[i].results) { vec.push(mut out, m.types[i].results[j]) }
+  }
+  vec.push(mut out, len(m.imports))
+  for im in m.imports {
+    name(mut out, mut s, im.module)
+    name(mut out, mut s, im.name)
+    vec.push(mut out, im.ty)
+  }
+  vec.push(mut out, len(m.funcs))
+  for i in 0..len(m.funcs) { vec.push(mut out, m.funcs[i].ty) }
+  if m.hasTable {
+    vec.push(mut out, 1)
+    vec.push(mut out, len(m.table))
+    for x in m.table { vec.push(mut out, x) }
+  } else {
+    vec.push(mut out, 0)
+  }
+  if m.hasMem {
+    vec.push(mut out, 1)
+    vec.push(mut out, m.memMin)
+    if m.hasMax { vec.push(mut out, 1) } else { vec.push(mut out, 0) }
+    vec.push(mut out, m.memMax)
+  } else {
+    vec.push(mut out, 0)
+    vec.push(mut out, 0)
+    vec.push(mut out, 0)
+    vec.push(mut out, 0)
+  }
+  vec.push(mut out, len(m.globals))
+  for g in m.globals {
+    vec.push(mut out, g.ty)
+    if g.isMut { vec.push(mut out, 1) } else { vec.push(mut out, 0) }
+    vec.push(mut out, g.init)
+  }
+  vec.push(mut out, len(m.exports))
+  for e in m.exports {
+    name(mut out, mut s, e.name)
+    vec.push(mut out, e.kind)
+    vec.push(mut out, e.index)
+  }
+  if m.hasStart { vec.push(mut out, 1) } else { vec.push(mut out, 0) }
+  vec.push(mut out, m.start)
+  vec.push(mut out, len(m.funcs))
+  for i in 0..len(m.funcs) {
+    vec.push(mut out, len(m.funcs[i].locals))
+    for j in 0..len(m.funcs[i].locals) { vec.push(mut out, m.funcs[i].locals[j]) }
+    vec.push(mut out, len(m.funcs[i].body))
+    for j in 0..len(m.funcs[i].body) { vec.push(mut out, m.funcs[i].body[j]) }
+  }
+  vec.push(mut out, len(m.data))
+  for i in 0..len(m.data) {
+    vec.push(mut out, m.data[i].offset)
+    vec.push(mut out, len(m.data[i].bytes))
+    for j in 0..len(m.data[i].bytes) { vec.push(mut out, i32(m.data[i].bytes[j])) }
+  }
+  var named = 0
+  for i in 0..len(m.funcs) { if m.funcs[i].name >= 0 { named += 1 } }
+  vec.push(mut out, named)
+  for i in 0..len(m.funcs) {
+    if m.funcs[i].name >= 0 {
+      vec.push(mut out, i + len(m.imports))
+      name(mut out, mut s, m.funcs[i].name)
+    }
+  }
+  return out
+}
+
+/// 小端字序列 → 字节（Encode.encode 的输入）。
+pub fn wordsToBytes(words: []i32) [*]u8 {
+  var out: [*]u8 = []
+  for w in words {
+    let u = u32(w)
+    vec.push(mut out, u8(u & 0xff))
+    vec.push(mut out, u8((u >> 8) & 0xff))
+    vec.push(mut out, u8((u >> 16) & 0xff))
+    vec.push(mut out, u8(u >> 24))
+  }
+  return out
+}
+
+// 名字叫 name、种类是 kind（0 函数、2 内存、3 全局）的导出的下标；没有返回 -1。
+pub fn findExport(mut m: Module, mut s: S.Strs, name: []u8, kind: i32) i32 {
+  for i in 0..len(m.exports) {
+    if m.exports[i].kind == kind && S.eq(mut s, m.exports[i].name, name) { return m.exports[i].index }
+  }
+  return -1
+}
+
+fn sameList(a: []i32, b: []i32) bool {
+  if len(a) != len(b) { return false }
+  for i in 0..len(a) { if a[i] != b[i] { return false } }
+  return true
+}
+
+// m 里与 params -> results 相同的类型下标（按内容去重，先出现的先登记），没有就追加
+pub fn typeIndex(mut m: Module, params: []i32, results: []i32) i32 {
+  for i in 0..len(m.types) {
+    if sameList(m.types[i].params, params) && sameList(m.types[i].results, results) { return i }
+  }
+  vec.push(mut m.types, FuncType{params: vec.copy(params), results: vec.copy(results)})
+  return len(m.types) - 1
+}

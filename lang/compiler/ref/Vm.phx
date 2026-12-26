@@ -1,0 +1,310 @@
+/*
+ * Vm：参考解释器的机器状态。
+ *
+ * 参考解释器直接在检查后的程序（ir/Tir）上执行，按语言的定义做事：读聚合值就是复制一份，只读参数收到副本，
+ * mut 参数是调用者那个位置的引用。它和编译器（gen/）互相独立，所以能当对照基准。
+ *
+ * 值的表示：一个值占若干个 i32“字”，一个标量叶子一个字（窄整数也一样，不压缩）：
+ *   标量（含 f32 的位模式、char、bool、简单枚举、函数值）1 字      unit 0 字
+ *   [N]T  N 个元素连续           struct  字段连续           带数据的 enum  1 个标签字 + 载荷区（各变体字段总和的最大值）
+ *   str / []T  视图 2 字：(地址, 长度)         [*]T  头部 3 字：(缓冲区地址, 元素个数, 容量)
+ * 地址空间有两块：w（模块变量，然后是调用栈和临时值）和 h（字符串字面量，然后是 [*]T 的缓冲区）。
+ * 地址 >= HB 就是 h 里的 addr - HB。缓冲区从不回收（参考解释器只服务小程序和测试）。
+ */
+use T = ir/Tys
+use L = ir/Layout
+use Interp = wasm/Interp
+use Trap = wasm/Trap
+use Text = std/Text
+
+pub const HB: i32 = 0x40000000
+// 调用嵌套深度的上限（与参考实现相同）
+pub const MAX_DEPTH: i32 = 10000
+// 宿主函数（extern fn）参考解释器提供不了：陷阱种类用一个不和 Wasm 陷阱重叠的编号
+pub const TRAP_MISSING: i32 = 100
+// 语句数超过上限；解释器自己读写越界（程序先陷阱了还继续算出来的坏地址）；入口函数不存在
+pub const TRAP_STEPS: i32 = 101
+pub const TRAP_FAULT: i32 = 102
+pub const TRAP_NO_ENTRY: i32 = 103
+// 语句序列提前结束的原因（Vm.ctl）：0 继续，其余是 break / continue / return
+pub const CTL_BREAK: i32 = 1
+pub const CTL_CONT: i32 = 2
+pub const CTL_RET: i32 = 3
+
+pub struct Vm {
+  w: [*]i32,
+  h: [*]i32,
+  sp: i32,
+  fp: i32,
+  curFn: i32,
+  // 类型号 → 字数，-1 = 还没算
+  size: [*]i32,
+  // 模块变量号 → 地址
+  gaddr: [*]i32,
+  // 函数号 → 帧字数 / 槽位表起点，-1 = 还没排；槽位表里每个局部变量一项：偏移，和是否经由地址访问（mut 参数）
+  frameLen: [*]i32,
+  slotStart: [*]i32,
+  slotOff: [*]i32,
+  slotInd: [*]i32,
+  slotSz: [*]i32,
+  // 活动的调用：函数号和正在执行的语句的行号
+  depth: i32,
+  fnStack: [*]i32,
+  lineStack: [*]i32,
+  // 最近一次返回的值
+  rv: [*]i32,
+  // 陷阱：种类（Interp.TRAP_*，0 = 没有），原因 = dpre + 符号 dsym 的文本（-1 = 没有），出事时的调用链（函数号，行号）最里层在前
+  trap: i32,
+  dpre: [*]u8,
+  dsym: i32,
+  tf: [*]i32,
+  maxVec: i32,
+  maxDepth: i32,
+  // 当前调用的结果区地址；执行的语句数和上限；数值运算用的 Wasm 解释器状态（只借它的 numeric）
+  retAt: i32,
+  retVal: i32,
+  ctl: i32,
+  steps: i32,
+  maxSteps: i32,
+  ni: Interp.Inst,
+}
+
+// 视图（切片、str）：第一个元素的地址和元素个数
+pub struct View { addr: i32, n: i32 }
+
+pub fn new() Vm {
+  return Vm{
+    w: [], h: [], sp: 0, fp: 0, curFn: -1, size: [], gaddr: [], frameLen: [], slotStart: [], slotOff: [], slotInd: [], slotSz: [],
+    depth: 0, fnStack: [], lineStack: [], rv: [], trap: 0, dpre: [], dsym: -1, tf: [], maxVec: 0, maxDepth: MAX_DEPTH,
+    retAt: 0, retVal: 0, ctl: 0, steps: 0, maxSteps: 2000000000, ni: Interp.new(),
+  }
+}
+
+// ---------------------------------------------------------------- 内存
+
+fn growW(mut v: Vm, n: i32) {
+  if len(v.w) >= n { return }
+  var want = len(v.w) * 2
+  if want < n { want = n }
+  if want < 4096 { want = 4096 }
+  while len(v.w) < want { vec.push(mut v.w, 0) }
+}
+
+// 在栈顶之上留 n 个字（已清零），返回起点
+pub fn bump(mut v: Vm, n: i32) i32 {
+  let a = v.sp
+  v.sp += n
+  growW(mut v, v.sp)
+  for i in a..v.sp { v.w[i] = 0 }
+  return a
+}
+
+// 在堆里分配 n 个字（已清零），返回带 HB 的地址
+pub fn alloc(mut v: Vm, n: i32) i32 {
+  let a = len(v.h)
+  for i in 0..n { vec.push(mut v.h, 0) }
+  return HB + a
+}
+
+pub fn rd(mut v: Vm, a: i32) i32 {
+  if a >= HB {
+    if a - HB >= len(v.h) {
+      fail(mut v, TRAP_FAULT)
+      return 0
+    }
+    return v.h[a - HB]
+  }
+  if a < 0 || a >= len(v.w) {
+    fail(mut v, TRAP_FAULT)
+    return 0
+  }
+  return v.w[a]
+}
+
+pub fn wr(mut v: Vm, a: i32, x: i32) {
+  if a >= HB {
+    if a - HB >= len(v.h) {
+      fail(mut v, TRAP_FAULT)
+      return
+    }
+    v.h[a - HB] = x
+  } else {
+    if a < 0 || a >= len(v.w) {
+      fail(mut v, TRAP_FAULT)
+      return
+    }
+    v.w[a] = x
+  }
+}
+
+pub fn copyW(mut v: Vm, dst: i32, src: i32, n: i32) {
+  for i in 0..n {
+    let x = rd(mut v, src + i)
+    wr(mut v, dst + i, x)
+  }
+}
+
+pub fn zeroW(mut v: Vm, dst: i32, n: i32) {
+  for i in 0..n { wr(mut v, dst + i, 0) }
+}
+
+// ---------------------------------------------------------------- 类型的字数和偏移
+
+pub fn sz(mut v: Vm, mut t: T.Tys, ty: i32) i32 {
+  while len(v.size) <= ty { vec.push(mut v.size, -1) }
+  if v.size[ty] >= 0 { return v.size[ty] }
+  let k = T.kind(mut t, ty)
+  var n = 1
+  if k == T.K_UNIT {
+    n = 0
+  } else if k == T.K_STR || k == T.K_SLICE {
+    n = 2
+  } else if k == T.K_VEC {
+    n = 3
+  } else if k == T.K_ARRAY {
+    let e = T.elem(mut t, ty)
+    n = T.arrayLen(mut t, ty) * sz(mut v, mut t, e)
+  } else if k == T.K_STRUCT {
+    n = 0
+    for i in 0..T.fieldCount(mut t, ty) {
+      let f = T.fieldTy(mut t, ty, i)
+      n += sz(mut v, mut t, f)
+    }
+  } else if k == T.K_ENUM {
+    if !L.simpleEnum(mut t, ty) {
+      var most = 0
+      for tag in 0..T.variantCount(mut t, ty) {
+        var s = 0
+        for i in 0..T.variantFieldCount(mut t, ty, tag) {
+          let f = T.variantFieldTy(mut t, ty, tag, i)
+          s += sz(mut v, mut t, f)
+        }
+        if s > most { most = s }
+      }
+      n = 1 + most
+    }
+  }
+  v.size[ty] = n
+  return n
+}
+
+// 结构体第 index 个字段相对值起点的字偏移
+pub fn fieldW(mut v: Vm, mut t: T.Tys, ty: i32, index: i32) i32 {
+  var off = 0
+  for i in 0..index {
+    let f = T.fieldTy(mut t, ty, i)
+    off += sz(mut v, mut t, f)
+  }
+  return off
+}
+
+// 带数据的枚举：变体 tag 的第 index 个字段的字偏移（标签占第 0 个字）
+pub fn payloadW(mut v: Vm, mut t: T.Tys, ty: i32, tag: i32, index: i32) i32 {
+  var off = 1
+  for i in 0..index {
+    let f = T.variantFieldTy(mut t, ty, tag, i)
+    off += sz(mut v, mut t, f)
+  }
+  return off
+}
+
+// ---------------------------------------------------------------- 陷阱
+
+// 记下陷阱（只记第一个）和当时的调用链。原因 = pre 加上符号 sym 的文本
+pub fn raise(mut v: Vm, kind: i32, pre: []u8, sym: i32) {
+  if v.trap != 0 { return }
+  v.trap = kind
+  v.dpre = vec.copy(pre)
+  v.dsym = sym
+  var i = v.depth
+  while i > 0 {
+    i -= 1
+    vec.push(mut v.tf, v.fnStack[i])
+    vec.push(mut v.tf, v.lineStack[i])
+  }
+}
+
+pub fn fail(mut v: Vm, kind: i32) {
+  raise(mut v, kind, "", -1)
+}
+
+pub fn failWith(mut v: Vm, kind: i32, text: []u8) {
+  raise(mut v, kind, text, -1)
+}
+
+// index 5 out of range 0..3
+pub fn outOfRange(mut v: Vm, what: []u8, i: i32, n: i32) {
+  var t = vec.copy(what)
+  Text.append(mut t, " ")
+  let a = Text.fromInt(i)
+  Text.append(mut t, a)
+  Text.append(mut t, " out of range 0..")
+  let b = Text.fromInt(n)
+  Text.append(mut t, b)
+  raise(mut v, Trap.UNREACHABLE, t, -1)
+}
+
+// 无符号十进制文本
+pub fn utext(x: i32) [*]u8 {
+  if x >= 0 { return Text.fromInt(x) }
+  let u = u32(x)
+  let q = i32(u / 10)
+  let r = i32(u % 10)
+  var t = Text.fromInt(q)
+  vec.push(mut t, u8(48 + r))
+  return t
+}
+
+// 复制一个值（拥有的 [*]T 缓冲区也深复制：vec.copy 的元素本身可以拥有缓冲区）
+pub fn cloneTo(mut v: Vm, mut t: T.Tys, ty: i32, src: i32, dst: i32) {
+  let size = sz(mut v, mut t, ty)
+  copyW(mut v, dst, src, size)
+  if !L.hasVec(mut t, ty) { return }
+  let k = T.kind(mut t, ty)
+  if k == T.K_VEC {
+    let e = T.elem(mut t, ty)
+    let w = sz(mut v, mut t, e)
+    let n = rd(mut v, src + 1)
+    if n == 0 {
+      zeroW(mut v, dst, 3)
+      return
+    }
+    let from = rd(mut v, src)
+    let buf = alloc(mut v, n * w)
+    for i in 0..n { cloneTo(mut v, mut t, e, from + i * w, buf + i * w) }
+    wr(mut v, dst, buf)
+    wr(mut v, dst + 1, n)
+    wr(mut v, dst + 2, n)
+  } else if k == T.K_ARRAY {
+    let e = T.elem(mut t, ty)
+    let w = sz(mut v, mut t, e)
+    for i in 0..T.arrayLen(mut t, ty) { cloneTo(mut v, mut t, e, src + i * w, dst + i * w) }
+  } else if k == T.K_STRUCT {
+    for i in 0..T.fieldCount(mut t, ty) {
+      let f = T.fieldTy(mut t, ty, i)
+      let off = fieldW(mut v, mut t, ty, i)
+      cloneTo(mut v, mut t, f, src + off, dst + off)
+    }
+  } else if k == T.K_ENUM {
+    let tag = rd(mut v, src)
+    for i in 0..T.variantFieldCount(mut t, ty, tag) {
+      let f = T.variantFieldTy(mut t, ty, tag, i)
+      let off = payloadW(mut v, mut t, ty, tag, i)
+      cloneTo(mut v, mut t, f, src + off, dst + off)
+    }
+  }
+}
+
+// slice 3:1 out of range 0..4
+pub fn sliceRange(mut v: Vm, lo: i32, hi: i32, n: i32) {
+  var t = vec.copy("slice ")
+  let a = Text.fromInt(lo)
+  Text.append(mut t, a)
+  Text.append(mut t, ":")
+  let b = Text.fromInt(hi)
+  Text.append(mut t, b)
+  Text.append(mut t, " out of range 0..")
+  let c = Text.fromInt(n)
+  Text.append(mut t, c)
+  raise(mut v, Trap.UNREACHABLE, t, -1)
+}

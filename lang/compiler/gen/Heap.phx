@@ -1,0 +1,325 @@
+/*
+ * Heap：[*]T 的运行时支持。
+ *
+ * 内存布局：[数据区][栈，向下长，大小固定][堆，向上长，按需 memory.grow]。
+ * 堆从栈顶（stackTop）开始：[stackTop, stackTop + 128) 是 32 个空闲链表头（按缓冲区大小档位 k 索引，
+ * 缓冲区大小是 2^k 字节，k ≥ 4），后面是向上增长的缓冲区；堆顶放在 Wasm 全局变量 HEAP（下标 1）。
+ * 栈指针是全局变量 SP（下标 0），只和数据区下沿比较，所以栈和堆不会相撞。
+ * 堆顶要越过当前内存时用 memory.grow 要页（几何增长：至少增加当前页数的 1/4）；要不到才陷阱（内存耗尽）。
+ * 不拆分、不合并：释放的缓冲区挂回自己那一档的链表，下一次同档的分配先用它。
+ *
+ * 动态数组的头部在栈帧里（参考实现的 VEC_HEADER）：+0 缓冲区地址（0 = 空）、+4 元素个数、+8 档位 k。
+ */
+use O = ir/Ops
+use W = wasm/Model
+use S = base/Strs
+
+pub const SP: i32 = 0
+pub const HEAP: i32 = 1
+
+/// 各函数在 Wasm 函数下标空间里的位置，以及 $copy 的位置。
+pub struct Fns { copy: i32, alloc: i32, free: i32, reserve: i32, vcopy: i32 }
+
+/// 四个手写函数的类型号。
+pub struct Types { alloc: i32, free: i32, reserve: i32, vcopy: i32 }
+
+// —— 指令拼接：一条指令 = 操作码字 + 立即数字，写进扁平体 ——
+fn g(mut b: [*]i32, i: i32) { vec.push(mut b, O.LOCAL_GET); vec.push(mut b, i) }
+fn setl(mut b: [*]i32, i: i32) { vec.push(mut b, O.LOCAL_SET); vec.push(mut b, i) }
+fn ci(mut b: [*]i32, v: i32) { vec.push(mut b, O.I32_CONST); vec.push(mut b, v) }
+fn op(mut b: [*]i32, o: i32) { vec.push(mut b, o) }
+fn load(mut b: [*]i32, off: i32) {
+  vec.push(mut b, O.I32_LOAD)
+  vec.push(mut b, 2)
+  vec.push(mut b, off)
+}
+fn store(mut b: [*]i32, off: i32) {
+  vec.push(mut b, O.I32_STORE)
+  vec.push(mut b, 2)
+  vec.push(mut b, off)
+}
+fn gg(mut b: [*]i32, i: i32) { vec.push(mut b, O.GLOBAL_GET); vec.push(mut b, i) }
+fn gs(mut b: [*]i32, i: i32) { vec.push(mut b, O.GLOBAL_SET); vec.push(mut b, i) }
+fn call(mut b: [*]i32, f: i32) { vec.push(mut b, O.CALL); vec.push(mut b, f) }
+fn size(mut b: [*]i32) { vec.push(mut b, O.MEMORY_SIZE) }
+fn grow(mut b: [*]i32) { vec.push(mut b, O.MEMORY_GROW) }
+// 条件为真就陷阱：if (empty) { unreachable } end
+fn trapIf(mut b: [*]i32) {
+  vec.push(mut b, O.IF)
+  vec.push(mut b, W.EMPTY_BLOCK)
+  vec.push(mut b, O.UNREACHABLE)
+  vec.push(mut b, O.END)
+}
+// if 的两种块类型
+fn ifI32(mut b: [*]i32) {
+  vec.push(mut b, O.IF)
+  vec.push(mut b, W.I32)
+}
+fn ifVoid(mut b: [*]i32) {
+  vec.push(mut b, O.IF)
+  vec.push(mut b, W.EMPTY_BLOCK)
+}
+fn elseMark(mut b: [*]i32) { vec.push(mut b, O.ELSE) }
+fn end(mut b: [*]i32) { vec.push(mut b, O.END) }
+
+/// 返回的顺序固定：alloc、free、reserve、vcopy。
+pub fn funcs(dataEnd: i32, fns: Fns, ty: Types, mut s: S.Strs) [*]W.Func {
+  let nAlloc = S.intern(mut s, "$alloc")
+  let nFree = S.intern(mut s, "$free")
+  let nReserve = S.intern(mut s, "$reserve")
+  let nVcopy = S.intern(mut s, "$vcopy")
+  // dataEnd 参数其实是堆的起点（栈顶）：空闲链表头放在这里
+  // $alloc(k) → 地址
+  //   局部变量：0 = k, 1 = 链表头的地址, 2 = 链表头, 3 = 新缓冲区, 4 = 新堆顶, 5 = 当前内存字节数, 6 = 还缺的页数
+  var allocBody: [*]i32 = []
+  ci(mut allocBody, dataEnd)
+  g(mut allocBody, 0)
+  ci(mut allocBody, 2)
+  op(mut allocBody, O.I32_SHL)
+  op(mut allocBody, O.I32_ADD)
+  setl(mut allocBody, 1)
+  g(mut allocBody, 1)
+  load(mut allocBody, 0)
+  setl(mut allocBody, 2)
+  g(mut allocBody, 2)
+  ifI32(mut allocBody)
+  g(mut allocBody, 1)
+  g(mut allocBody, 2)
+  load(mut allocBody, 0)
+  store(mut allocBody, 0)
+  g(mut allocBody, 2)
+  elseMark(mut allocBody)
+  gg(mut allocBody, HEAP)
+  setl(mut allocBody, 3)
+  g(mut allocBody, 3)
+  ci(mut allocBody, 1)
+  g(mut allocBody, 0)
+  op(mut allocBody, O.I32_SHL)
+  op(mut allocBody, O.I32_ADD)
+  setl(mut allocBody, 4)
+  // 地址回绕（档位太大）就是耗尽
+  g(mut allocBody, 4)
+  g(mut allocBody, 3)
+  op(mut allocBody, O.I32_LT_U)
+  trapIf(mut allocBody)
+  // 放不下就 memory.grow：先试几何增长（至少增加当前页数的 1/4），不行再只要缺的页数；都不行才陷阱
+  size(mut allocBody)
+  ci(mut allocBody, 16)
+  op(mut allocBody, O.I32_SHL)
+  setl(mut allocBody, 5)
+  g(mut allocBody, 4)
+  g(mut allocBody, 5)
+  op(mut allocBody, O.I32_GT_U)
+  ifVoid(mut allocBody)
+  g(mut allocBody, 4)
+  g(mut allocBody, 5)
+  op(mut allocBody, O.I32_SUB)
+  ci(mut allocBody, 65535)
+  op(mut allocBody, O.I32_ADD)
+  ci(mut allocBody, 16)
+  op(mut allocBody, O.I32_SHR_U)
+  setl(mut allocBody, 6)
+  size(mut allocBody)
+  ci(mut allocBody, 2)
+  op(mut allocBody, O.I32_SHR_U)
+  g(mut allocBody, 6)
+  op(mut allocBody, O.I32_LT_U)
+  ifI32(mut allocBody)
+  g(mut allocBody, 6)
+  elseMark(mut allocBody)
+  size(mut allocBody)
+  ci(mut allocBody, 2)
+  op(mut allocBody, O.I32_SHR_U)
+  end(mut allocBody)
+  grow(mut allocBody)
+  ci(mut allocBody, -1)
+  op(mut allocBody, O.I32_EQ)
+  ifVoid(mut allocBody)
+  g(mut allocBody, 6)
+  grow(mut allocBody)
+  ci(mut allocBody, -1)
+  op(mut allocBody, O.I32_EQ)
+  trapIf(mut allocBody)
+  end(mut allocBody)
+  end(mut allocBody)
+  g(mut allocBody, 4)
+  gs(mut allocBody, HEAP)
+  g(mut allocBody, 3)
+  end(mut allocBody)
+  var allocLocals: [*]i32 = []
+  for i in 0..6 { vec.push(mut allocLocals, W.I32) }
+  let alloc = W.Func{ ty: ty.alloc, locals: move allocLocals, name: nAlloc, body: move allocBody, lines: [] }
+
+  // $free(addr, k)：addr 为 0 什么也不做
+  //   局部变量：0 = addr, 1 = k, 2 = 链表头的地址
+  var freeBody: [*]i32 = []
+  g(mut freeBody, 0)
+  ifVoid(mut freeBody)
+  ci(mut freeBody, dataEnd)
+  g(mut freeBody, 1)
+  ci(mut freeBody, 2)
+  op(mut freeBody, O.I32_SHL)
+  op(mut freeBody, O.I32_ADD)
+  setl(mut freeBody, 2)
+  g(mut freeBody, 0)
+  g(mut freeBody, 2)
+  load(mut freeBody, 0)
+  store(mut freeBody, 0)
+  g(mut freeBody, 2)
+  g(mut freeBody, 0)
+  store(mut freeBody, 0)
+  end(mut freeBody)
+  var freeLocals: [*]i32 = []
+  vec.push(mut freeLocals, W.I32)
+  let fr = W.Func{ ty: ty.free, locals: move freeLocals, name: nFree, body: move freeBody, lines: [] }
+
+  // $reserve(H, stride)：保证头部 H 的缓冲区还能再放一个元素（必要时倍增扩容，旧内容搬过去）
+  //   局部变量：0 = H, 1 = stride, 2 = len, 3 = k, 4 = 需要的字节数, 5 = 新档位, 6 = 新缓冲区
+  var resBody: [*]i32 = []
+  g(mut resBody, 0)
+  load(mut resBody, 4)
+  setl(mut resBody, 2)
+  g(mut resBody, 0)
+  load(mut resBody, 8)
+  setl(mut resBody, 3)
+  g(mut resBody, 2)
+  ci(mut resBody, 1)
+  op(mut resBody, O.I32_ADD)
+  g(mut resBody, 1)
+  op(mut resBody, O.I32_MUL)
+  setl(mut resBody, 4)
+  // 放得下：k != 0 并且 need <= 2^k
+  g(mut resBody, 3)
+  op(mut resBody, O.I32_EQZ)
+  ifI32(mut resBody)
+  ci(mut resBody, 0)
+  elseMark(mut resBody)
+  g(mut resBody, 4)
+  ci(mut resBody, 1)
+  g(mut resBody, 3)
+  op(mut resBody, O.I32_SHL)
+  op(mut resBody, O.I32_LE_U)
+  end(mut resBody)
+  op(mut resBody, O.I32_EQZ)
+  ifVoid(mut resBody)
+  // 第一次分配：档位按需要的字节数取，至少 4（16 字节）；元素比 16 字节大时不能固定给 16。
+  // 以后每次扩容档位加 1 就够：旧缓冲区至少放得下一个元素，所以 need <= 2^k + stride <= 2^(k+1)
+  g(mut resBody, 3)
+  op(mut resBody, O.I32_EQZ)
+  ifVoid(mut resBody)
+  ci(mut resBody, 32)
+  g(mut resBody, 4)
+  ci(mut resBody, 1)
+  op(mut resBody, O.I32_SUB)
+  op(mut resBody, O.I32_CLZ)
+  op(mut resBody, O.I32_SUB)
+  setl(mut resBody, 5)
+  g(mut resBody, 5)
+  ci(mut resBody, 4)
+  op(mut resBody, O.I32_LT_U)
+  ifVoid(mut resBody)
+  ci(mut resBody, 4)
+  setl(mut resBody, 5)
+  end(mut resBody)
+  elseMark(mut resBody)
+  g(mut resBody, 3)
+  ci(mut resBody, 1)
+  op(mut resBody, O.I32_ADD)
+  setl(mut resBody, 5)
+  end(mut resBody)
+  g(mut resBody, 5)
+  call(mut resBody, fns.alloc)
+  setl(mut resBody, 6)
+  // 旧内容按字搬（长度向上取到 4 的倍数；旧缓冲区至少 16 字节，读得到）
+  g(mut resBody, 6)
+  g(mut resBody, 0)
+  load(mut resBody, 0)
+  g(mut resBody, 2)
+  g(mut resBody, 1)
+  op(mut resBody, O.I32_MUL)
+  ci(mut resBody, 3)
+  op(mut resBody, O.I32_ADD)
+  ci(mut resBody, -4)
+  op(mut resBody, O.I32_AND)
+  call(mut resBody, fns.copy)
+  g(mut resBody, 0)
+  load(mut resBody, 0)
+  g(mut resBody, 3)
+  call(mut resBody, fns.free)
+  g(mut resBody, 0)
+  g(mut resBody, 6)
+  store(mut resBody, 0)
+  g(mut resBody, 0)
+  g(mut resBody, 5)
+  store(mut resBody, 8)
+  end(mut resBody)
+  var resLocals: [*]i32 = []
+  for i in 0..5 { vec.push(mut resLocals, W.I32) }
+  let reserve = W.Func{ ty: ty.reserve, locals: move resLocals, name: nReserve, body: move resBody, lines: [] }
+
+  // $vcopy(H, srcAddr, n, stride)：H 变成 n 个元素的新缓冲区，内容是 src 的副本；n = 0 不分配
+  //   局部变量：0 = H, 1 = src, 2 = n, 3 = stride, 4 = 字节数, 5 = 档位, 6 = 新缓冲区
+  var vcBody: [*]i32 = []
+  g(mut vcBody, 2)
+  op(mut vcBody, O.I32_EQZ)
+  ifVoid(mut vcBody)
+  g(mut vcBody, 0)
+  ci(mut vcBody, 0)
+  store(mut vcBody, 0)
+  g(mut vcBody, 0)
+  ci(mut vcBody, 0)
+  store(mut vcBody, 4)
+  g(mut vcBody, 0)
+  ci(mut vcBody, 0)
+  store(mut vcBody, 8)
+  elseMark(mut vcBody)
+  g(mut vcBody, 2)
+  g(mut vcBody, 3)
+  op(mut vcBody, O.I32_MUL)
+  setl(mut vcBody, 4)
+  ci(mut vcBody, 32)
+  g(mut vcBody, 4)
+  ci(mut vcBody, 1)
+  op(mut vcBody, O.I32_SUB)
+  op(mut vcBody, O.I32_CLZ)
+  op(mut vcBody, O.I32_SUB)
+  setl(mut vcBody, 5)
+  g(mut vcBody, 5)
+  ci(mut vcBody, 4)
+  op(mut vcBody, O.I32_LT_U)
+  ifVoid(mut vcBody)
+  ci(mut vcBody, 4)
+  setl(mut vcBody, 5)
+  end(mut vcBody)
+  g(mut vcBody, 5)
+  call(mut vcBody, fns.alloc)
+  setl(mut vcBody, 6)
+  g(mut vcBody, 6)
+  g(mut vcBody, 1)
+  g(mut vcBody, 4)
+  ci(mut vcBody, 3)
+  op(mut vcBody, O.I32_ADD)
+  ci(mut vcBody, -4)
+  op(mut vcBody, O.I32_AND)
+  call(mut vcBody, fns.copy)
+  g(mut vcBody, 0)
+  g(mut vcBody, 6)
+  store(mut vcBody, 0)
+  g(mut vcBody, 0)
+  g(mut vcBody, 2)
+  store(mut vcBody, 4)
+  g(mut vcBody, 0)
+  g(mut vcBody, 5)
+  store(mut vcBody, 8)
+  end(mut vcBody)
+  var vcLocals: [*]i32 = []
+  for i in 0..3 { vec.push(mut vcLocals, W.I32) }
+  let vcopy = W.Func{ ty: ty.vcopy, locals: move vcLocals, name: nVcopy, body: move vcBody, lines: [] }
+
+  var out: [*]W.Func = []
+  vec.push(mut out, move alloc)
+  vec.push(mut out, move fr)
+  vec.push(mut out, move reserve)
+  vec.push(mut out, move vcopy)
+  return out
+}

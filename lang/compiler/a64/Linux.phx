@@ -1,0 +1,45 @@
+/*
+ * Linux：AArch64 Linux 用户态的运行环境（静态 ELF，不依赖任何库，直接用系统调用）。
+ * 和 a64/Bare 回答同一组问题：
+ *   prologue   内核已经建好页表、开了 MMU 和浮点单元，所以只做两件事：记下内核给的初始 sp（argc/argv 在那里，
+ *              Sys.call 取命令行要用）；设 FPCR.DN（和裸机一样，NaN 一律是默认 NaN，结果才与 Wasm 解释器一致）
+ *   exit       exit_group(退出码)；退出码只剩低 8 位，陷阱仍是 128 + 陷阱码
+ *   call       Sys.call 的函数体：把 sys/Sys 用的 semihosting 操作翻成 Linux 系统调用（见下）
+ *
+ * Sys.call 的块里指针是绝对地址（Sys.ptr 给的 x27 + 缓冲区），镜像装在 4 GiB 以下（Abi.LINUX_BASE），所以 32 位字够用，
+ * 取出来就能直接交给内核。操作与系统调用的对应见 a64/Posix（和 macOS 共用）。
+ */
+use Buf = codegen/Buf
+use Isa = a64/Isa
+use St = a64/State
+use Cg = codegen/State
+use Abi = a64/Abi
+use Frame = a64/Frame
+use Env = base/Env
+use Posix = a64/Posix
+
+const T0: i32 = Frame.T0
+const T1: i32 = Frame.T1
+
+const X8: i32 = 8
+
+pub fn prologue(mut g: Cg.G, base: i32, sh: i32) {
+  Buf.li(mut g.e, T0, base + Abi.HOST_PAGE + sh)
+  Buf.ins(mut g.e, Isa.addiX(T1, Isa.SP, 0))
+  Buf.ins(mut g.e, Isa.strx(T1, 0, T0))
+  Buf.li(mut g.e, T1, 0x2000000)
+  Buf.ins(mut g.e, Isa.msr(Isa.FPCR, T1))
+}
+
+pub fn exit(mut g: Cg.G, code: i32, extra: i32) {
+  if extra != 0 { Buf.ins(mut g.e, Isa.addi(code, code, extra)) }
+  if code != Frame.A0 { Buf.ins(mut g.e, Isa.mov(Frame.A0, code)) }
+  Buf.ins(mut g.e, Isa.movz(X8, 94, 0))
+  Buf.ins(mut g.e, Isa.svc(0))
+  Buf.ins(mut g.e, Isa.halt())
+}
+
+// Sys.call 的函数体：流程与 macOS 共用（a64/Posix），这里只选环境
+pub fn call() [*]i32 {
+  return Posix.call(Env.LINUX)
+}

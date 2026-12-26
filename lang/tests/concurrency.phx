@@ -1,0 +1,27 @@
+// Deterministic tabulation (`par`). The implementation is serial in 0.1.0;
+// the results are specified to be independent of evaluation order.
+
+pure fn square(x: i32) i32 { return x * x }
+
+test "par over a range" {
+  let a = par i in 0..5 { square(i) }
+  assert(len(a) == 5)
+  assert(a[0] == 0)
+  assert(a[4] == 16)
+}
+
+test "par range starts above zero" {
+  let a = par i in 3..6 { i }
+  assert(a[0] == 3)
+  assert(a[2] == 5)
+}
+
+test "empty par range" {
+  let a = par i in 2..2 { i }
+  assert(len(a) == 0)
+}
+
+test "par with f32" {
+  let a = par i in 0..4 { f32(i) * 0.5 }
+  assert(i32(a[3] * 10.0) == 15)
+}

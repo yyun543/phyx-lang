@@ -1,0 +1,35 @@
+/*
+ * Linux：x86-64 Linux 用户态的运行环境（静态 ELF，不依赖任何库，直接 `syscall`）。
+ * 和 a64/Linux、rv64/Linux 回答同一组问题（分派在 x64/Os）：
+ *   prologue   把内核给的初始 rsp 存进宿主页（argc/argv 在那里，Sys.call 取命令行要用）。浮点单元内核已经开好，
+ *              SSE 的 MXCSR 默认屏蔽所有异常，NaN 的位型由生成的代码统一成规范 NaN（见 x64/Num），所以不需要别的准备
+ *   exit       exit_group(退出码)；退出码只剩低 8 位，陷阱仍是 128 + 陷阱码
+ *   call       Sys.call 的函数体：把 sys/Sys 用的 semihosting 操作翻成 Linux 系统调用（见下）
+ *
+ * 系统调用约定：号码放 rax，参数 rdi、rsi、rdx、r10、r8、r9，结果在 rax，内核只破坏 rax、rcx、r11。号码表在 base/LinuxX64。
+ * Sys.call 的函数体和 macOS 共用（x64/Posix），这里只选环境。
+ */
+use Buf = codegen/Buf
+use Emit = x64/Emit
+use Isa = x64/Isa
+use Cg = codegen/State
+use Env = base/Env
+use Abi = x64/Abi
+use State = x64/State
+use Posix = x64/Posix
+
+pub fn prologue(mut g: Cg.G, base: i32, sh: i32) {
+  State.laAbs(mut g, Isa.RAX, base, Abi.HOST_PAGE + sh)
+  Emit.ins(mut g.e, Isa.str64(Isa.RSP, Isa.RAX, -1, 1, 0))
+}
+
+pub fn exit(mut g: Cg.G, code: i32, extra: i32) {
+  if extra != 0 { Emit.ins(mut g.e, Isa.addRI(code, extra)) }
+  Emit.ins(mut g.e, Isa.movRR(Isa.RDI, code))
+  Posix.invoke(mut g.e, Env.LINUX, Posix.F_EXIT)
+  Emit.ins(mut g.e, Isa.ud2())
+}
+
+pub fn call() [*]i32 {
+  return Posix.call(Env.LINUX)
+}

@@ -1,0 +1,356 @@
+/*
+ * Symbols：把一个 RV32 地址说成人和 AI 都读得懂的位置，再把运行中的指令数归到函数上
+ * 。
+ *
+ * 业界的做法是调试信息放在镜像之外的旁路表里（DWARF 的 .debug_line、Wasm 的 name section）：运行的机器不带它，
+ * 出事时才用它翻译地址。表由 backend/Translate 的输出（函数地址、栈帧、行号表）和模块的函数名生成。
+ *
+ * 位置的写法只有一种：`函数名 line 行号`；没有行号时 `函数名 +偏移`；不属于任何函数的地址写 `0x…`。
+ *
+ *   var sym = Symbols.build(mut m, mut s, out)          // m 是翻译用的模块，out 是 Translate.translate 的结果
+ *   let w = Symbols.where(mut sym, pc)                  // "Main.f line 3"
+ *   var prof = Symbols.newProfile()
+ *   Symbols.sample(mut prof, mut sym, pc)               // 每执行一条指令喂一次 pc
+ *   let site = Symbols.trapSite(mut sym, mut cpu)       // 停机在陷阱桩时，还原出事的位置和调用链
+ */
+use Cpu = rv32/Cpu
+use Bus = rv32/Bus
+use Place = observe/Place
+use Strs = base/Strs
+use Text = std/Text
+use Wasm = wasm/Model
+use Translate = backend/Translate
+use Bytes = std/Bytes
+
+// 调用链最多走这么多层（栈 512 KiB，最小的帧 16 字节，不会更深）
+const MAX_DEPTH: i32 = 40000
+
+pub struct Sym {
+  // 按地址升序的函数：地址、Wasm 下标
+  start: [*]i32,
+  index: [*]i32,
+  // 每个 Wasm 函数下标的名字（没有名字的是空串）和栈帧字节数
+  names: [*][*]u8,
+  frames: [*]i32,
+  // 代码区结尾：最后一个函数之后是静态数据和运行库
+  codeEnd: i32,
+  // 地址 → 行号（升序的地址，一一对应）
+  lineAddr: [*]i32,
+  lineVal: [*]i32,
+}
+
+pub fn build(mut m: Wasm.Module, mut s: Strs.Strs, mut out: Translate.Out) Sym {
+  var sym = Sym{start: [], index: [], names: [], frames: [], codeEnd: out.globalsAddr, lineAddr: [], lineVal: []}
+  let nImp = len(m.imports)
+  for i in 0..nImp {
+    vec.push(mut sym.names, [])
+    vec.push(mut sym.frames, 0)
+  }
+  for i in 0..len(m.funcs) {
+    if m.funcs[i].name >= 0 {
+      vec.push(mut sym.names, Strs.copy(mut s, m.funcs[i].name))
+    } else {
+      vec.push(mut sym.names, [])
+    }
+    vec.push(mut sym.frames, out.frames[nImp + i])
+  }
+  // 用户函数（非导入）按地址排序；翻译器按下标顺序排放，所以下标顺序就是地址顺序
+  for i in 0..len(m.funcs) {
+    vec.push(mut sym.start, out.funcAddr[nImp + i])
+    vec.push(mut sym.index, nImp + i)
+  }
+  for q in 0..len(out.lineAddr) {
+    vec.push(mut sym.lineAddr, out.lineAddr[q])
+    vec.push(mut sym.lineVal, out.lineVal[q])
+  }
+  return sym
+}
+
+// 地址落在哪个函数里（返回在 sym.start 里的位置）；不在任何函数里（桩、数据、运行库）返回 -1
+pub fn funcAt(mut sym: Sym, pc: i32) i32 {
+  var lo = 0
+  var hi = len(sym.start) - 1
+  var best = -1
+  while lo <= hi {
+    let mid = (lo + hi) / 2
+    if u32(sym.start[mid]) <= u32(pc) {
+      best = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  if best < 0 { return -1 }
+  if best == len(sym.start) - 1 && u32(pc) >= u32(sym.codeEnd) { return -1 }
+  return best
+}
+
+pub fn funcName(mut sym: Sym, k: i32) [*]u8 {
+  let idx = sym.index[k]
+  if len(sym.names[idx]) > 0 { return vec.copy(sym.names[idx]) }
+  var t = vec.copy("f")
+  let n = Text.fromInt(idx)
+  Text.append(mut t, n)
+  return t
+}
+
+pub fn frameBytes(mut sym: Sym, k: i32) i32 {
+  return sym.frames[sym.index[k]]
+}
+
+// 地址 pc 的源码行号；没有返回 0
+pub fn lineOf(mut sym: Sym, pc: i32) i32 {
+  var lo = 0
+  var hi = len(sym.lineAddr) - 1
+  while lo <= hi {
+    let mid = (lo + hi) / 2
+    if sym.lineAddr[mid] == pc { return sym.lineVal[mid] }
+    if u32(sym.lineAddr[mid]) < u32(pc) {
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return 0
+}
+
+// 一句话：Main.f line 3 / Main.f +0x1c / 0x1234
+pub fn where(mut sym: Sym, pc: i32) [*]u8 {
+  let k = funcAt(mut sym, pc)
+  if k < 0 { return Bytes.hex0x(pc) }
+  var t = funcName(mut sym, k)
+  let line = lineOf(mut sym, pc)
+  if line > 0 {
+    let a = vec.copy(" line ")
+    Text.append(mut t, a)
+    let n = Text.fromInt(line)
+    Text.append(mut t, n)
+  } else {
+    let a = vec.copy(" +")
+    Text.append(mut t, a)
+    let h = Bytes.hex0x(pc - sym.start[k])
+    Text.append(mut t, h)
+  }
+  return t
+}
+
+// ---------------------------------------------------------------- 剖析
+
+// 一次剖析：每个位置执行了多少条指令。采样时只做两次二分查找和两次加一（按函数下标、按行表项下标计数），
+// 名字在出结果时才合并成字符串，所以几百万步的运行也不慢。
+pub struct Profile {
+  total: i32,
+  fnHits: [*]i32,
+  otherHits: i32,
+  lineHits: [*]i32,
+  other: [*]u8,
+}
+
+// other：不属于任何函数的地址叫什么，例如运行库叫 runtime
+pub fn newProfile(mut sym: Sym, other: []u8) Profile {
+  var fh: [*]i32 = []
+  for i in 0..len(sym.start) { vec.push(mut fh, 0) }
+  var lh: [*]i32 = []
+  for i in 0..len(sym.lineAddr) { vec.push(mut lh, 0) }
+  return Profile{total: 0, fnHits: move fh, otherHits: 0, lineHits: move lh, other: vec.copy(other)}
+}
+
+// 行表里恰好等于 pc 的项的下标，没有返回 -1
+fn lineSlot(mut sym: Sym, pc: i32) i32 {
+  var lo = 0
+  var hi = len(sym.lineAddr) - 1
+  while lo <= hi {
+    let mid = (lo + hi) / 2
+    if sym.lineAddr[mid] == pc { return mid }
+    if u32(sym.lineAddr[mid]) < u32(pc) {
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return -1
+}
+
+pub fn sample(mut p: Profile, mut sym: Sym, pc: i32) {
+  p.total += 1
+  let k = funcAt(mut sym, pc)
+  if k < 0 {
+    p.otherHits += 1
+    return
+  }
+  p.fnHits[k] += 1
+  let q = lineSlot(mut sym, pc)
+  if q >= 0 { p.lineHits[q] += 1 }
+}
+
+fn same(a: []u8, b: []u8) bool {
+  if len(a) != len(b) { return false }
+  for i in 0..len(a) { if a[i] != b[i] { return false } }
+  return true
+}
+
+fn bump(mut names: [*][*]u8, mut counts: [*]i32, key: []u8, n: i32) {
+  for i in 0..len(names) {
+    if same(names[i], key) {
+      counts[i] += n
+      return
+    }
+  }
+  vec.push(mut names, vec.copy(key))
+  vec.push(mut counts, n)
+}
+
+pub struct Table { names: [*][*]u8, counts: [*]i32 }
+
+// 按函数归类的结果（名字相同的合并），次数从多到少，同次数按名字排序
+pub fn byFunction(mut p: Profile, mut sym: Sym) Table {
+  var t = Table{names: [], counts: []}
+  for k in 0..len(p.fnHits) {
+    if p.fnHits[k] > 0 {
+      let name = funcName(mut sym, k)
+      bump(mut t.names, mut t.counts, name, p.fnHits[k])
+    }
+  }
+  if p.otherHits > 0 { bump(mut t.names, mut t.counts, p.other, p.otherHits) }
+  return sorted(mut t)
+}
+
+// 按源码行归类的结果（只有带行号的位置），次数从多到少
+pub fn byLine(mut p: Profile, mut sym: Sym) Table {
+  var t = Table{names: [], counts: []}
+  for q in 0..len(p.lineHits) {
+    if p.lineHits[q] > 0 {
+      let w = where(mut sym, sym.lineAddr[q])
+      bump(mut t.names, mut t.counts, w, p.lineHits[q])
+    }
+  }
+  return sorted(mut t)
+}
+
+fn sorted(mut t: Table) Table {
+  let idx = order(mut t.names, t.counts)
+  var out = Table{names: [], counts: []}
+  for q in 0..len(idx) {
+    vec.push(mut out.names, vec.copy(t.names[idx[q]]))
+    vec.push(mut out.counts, t.counts[idx[q]])
+  }
+  return out
+}
+
+// 按次数从多到少、同次数按名字排序的下标
+pub fn order(mut names: [*][*]u8, counts: []i32) [*]i32 {
+  var idx: [*]i32 = []
+  for i in 0..len(counts) { vec.push(mut idx, i) }
+  var i = 1
+  while i < len(idx) {
+    let v = idx[i]
+    var j = i
+    while j > 0 && before(mut names, counts, v, idx[j - 1]) {
+      idx[j] = idx[j - 1]
+      j -= 1
+    }
+    idx[j] = v
+    i += 1
+  }
+  return idx
+}
+
+// a 排在 b 前面：次数多的在前；同次数按名字的字节序
+fn before(mut names: [*][*]u8, counts: []i32, a: i32, b: i32) bool {
+  if counts[a] != counts[b] { return counts[a] > counts[b] }
+  var i = 0
+  while i < len(names[a]) && i < len(names[b]) {
+    if names[a][i] != names[b][i] { return names[a][i] < names[b][i] }
+    i += 1
+  }
+  return len(names[a]) < len(names[b])
+}
+
+// 一行文字：KCOST profile 那样的标签格式，函数名=次数，信息密度高、可 grep
+pub fn profileLine(mut p: Profile, mut sym: Sym, top: i32) [*]u8 {
+  var t = vec.copy("total=")
+  let n = Text.fromInt(p.total)
+  Text.append(mut t, n)
+  var f = byFunction(mut p, mut sym)
+  var shown = len(f.names)
+  if shown > top { shown = top }
+  for q in 0..shown {
+    let sp = vec.copy(" ")
+    Text.append(mut t, sp)
+    Text.append(mut t, f.names[q])
+    let eq = vec.copy("=")
+    Text.append(mut t, eq)
+    let c = Text.fromInt(f.counts[q])
+    Text.append(mut t, c)
+  }
+  return t
+}
+
+// ---------------------------------------------------------------- 陷阱位置
+
+pub struct TrapSite { at: [*]u8, stack: [*][*]u8 }
+
+// 出陷阱时的现场：陷阱发生在哪、是从哪里调用来的。
+// 陷阱桩只做 j 和写邮箱，所以停机时 pc 在桩里，不是出事的地方。出事的地方是控制转移记录里
+// “跳进本函数的陷阱桩”那一跳的来源：它就是那条检查指令。调用链用 ra 和栈还原：
+// 每个函数把 ra 存在自己栈帧最高的字里，所以从当前 sp 往上，每一帧的最后一个字就是调用者里的返回地址。
+pub fn trapSite(mut sym: Sym, mut c: Cpu.Cpu) TrapSite {
+  let br = Cpu.recentBranches(mut c)
+  var at = where(mut sym, c.pc)
+  var innermost = -1
+  var k = len(br) / 2
+  while k > 0 {
+    k -= 1
+    let from = br[2 * k]
+    let to = br[2 * k + 1]
+    let f = funcAt(mut sym, from)
+    if f >= 0 && funcAt(mut sym, to) == f && u32(to) > u32(from) {
+      at = where(mut sym, from)
+      innermost = f
+      k = 0
+    }
+  }
+  var site = TrapSite{at: move at, stack: []}
+  if innermost < 0 { return move site }
+  var sp = c.x[2]
+  var cur = innermost
+  // 栈溢出的陷阱出在序言里（addi sp 之后的第一条分支，还没来得及存 ra）：这时调用者的返回地址还在 ra 里，
+  // 本函数的帧是空的，直接越过它
+  var inPrologue = false
+  for q in 0..len(br) / 2 {
+    if br[2 * q] == sym.start[innermost] + 4 { inPrologue = true }
+  }
+  if inPrologue && frameBytes(mut sym, cur) > 0 {
+    let ra = c.x[1]
+    let caller = funcAt(mut sym, ra - 4)
+    if caller < 0 { return move site }
+    let w = where(mut sym, ra - 4)
+    vec.push(mut site.stack, move w)
+    sp += frameBytes(mut sym, cur)
+    cur = caller
+  }
+  var depth = 0
+  while depth < MAX_DEPTH {
+    let F = frameBytes(mut sym, cur)
+    if F == 0 { return move site }
+    let slot = sp + F - 4
+    if !Bus.inRange(len(c.mem), slot, 4) { return move site }
+    let ra = Bus.load(c.mem, slot, 4)
+    let caller = funcAt(mut sym, ra - 4)
+    if caller < 0 { return move site }
+    let w = where(mut sym, ra - 4)
+    vec.push(mut site.stack, move w)
+    sp += F
+    cur = caller
+    depth += 1
+  }
+  return move site
+}
+
+// 一句话：Main.g line 2 (called from Main.f line 6 <- Main.h line 3)
+pub fn showTrapSite(mut s: TrapSite) [*]u8 {
+  var frames: [*][*]u8 = []
+  vec.push(mut frames, vec.copy(s.at))
+  for i in 0..len(s.stack) { vec.push(mut frames, vec.copy(s.stack[i])) }
+  return Place.format(mut frames)
+}

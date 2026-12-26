@@ -1,0 +1,28 @@
+/*
+ * Sysimp：AArch64 目标上 sys/Sys 三个 extern fn 是哪几个，以及其中和运行环境无关的函数体。
+ *
+ *   call(op, blk, len)   x0 = 操作号，x1 = 块在线性内存里的地址，x2 = 块的字节数：一次宿主调用，和环境有关，
+ *                        函数体在 a64/Bare（semihosting）和 a64/Linux（系统调用），分派在 a64/Os
+ *   ptr(buf, len)        x0 = buf 的绝对地址 = x27 + buf（macOS 上是 buf 本身，见下）
+ *   dirent()             目录记录里类型字节的偏移（名字紧跟在后面），见 SysFns.direntType；裸机列不了目录，返回 -1
+ *
+ * 函数体位置无关、以 ret 结束；只破坏 x0..x6（栈槽寄存器，调用者已经保存了活的那些）。
+ */
+use Isa = a64/Isa
+use SysFns = base/SysFns
+use Frame = a64/Frame
+use Env = base/Env
+
+// 和环境无关的函数体（k 不是 CALL）
+pub fn body(k: i32, os: i32) [*]i32 {
+  var w: [*]i32 = []
+  if k == SysFns.PTR {
+    // macOS 的线性内存在 4 GiB 之上，绝对地址装不进 i32：Sys.ptr 原样返回偏移，a64/Posix 用的时候再加基址
+    if os != Env.MACOS { vec.push(mut w, Isa.addUxtw(0, Frame.MEMBASE, 0)) }
+  } else {
+    let v = SysFns.direntType(os)
+    if v < 0 { vec.push(mut w, Isa.movn(0, 0, 0)) } else { vec.push(mut w, Isa.movz(0, v, 0)) }
+  }
+  vec.push(mut w, Isa.ret())
+  return w
+}

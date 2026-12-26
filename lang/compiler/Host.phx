@@ -1,0 +1,35 @@
+/*
+ * Host：Phyx 程序与宿主的固定接口（，M7）。
+ *
+ * 参数只有标量和字节切片，没有新语法，也不需要运行时。宿主驱动、程序是无状态的 handler：
+ * 宿主把一个请求放进来，程序算出应答，宿主取走。切片按（地址, 长度）传给宿主，
+ * 宿主直接读写线性内存；不同宿主各自提供一薄适配层，语义见下。
+ *
+ *   recv(buf)  把下一个请求写进 buf，返回写入的字节数；没有请求了返回 -1；
+ *              请求比 buf 长时只写 len(buf) 个字节，返回值仍是 len(buf)（截断，不报错）。
+ *   send(buf)  发出一个应答（buf 的全部内容），返回 0。
+ *   now()      毫秒级单调时钟（低 32 位，回绕）。
+ *   random()   32 位随机数；测试里的宿主给确定的序列。
+ *   log(msg)   写一行日志（宿主决定去哪，msg 末尾不带换行）。
+ *
+ * 任意长度的输入（例如编译器读整个源文件）：
+ *   peek()     下一个请求的字节数，不取走；没有请求了返回 -1。先 peek，再按长度准备缓冲区，最后 recv。
+ *
+ * 调用宿主提供的能力（工具、网络、密钥……），先发起、后等待，宿主可以把已发起的调用并发执行：
+ *   start(cap, req)   发起一次调用。cap 是能力名，req 是请求字节；返回句柄（>= 0），
+ *                     宿主没有授予这个能力返回 -1。不阻塞。
+ *   wait(h)           等这次调用完成，返回应答的字节数；句柄无效或调用失败返回 -1。
+ *                     宿主在第一次 wait 时把当时所有已发起的调用作为一批并发执行。
+ *   take(h, buf)      把应答复制进 buf（放不下就截断），返回复制的字节数，并释放句柄。
+ * 这就是“作用域内并行、全部完成后继续”的结构化并发：start 若干次，wait 若干次，语言里不需要 async。
+ */
+
+pub extern fn recv(mut buf: []u8) i32
+pub extern fn send(buf: []u8) i32
+pub extern fn now() i32
+pub extern fn random() u32
+pub extern fn log(msg: []u8)
+pub extern fn peek() i32
+pub extern fn start(cap: []u8, req: []u8) i32
+pub extern fn wait(h: i32) i32
+pub extern fn take(h: i32, mut buf: []u8) i32

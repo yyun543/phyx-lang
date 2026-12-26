@@ -1,0 +1,263 @@
+/*
+ * Isa：AArch64 指令的编码（A64，小端，每条 4 字节）。
+ *
+ * 寄存器号 0..30 是 x0..x30（W 形式用同一个号），31 在不同的指令里是 xzr/wzr 或 sp：
+ * 加减的“立即数”和“扩展寄存器”形式里是 sp，其余是零寄存器；每个函数的注释说明它是哪一种。
+ * 翻译器里 Wasm 的 i32 放在 W 寄存器里（写 W 寄存器会把高 32 位清零），地址用 X 寄存器。
+ * 立即数不检查范围：调用者保证（偏移用 fitsOff 判断，常量走 Emit.li）。
+ * 编码规则对照 Arm ARM（DDI 0487）；相关测试 用 clang 汇编出的字逐条核对。
+ */
+
+pub const SP: i32 = 31
+pub const ZR: i32 = 31
+pub const LR: i32 = 30
+
+// 条件码
+pub const EQ: i32 = 0
+pub const NE: i32 = 1
+pub const HS: i32 = 2
+pub const LO: i32 = 3
+pub const MI: i32 = 4
+pub const PL: i32 = 5
+pub const VS: i32 = 6
+pub const VC: i32 = 7
+pub const HI: i32 = 8
+pub const LS: i32 = 9
+pub const GE: i32 = 10
+pub const LT: i32 = 11
+pub const GT: i32 = 12
+pub const LE: i32 = 13
+
+// 反条件（低位取反）
+pub fn invert(cond: i32) i32 {
+  return cond ^ 1
+}
+
+fn rrr(base: i32, rm: i32, rn: i32, rd: i32) i32 {
+  return base | (rm << 16) | (rn << 5) | rd
+}
+
+// ---------------------------------------------------------------- 32 位整数运算（W）
+
+pub fn add(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x0b000000, rm, rn, rd) }
+pub fn sub(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x4b000000, rm, rn, rd) }
+pub fn and(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x0a000000, rm, rn, rd) }
+pub fn orr(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x2a000000, rm, rn, rd) }
+pub fn eor(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x4a000000, rm, rn, rd) }
+// orr xd, xn, xm（64 位，改系统寄存器的低位而不动高位）
+pub fn orrX(rd: i32, rn: i32, rm: i32) i32 { return rrr(0xaa000000, rm, rn, rd) }
+// cmp wn, wm
+pub fn cmp(rn: i32, rm: i32) i32 { return rrr(0x6b000000, rm, rn, ZR) }
+pub fn mov(rd: i32, rm: i32) i32 { return orr(rd, ZR, rm) }
+pub fn neg(rd: i32, rm: i32) i32 { return sub(rd, ZR, rm) }
+
+// 立即数形式：rd、rn 里的 31 是 sp（W 形式只在地址之外用，不要写 31）
+pub fn addi(rd: i32, rn: i32, imm12: i32) i32 { return 0x11000000 | (imm12 << 10) | (rn << 5) | rd }
+pub fn subi(rd: i32, rn: i32, imm12: i32) i32 { return 0x51000000 | (imm12 << 10) | (rn << 5) | rd }
+// cmp wn, #imm12
+pub fn cmpi(rn: i32, imm12: i32) i32 { return 0x7100001f | (imm12 << 10) | (rn << 5) }
+
+// cmn wn, #imm12（wn + imm 设标志；用来判断 wn == -1）
+pub fn cmni(rn: i32, imm12: i32) i32 { return 0x3100001f | (imm12 << 10) | (rn << 5) }
+
+pub fn lslv(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x1ac02000, rm, rn, rd) }
+pub fn lsrv(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x1ac02400, rm, rn, rd) }
+pub fn asrv(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x1ac02800, rm, rn, rd) }
+pub fn rorv(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x1ac02c00, rm, rn, rd) }
+pub fn udiv(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x1ac00800, rm, rn, rd) }
+pub fn sdiv(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x1ac00c00, rm, rn, rd) }
+pub fn mul(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x1b007c00, rm, rn, rd) }
+// rd = ra - rn * rm
+pub fn msub(rd: i32, rn: i32, rm: i32, ra: i32) i32 { return rrr(0x1b008000, rm, rn, rd) | (ra << 10) }
+pub fn clz(rd: i32, rn: i32) i32 { return 0x5ac01000 | (rn << 5) | rd }
+pub fn rbit(rd: i32, rn: i32) i32 { return 0x5ac00000 | (rn << 5) | rd }
+
+// 位域：lsl/lsr/asr 的立即数形式、ubfx、符号和零扩展
+fn ubfm(rd: i32, rn: i32, immr: i32, imms: i32) i32 { return 0x53000000 | (immr << 16) | (imms << 10) | (rn << 5) | rd }
+fn sbfm(rd: i32, rn: i32, immr: i32, imms: i32) i32 { return 0x13000000 | (immr << 16) | (imms << 10) | (rn << 5) | rd }
+pub fn lsli(rd: i32, rn: i32, sh: i32) i32 { return ubfm(rd, rn, (32 - sh) & 31, 31 - sh) }
+pub fn lsri(rd: i32, rn: i32, sh: i32) i32 { return ubfm(rd, rn, sh, 31) }
+pub fn asri(rd: i32, rn: i32, sh: i32) i32 { return sbfm(rd, rn, sh, 31) }
+// 取 rn 的第 lsb 位起 width 位，零扩展
+pub fn ubfx(rd: i32, rn: i32, lsb: i32, width: i32) i32 { return ubfm(rd, rn, lsb, lsb + width - 1) }
+pub fn sxtb(rd: i32, rn: i32) i32 { return sbfm(rd, rn, 0, 7) }
+pub fn sxth(rd: i32, rn: i32) i32 { return sbfm(rd, rn, 0, 15) }
+
+// cset wd, cond（cond 成立得 1，否则 0）
+pub fn cset(rd: i32, cond: i32) i32 { return 0x1a9f07e0 | (invert(cond) << 12) | rd }
+
+// csel wd, wn, wm, cond（cond 成立取 wn，否则取 wm）
+pub fn csel(rd: i32, rn: i32, rm: i32, cond: i32) i32 { return 0x1a800000 | (rm << 16) | (cond << 12) | (rn << 5) | rd }
+
+// movz/movn/movk wd, #imm16, lsl #(16*hw)
+pub fn movz(rd: i32, imm16: i32, hw: i32) i32 { return 0x52800000 | (hw << 21) | (imm16 << 5) | rd }
+pub fn movn(rd: i32, imm16: i32, hw: i32) i32 { return 0x12800000 | (hw << 21) | (imm16 << 5) | rd }
+pub fn movk(rd: i32, imm16: i32, hw: i32) i32 { return 0x72800000 | (hw << 21) | (imm16 << 5) | rd }
+
+// ---------------------------------------------------------------- 64 位整数运算（X）
+
+// 扩展寄存器形式：rd、rn 里的 31 是 sp，rm 里的 31 是 xzr；rm 按 uxtx（整个 64 位）或 uxtw（低 32 位零扩展）取
+pub fn addX(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x8b206000, rm, rn, rd) }
+pub fn subX(rd: i32, rn: i32, rm: i32) i32 { return rrr(0xcb206000, rm, rn, rd) }
+pub fn addUxtw(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x8b204000, rm, rn, rd) }
+// cmp xn, xm（rn 可以是 sp）
+// cmp xn, wm, uxtw（把 Wasm 地址零扩展后与 64 位的 xn 比较）
+pub fn cmpUxtw(rn: i32, rm: i32) i32 { return rrr(0xeb20401f, rm, rn, 0) }
+pub fn cmpX(rn: i32, rm: i32) i32 { return rrr(0xeb20601f, rm, rn, 0) }
+// 立即数形式：rd、rn 里的 31 是 sp
+pub fn addiX(rd: i32, rn: i32, imm12: i32) i32 { return 0x91000000 | (imm12 << 10) | (rn << 5) | rd }
+pub fn subiX(rd: i32, rn: i32, imm12: i32) i32 { return 0xd1000000 | (imm12 << 10) | (rn << 5) | rd }
+// bic xd, xn, xm（xn 清掉 xm 里为 1 的位）
+pub fn bicX(rd: i32, rn: i32, rm: i32) i32 { return rrr(0x8a200000, rm, rn, rd) }
+// mov xd, xm（rm 不能是 sp；要读 sp 用 addiX(rd, SP, 0)）
+pub fn movX(rd: i32, rm: i32) i32 { return 0xaa0003e0 | (rm << 16) | rd }
+pub fn movnX(rd: i32, imm16: i32, hw: i32) i32 { return 0x92800000 | (hw << 21) | (imm16 << 5) | rd }
+pub fn movzX(rd: i32, imm16: i32, hw: i32) i32 { return 0xd2800000 | (hw << 21) | (imm16 << 5) | rd }
+pub fn movkX(rd: i32, imm16: i32, hw: i32) i32 { return 0xf2800000 | (hw << 21) | (imm16 << 5) | rd }
+
+// ---------------------------------------------------------------- 访存
+
+// 无符号偏移：off 必须是访问大小的整数倍，且 off / size 不超过 4095
+pub fn fitsOff(off: i32, size: i32) bool {
+  return off >= 0 && off % size == 0 && off / size <= 4095
+}
+
+fn mem(base: i32, rt: i32, rn: i32, off: i32, size: i32) i32 {
+  return base | ((off / size) << 10) | (rn << 5) | rt
+}
+
+pub fn ldrw(rt: i32, off: i32, rn: i32) i32 { return mem(0xb9400000, rt, rn, off, 4) }
+pub fn strw(rt: i32, off: i32, rn: i32) i32 { return mem(0xb9000000, rt, rn, off, 4) }
+pub fn ldrh(rt: i32, off: i32, rn: i32) i32 { return mem(0x79400000, rt, rn, off, 2) }
+pub fn strh(rt: i32, off: i32, rn: i32) i32 { return mem(0x79000000, rt, rn, off, 2) }
+pub fn ldrb(rt: i32, off: i32, rn: i32) i32 { return mem(0x39400000, rt, rn, off, 1) }
+pub fn strb(rt: i32, off: i32, rn: i32) i32 { return mem(0x39000000, rt, rn, off, 1) }
+// 带符号扩展到 32 位
+pub fn ldrsh(rt: i32, off: i32, rn: i32) i32 { return mem(0x79c00000, rt, rn, off, 2) }
+pub fn ldrsb(rt: i32, off: i32, rn: i32) i32 { return mem(0x39c00000, rt, rn, off, 1) }
+pub fn ldrx(rt: i32, off: i32, rn: i32) i32 { return mem(0xf9400000, rt, rn, off, 8) }
+pub fn strx(rt: i32, off: i32, rn: i32) i32 { return mem(0xf9000000, rt, rn, off, 8) }
+
+// 无缩放的有符号 9 位偏移（-256..255），任意对齐都可以：ldur/stur
+fn unscaled(base: i32, rt: i32, rn: i32, off: i32) i32 {
+  return base | ((off & 0x1ff) << 12) | (rn << 5) | rt
+}
+
+pub fn ldurw(rt: i32, off: i32, rn: i32) i32 { return unscaled(0xb8400000, rt, rn, off) }
+pub fn sturw(rt: i32, off: i32, rn: i32) i32 { return unscaled(0xb8000000, rt, rn, off) }
+pub fn ldurh(rt: i32, off: i32, rn: i32) i32 { return unscaled(0x78400000, rt, rn, off) }
+pub fn sturh(rt: i32, off: i32, rn: i32) i32 { return unscaled(0x78000000, rt, rn, off) }
+pub fn ldurb(rt: i32, off: i32, rn: i32) i32 { return unscaled(0x38400000, rt, rn, off) }
+pub fn sturb(rt: i32, off: i32, rn: i32) i32 { return unscaled(0x38000000, rt, rn, off) }
+pub fn ldursh(rt: i32, off: i32, rn: i32) i32 { return unscaled(0x78c00000, rt, rn, off) }
+pub fn ldursb(rt: i32, off: i32, rn: i32) i32 { return unscaled(0x38c00000, rt, rn, off) }
+
+// 后增量：访问后把 xn 加上固定步长。ldr wt, [xn], #4；str xt, [xn], #8；ldr xt, [xn], #8；str wt, [xn], #4
+pub fn ldrwPost4(rt: i32, rn: i32) i32 { return 0xb8404400 | (rn << 5) | rt }
+pub fn strwPost4(rt: i32, rn: i32) i32 { return 0xb8004400 | (rn << 5) | rt }
+pub fn ldrxPost8(rt: i32, rn: i32) i32 { return 0xf8408400 | (rn << 5) | rt }
+pub fn strxPost8(rt: i32, rn: i32) i32 { return 0xf8008400 | (rn << 5) | rt }
+
+// 寄存器偏移，Wm 零扩展后加到 xn，不缩放：ldr wt, [xn, wm, uxtw]（xn 是线性内存基址，wm 是 Wasm 地址）
+pub fn ldrwU(rt: i32, rn: i32, rm: i32) i32 { return rrr(0xb8604800, rm, rn, rt) }
+pub fn strwU(rt: i32, rn: i32, rm: i32) i32 { return rrr(0xb8204800, rm, rn, rt) }
+pub fn ldrhU(rt: i32, rn: i32, rm: i32) i32 { return rrr(0x78604800, rm, rn, rt) }
+pub fn strhU(rt: i32, rn: i32, rm: i32) i32 { return rrr(0x78204800, rm, rn, rt) }
+pub fn ldrbU(rt: i32, rn: i32, rm: i32) i32 { return rrr(0x38604800, rm, rn, rt) }
+pub fn strbU(rt: i32, rn: i32, rm: i32) i32 { return rrr(0x38204800, rm, rn, rt) }
+pub fn ldrshU(rt: i32, rn: i32, rm: i32) i32 { return rrr(0x78e04800, rm, rn, rt) }
+pub fn ldrsbU(rt: i32, rn: i32, rm: i32) i32 { return rrr(0x38e04800, rm, rn, rt) }
+
+// ldr wt, [xn, xm]（xm 是 64 位下标，不缩放）：跳转表和函数表用
+pub fn ldrwX(rt: i32, rn: i32, rm: i32) i32 { return rrr(0xb8606800, rm, rn, rt) }
+// 带符号扩展的 32 位取数（跳转表项是“离表头的有符号距离”）
+pub fn ldrswX(rt: i32, rn: i32, rm: i32) i32 { return rrr(0xb8a06800, rm, rn, rt) }
+
+// ldrb/strb wt, [xn], #1（先访问，再把 xn 加 1）
+pub fn ldrbPost1(rt: i32, rn: i32) i32 { return 0x38401400 | (rn << 5) | rt }
+pub fn strbPost1(rt: i32, rn: i32) i32 { return 0x38001400 | (rn << 5) | rt }
+
+// 寄存器偏移，偏移乘访问大小：ldr wt, [xn, xm, lsl #2]；ldr/str xt, [xn, xm, lsl #3]
+pub fn ldrwIdx(rt: i32, rn: i32, rm: i32) i32 { return rrr(0xb8607800, rm, rn, rt) }
+pub fn strwIdx(rt: i32, rn: i32, rm: i32) i32 { return rrr(0xb8207800, rm, rn, rt) }
+pub fn ldrxIdx(rt: i32, rn: i32, rm: i32) i32 { return rrr(0xf8607800, rm, rn, rt) }
+pub fn strxIdx(rt: i32, rn: i32, rm: i32) i32 { return rrr(0xf8207800, rm, rn, rt) }
+
+// ---------------------------------------------------------------- 分支与地址
+
+// off 是相对本条指令的字节偏移（4 的倍数）
+pub fn b(off: i32) i32 { return 0x14000000 | ((off >> 2) & 0x3ffffff) }
+pub fn bl(off: i32) i32 { return 0x94000000 | ((off >> 2) & 0x3ffffff) }
+pub fn bcond(off: i32, cond: i32) i32 { return 0x54000000 | (((off >> 2) & 0x7ffff) << 5) | cond }
+pub fn cbz(rt: i32, off: i32) i32 { return 0x34000000 | (((off >> 2) & 0x7ffff) << 5) | rt }
+pub fn cbnz(rt: i32, off: i32) i32 { return 0x35000000 | (((off >> 2) & 0x7ffff) << 5) | rt }
+pub fn br(rn: i32) i32 { return 0xd61f0000 | (rn << 5) }
+pub fn blr(rn: i32) i32 { return 0xd63f0000 | (rn << 5) }
+pub fn ret() i32 { return 0xd65f03c0 }
+// adr：off 是字节偏移（±1 MiB）；adrp：pages 是 4 KiB 页数的差（±2^20）
+pub fn adr(rd: i32, off: i32) i32 { return 0x10000000 | ((off & 3) << 29) | (((off >> 2) & 0x7ffff) << 5) | rd }
+pub fn adrp(rd: i32, pages: i32) i32 { return 0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5) | rd }
+
+// 半主机调用（Arm Semihosting 规范：x0 = 操作号，x1 = 参数块，结果在 x0）
+pub fn hlt(imm16: i32) i32 { return 0xd4400000 | (imm16 << 5) }
+pub fn brk(imm16: i32) i32 { return 0xd4200000 | (imm16 << 5) }
+// 系统调用（Linux：x8 = 调用号，参数 x0..x5，结果 x0）
+pub fn svc(imm16: i32) i32 { return 0xd4000001 | (imm16 << 5) }
+pub fn semihost() i32 { return hlt(0xf000) }
+// 死循环：b .
+pub fn halt() i32 { return b(0) }
+
+// ---------------------------------------------------------------- 系统寄存器（_start 里开 MMU 和浮点单元用）
+
+pub const SCTLR_EL1: i32 = 0x181000
+pub const CPACR_EL1: i32 = 0x181040
+pub const TTBR0_EL1: i32 = 0x182000
+pub const TCR_EL1: i32 = 0x182040
+pub const MAIR_EL1: i32 = 0x18a200
+// fpcr（浮点控制）：第 25 位 DN 置位时，所有产生 NaN 的运算都给默认 NaN 0x7fc00000
+pub const FPCR: i32 = 0x1b4400
+
+pub fn msr(sysreg: i32, rt: i32) i32 { return 0xd5000000 | sysreg | rt }
+pub fn mrs(rt: i32, sysreg: i32) i32 { return 0xd5200000 | sysreg | rt }
+pub fn isb() i32 { return 0xd5033fdf }
+// dsb sy
+pub fn dsb() i32 { return 0xd5033f9f }
+
+// ---------------------------------------------------------------- f32（硬件单精度，s 寄存器；Wasm 的 f32 就是 s 寄存器的位型）
+
+fn fff(base: i32, rm: i32, rn: i32, rd: i32) i32 { return base | (rm << 16) | (rn << 5) | rd }
+
+pub fn fadd(rd: i32, rn: i32, rm: i32) i32 { return fff(0x1e202800, rm, rn, rd) }
+pub fn fsub(rd: i32, rn: i32, rm: i32) i32 { return fff(0x1e203800, rm, rn, rd) }
+pub fn fmul(rd: i32, rn: i32, rm: i32) i32 { return fff(0x1e200800, rm, rn, rd) }
+pub fn fdiv(rd: i32, rn: i32, rm: i32) i32 { return fff(0x1e201800, rm, rn, rd) }
+// fmin/fmax：NaN 传播、-0 小于 +0，和 Wasm 的 f32.min/max 语义相同
+pub fn fmin(rd: i32, rn: i32, rm: i32) i32 { return fff(0x1e205800, rm, rn, rd) }
+pub fn fmax(rd: i32, rn: i32, rm: i32) i32 { return fff(0x1e204800, rm, rn, rd) }
+pub fn fsqrt(rd: i32, rn: i32) i32 { return 0x1e21c000 | (rn << 5) | rd }
+pub fn fabs(rd: i32, rn: i32) i32 { return 0x1e20c000 | (rn << 5) | rd }
+pub fn fneg(rd: i32, rn: i32) i32 { return 0x1e214000 | (rn << 5) | rd }
+// 取整：ceil、floor、trunc（向零）、nearest（偶数优先）
+pub fn frintp(rd: i32, rn: i32) i32 { return 0x1e24c000 | (rn << 5) | rd }
+pub fn frintm(rd: i32, rn: i32) i32 { return 0x1e254000 | (rn << 5) | rd }
+pub fn frintz(rd: i32, rn: i32) i32 { return 0x1e25c000 | (rn << 5) | rd }
+pub fn frintn(rd: i32, rn: i32) i32 { return 0x1e244000 | (rn << 5) | rd }
+// fcmp sn, sm：设 NZCV；有 NaN 时 V 置位（C 也置位），所以 eq/lt/le 要用 EQ/MI/LS，gt/ge 用 GT/GE（NaN 都不成立）
+pub fn fcmp(rn: i32, rm: i32) i32 { return 0x1e202000 | (rm << 16) | (rn << 5) }
+// 浮点 ↔ 整数：fcvtzs/fcvtzu 向零取整、越界饱和、NaN 得 0（正是 Wasm 的 trunc_sat）
+pub fn fcvtzs(rd: i32, rn: i32) i32 { return 0x1e380000 | (rn << 5) | rd }
+pub fn fcvtzu(rd: i32, rn: i32) i32 { return 0x1e390000 | (rn << 5) | rd }
+pub fn scvtf(rd: i32, rn: i32) i32 { return 0x1e220000 | (rn << 5) | rd }
+pub fn ucvtf(rd: i32, rn: i32) i32 { return 0x1e230000 | (rn << 5) | rd }
+// 位型搬运：fmov sd, wn / fmov wd, sn
+pub fn fmovToS(rd: i32, rn: i32) i32 { return 0x1e270000 | (rn << 5) | rd }
+pub fn fmovFromS(rd: i32, rn: i32) i32 { return 0x1e260000 | (rn << 5) | rd }
+// 浮点常量 0.0 到 s 寄存器的比较：fcmp sn, #0.0
+pub fn fcmp0(rn: i32) i32 { return 0x1e202008 | (rn << 5) }
+
+// ---------------------------------------------------------------- popcnt（cnt 数每个字节里的 1，addv 把 8 个字节加起来）
+
+pub fn cnt8b(rd: i32, rn: i32) i32 { return 0x0e205800 | (rn << 5) | rd }
+pub fn addv8b(rd: i32, rn: i32) i32 { return 0x0e31b800 | (rn << 5) | rd }
+// umov wd, vn.b[0]
+pub fn umovB0(rd: i32, rn: i32) i32 { return 0x0e013c00 | (rn << 5) | rd }

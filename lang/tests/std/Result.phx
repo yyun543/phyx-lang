@@ -1,0 +1,19 @@
+/*
+ * Result：成功值或错误值（，M4）。
+ *
+ *   use Num = Result(i32, [*]u8)           // 成功是 i32，错误是一段文本
+ *   fn parse(s: []u8) Num.R {
+ *     ...
+ *     return Num.R.Ok(5)
+ *     ...
+ *     return Num.R.Err(move msg)           // 错误里的文本从局部变量 msg 搬进来
+ *   }
+ *   let n = try parse(s)                   // 成功取出 i32；失败从当前函数返回同一个错误
+ *
+ * try 要求当前函数的返回类型也有一个 Err(E)，E 和被 try 的值相同；Ok 的类型可以不同。
+ * 这里只有枚举，没有 ok()/fail() 这样的构造函数：T 或 E 拥有缓冲区时，拥有缓冲区的参数必须是 mut，
+ * 构造函数没法对两种情形通用，所以直接写变体。
+ */
+module Result(T: type, E: type)
+
+pub enum R { Ok(T), Err(E) }

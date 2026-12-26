@@ -1,0 +1,284 @@
+/*
+ * Cover：match 的穷尽检查（对应 参考实现的 Coverage、irrefutable、hasBind）。
+ *
+ * 记录已经被前面的分支覆盖的值：整数和 bool 用区间表；枚举逐个变体记录，
+ * 只带一个字段的变体会递归检查字段；带多个字段的变体要有一个分支的字段全是 _ 或名字才算覆盖。
+ *
+ * 覆盖对象是递归的（枚举的一个变体又有一个 Coverage），Phyx 没有递归类型，所以放在池里：
+ * Pool.covs 是所有覆盖对象，每个 Cov 的 ranges（区间）和 vs（变体 tag → 子覆盖对象）是自己的 [*] 数组。
+ * 一个 match 用一个 Pool，case 之间互不影响。
+ *
+ * missing() 的文本与参考实现逐字相同：Some(_)、Some(3)、整数缺口写十进制、bool 写 false/true、() 写 _。
+ */
+use Tys = ir/Tys
+use Tir = ir/Tir
+use Strs = base/Strs
+use Text = std/Text
+
+pub struct Range { lo: i32, hi: i32 }
+// Gap：ok 为 false 表示没有缺口（null）；value 是缺口的位模式
+pub struct Gap { ok: bool, value: i32 }
+
+pub struct Cov {
+  all: bool,
+  ty: i32,
+  lo: i32,          // 取值范围的端点（u32 的上界用位模式 -1）
+  hi: i32,
+  signed: bool,     // 端点按有符号还是无符号解释
+  ranges: [*]Range, // 已经覆盖的区间
+  vs: [*]i32,       // 变体子覆盖：tag、cov 号交替
+}
+
+pub struct Pool { covs: [*]Cov }
+
+pub fn new() Pool {
+  var covs: [*]Cov = []
+  return Pool{covs: move covs}
+}
+
+// 新建一个覆盖对象，返回它的号。单位类型（多字段变体的子覆盖）的域是 [0, 0]，full() 永远是 false。
+pub fn cov(mut p: Pool, mut tys: Tys.Tys, ty: i32) i32 {
+  var ranges: [*]Range = []
+  var lo = 0
+  var hi = 0
+  var signed = false
+  if Tys.isInt(mut tys, ty) {
+    lo = Tys.intLo(mut tys, ty)
+    hi = Tys.intHi(mut tys, ty)
+    signed = Tys.isSigned(mut tys, ty)
+  } else {
+    let k = Tys.kind(mut tys, ty)
+    if k == Tys.K_CHAR {
+      hi = 0x10ffff
+      // char 的取值里没有代理区：它不需要被覆盖
+      vec.push(mut ranges, Range{lo: 0xd800, hi: 0xdfff})
+    } else if k == Tys.K_BOOL {
+      hi = 1
+    }
+  }
+  let id = len(p.covs)
+  vec.push(
+    mut p.covs,
+    Cov{all: false, ty: ty, lo: lo, hi: hi, signed: signed, ranges: move ranges, vs: []},
+  )
+  return id
+}
+
+// 有符号 / 无符号的比较（端点按位模式存）
+fn lt(signed: bool, x: i32, y: i32) bool {
+  if signed { return x < y }
+  return u32(x) < u32(y)
+}
+
+fn le(signed: bool, x: i32, y: i32) bool {
+  if signed { return x <= y }
+  return u32(x) <= u32(y)
+}
+
+// 模式的位模式 → 覆盖对象解释的值（这里返回的还是位模式，比较时按 signed 解释）
+fn num(bits: i32) i32 {
+  return bits
+}
+
+pub fn irrefutable(mut t: Tir.Tir, p: i32) bool {
+  match t.pats[p] {
+    Tir.Pat.Wild => return true
+    Tir.Pat.Bind(_) => return true
+    Tir.Pat.Or(start, n) => {
+      for i in 0..n {
+        if irrefutable(mut t, t.lists[start + i]) { return true }
+      }
+      return false
+    }
+    _ => return false
+  }
+}
+
+pub fn hasBind(mut t: Tir.Tir, p: i32) bool {
+  match t.pats[p] {
+    Tir.Pat.Bind(_) => return true
+    Tir.Pat.Or(start, n) => {
+      for i in 0..n {
+        if hasBind(mut t, t.lists[start + i]) { return true }
+      }
+      return false
+    }
+    Tir.Pat.Variant(_, start, n) => {
+      for i in 0..n {
+        if hasBind(mut t, t.lists[start + i]) { return true }
+      }
+      return false
+    }
+    _ => return false
+  }
+}
+
+// 找变体 tag 的子覆盖对象；没有返回 -1
+fn subOf(mut covs: [*]Cov, id: i32, tag: i32) i32 {
+  var i = 0
+  while i + 1 < len(covs[id].vs) {
+    if covs[id].vs[i] == tag { return covs[id].vs[i + 1] }
+    i += 2
+  }
+  return -1
+}
+
+fn addSub(mut p: Pool, mut tys: Tys.Tys, id: i32, tag: i32, ty: i32) i32 {
+  let sub = cov(mut p, mut tys, ty)
+  vec.push(mut p.covs[id].vs, tag)
+  vec.push(mut p.covs[id].vs, sub)
+  return sub
+}
+
+// 把一个分支模式加进覆盖对象 id
+pub fn add(mut p: Pool, mut tys: Tys.Tys, mut t: Tir.Tir, id: i32, pat: i32) {
+  if irrefutable(mut t, pat) {
+    p.covs[id].all = true
+    return
+  }
+  match t.pats[pat] {
+    Tir.Pat.Or(start, n) => {
+      for i in 0..n { add(mut p, mut tys, mut t, id, t.lists[start + i]) }
+    }
+    Tir.Pat.Eq(bits) => {
+      let v = num(bits)
+      vec.push(mut p.covs[id].ranges, Range{lo: v, hi: v})
+    }
+    Tir.Pat.Range(lo, hi, _) => {
+      vec.push(mut p.covs[id].ranges, Range{lo: num(lo), hi: num(hi)})
+    }
+    Tir.Pat.Variant(tag, start, n) => {
+      let ty = p.covs[id].ty
+      let d = tys.enums[tys.tys[ty].a]
+      let v = tys.variants[d.start + tag]
+      var sub = subOf(mut p.covs, id, tag)
+      if sub < 0 {
+        var fieldTy = Tys.UNIT
+        if v.n == 1 { fieldTy = tys.fieldTys[v.start] }
+        sub = addSub(mut p, mut tys, id, tag, fieldTy)
+      }
+      var all = true
+      for i in 0..n {
+        if !irrefutable(mut t, t.lists[start + i]) { all = false }
+      }
+      if all {
+        p.covs[sub].all = true
+      } else if v.n == 1 {
+        add(mut p, mut tys, mut t, sub, t.lists[start])
+      }
+    }
+    _ => {}
+  }
+}
+
+// 第一个没被覆盖的值（区间表），没有就是 ok = false
+fn gap(mut p: Pool, id: i32) Gap {
+  let signed = p.covs[id].signed
+  let domainHi = p.covs[id].hi
+  // 按 lo 插入排序（分支数很少）
+  var rs: [*]Range = []
+  for i in 0..len(p.covs[id].ranges) {
+    let r = p.covs[id].ranges[i]
+    var at = len(rs)
+    while at > 0 && lt(signed, r.lo, rs[at - 1].lo) { at -= 1 }
+    vec.push(mut rs, Range{lo: 0, hi: 0})
+    var j = len(rs) - 1
+    while j > at {
+      rs[j] = rs[j - 1]
+      j -= 1
+    }
+    rs[at] = r
+  }
+  var next = p.covs[id].lo
+  for i in 0..len(rs) {
+    let r = rs[i]
+    if lt(signed, next, r.lo) { return Gap{ok: true, value: next} }
+    if le(signed, next, r.hi) {
+      if !lt(signed, r.hi, domainHi) { return Gap{ok: false, value: 0} }
+      next = r.hi + 1
+    }
+  }
+  return Gap{ok: true, value: next}
+}
+
+pub fn full(mut p: Pool, mut tys: Tys.Tys, id: i32) bool {
+  if p.covs[id].all { return true }
+  let ty = p.covs[id].ty
+  let k = Tys.kind(mut tys, ty)
+  if k == Tys.K_ENUM {
+    let n = Tys.variantCount(mut tys, ty)
+    for tag in 0..n {
+      let sub = subOf(mut p.covs, id, tag)
+      if sub < 0 || !full(mut p, mut tys, sub) { return false }
+    }
+    return true
+  }
+  if k == Tys.K_UNIT { return false }
+  let g = gap(mut p, id)
+  return !g.ok
+}
+
+// u32 的十进制文本（Text.fromInt 按有符号解释，u32 的上半区要单独写）
+fn appendU32(mut u: u32, mut out: [*]u8) {
+  var digits: [*]u8 = []
+  if u == 0 { vec.push(mut digits, '0') }
+  while u > 0 {
+    vec.push(mut digits, u8(48 + u % 10))
+    u = u / 10
+  }
+  var i = len(digits)
+  while i > 0 {
+    i -= 1
+    vec.push(mut out, digits[i])
+  }
+}
+
+// 第一个没被覆盖的值写成源码形式；调用者只在 !full() 时用它。
+pub fn missing(mut p: Pool, mut tys: Tys.Tys, mut strs: Strs.Strs, id: i32, mut out: [*]u8) {
+  let ty = p.covs[id].ty
+  let k = Tys.kind(mut tys, ty)
+  if k == Tys.K_ENUM {
+    let d = tys.enums[tys.tys[ty].a]
+    var tag = 0
+    while tag < d.n {
+      let sub = subOf(mut p.covs, id, tag)
+      if sub < 0 || !full(mut p, mut tys, sub) { break }
+      tag += 1
+    }
+    let v = tys.variants[d.start + tag]
+    Strs.append(mut strs, v.name, mut out)
+    let sub = subOf(mut p.covs, id, tag)
+    if sub >= 0 && v.n == 1 {
+      vec.push(mut out, '(')
+      missing(mut p, mut tys, mut strs, sub, mut out)
+      vec.push(mut out, ')')
+    } else if v.n > 0 {
+      vec.push(mut out, '(')
+      for i in 0..v.n {
+        if i > 0 { Text.append(mut out, ", ") }
+        vec.push(mut out, '_')
+      }
+      vec.push(mut out, ')')
+    }
+    return
+  }
+  if k == Tys.K_BOOL {
+    let g = gap(mut p, id)
+    if g.ok && g.value == 0 { Text.append(mut out, "false") } else { Text.append(mut out, "true") }
+    return
+  }
+  if k == Tys.K_UNIT {
+    vec.push(mut out, '_')
+    return
+  }
+  let g = gap(mut p, id)
+  if !g.ok {
+    Text.append(mut out, "null")
+  } else if p.covs[id].signed {
+    let digits = Text.fromInt(g.value)
+    Text.append(mut out, digits)
+  } else {
+    var u = u32(g.value)
+    appendU32(mut u, mut out)
+  }
+}

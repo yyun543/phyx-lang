@@ -1,0 +1,174 @@
+/*
+ * Module：整个 Wasm 模块的翻译里与处理器无关的部分，各后端的 Translate 共用。
+ *
+ *   let err = Module.setup(mut g, mut m, p)      // 建类型表、标号、检查入口和内存；错误说明为空表示成功
+ *   ... 后端发 _start、各函数 ...
+ *   Module.tail(mut g, mut m)                    // 代码之后的数据：全局变量区、函数表、跳转表、数据段
+ *   Module.imports(mut g, impWords, impStart)    // 导入函数体（调用者给的机器字，位置无关、以返回结束）
+ *   let err = Module.fits(len(img.bytes), codeBytes, archName)   // 镜像放不放得下代码区
+ *
+ * 布局用 base/CodeArea 的 limit/shift；各目标的内存布局常量（MEM_BASE、PAGE）和表上限由后端经 Params 给进来。
+ */
+use Buf = codegen/Buf
+use Cg = codegen/State
+use CodeArea = base/CodeArea
+use Wasm = wasm/Model
+use Text = std/Text
+
+// 后端给的参数：archName 只用在错误说明里
+pub struct Params {
+  entry: i32,
+  ramBytes: i32,
+  codeBytes: i32,
+  checks: bool,
+  zfinx: bool,
+  // 线性内存第 0 字节相对镜像基址的偏移（不含 shift）和 Wasm 页大小
+  memBase: i32,
+  pageBytes: i32,
+  // 全局变量加函数表放得下的字节数上限（访存立即数的范围）
+  tableLimit: i32,
+}
+
+pub fn say(a: []u8, n: i32, b: []u8) [*]u8 {
+  var t = vec.copy(a)
+  let d = Text.fromInt(n)
+  Text.append(mut t, d)
+  Text.append(mut t, b)
+  return t
+}
+
+pub fn funcTypeOf(mut m: Wasm.Module, f: i32) i32 {
+  if f < len(m.imports) { return m.imports[f].ty }
+  return m.funcs[f - len(m.imports)].ty
+}
+
+fn sameType(mut m: Wasm.Module, a: i32, b: i32) bool {
+  if len(m.types[a].params) != len(m.types[b].params) || len(m.types[a].results) != len(m.types[b].results) { return false }
+  for i in 0..len(m.types[a].params) { if m.types[a].params[i] != m.types[b].params[i] { return false } }
+  for i in 0..len(m.types[a].results) { if m.types[a].results[i] != m.types[b].results[i] { return false } }
+  return true
+}
+
+// 建好 g 的模块级表和标号。出错返回说明，否则返回空
+pub fn setup(mut g: Cg.G, mut m: Wasm.Module, p: Params, archName: []u8) [*]u8 {
+  let capacity = p.ramBytes - p.memBase - CodeArea.shift(p.codeBytes)
+  let capPages = capacity / p.pageBytes
+  var minPages = 0
+  if m.hasMem { minPages = m.memMin }
+  if minPages > capPages {
+    let t = say("memory of ", minPages, " pages does not fit in ")
+    let r = Text.concat(archName, " RAM")
+    return Text.concat(t, r)
+  }
+  let nImp = len(m.imports)
+  if p.entry < 0 || p.entry >= nImp + len(m.funcs) { return vec.copy("no exported function for the entry point") }
+  g.nImports = nImp
+  for i in 0..len(m.types) {
+    vec.push(mut g.typeNP, len(m.types[i].params))
+    vec.push(mut g.typeNR, len(m.types[i].results))
+  }
+  for i in 0..nImp + len(m.funcs) { vec.push(mut g.funcTy, funcTypeOf(mut m, i)) }
+  let entryTy = g.funcTy[p.entry]
+  if g.typeNR[entryTy] > 1 || g.typeNP[entryTy] > 48 {
+    return say("entry function has ", g.typeNP[entryTy], " params; at most 48 params and one result are supported")
+  }
+  for k in 0..len(m.data) {
+    if u32(m.data[k].offset) + u32(len(m.data[k].bytes)) > u32(minPages) * u32(p.pageBytes) {
+      return say("data segment at ", m.data[k].offset, " does not fit in the memory")
+    }
+  }
+  for i in 0..len(m.types) {
+    var first = i
+    var k = len(m.types) - 1
+    while k >= 0 {
+      if sameType(mut m, k, i) { first = k }
+      k -= 1
+    }
+    vec.push(mut g.typeIds, first)
+  }
+  g.minPages = minPages
+  g.tableOffset = 4 * len(m.globals)
+  g.tableLen = len(m.table)
+  var maxPages = p.pageBytes
+  if m.hasMem && m.hasMax { maxPages = m.memMax }
+  if capPages < maxPages { maxPages = capPages }
+  g.maxPages = maxPages
+  g.capacity = capacity
+  g.fastChecks = minPages >= 1
+  g.zfinx = p.zfinx
+  g.checks = p.checks
+  if g.tableOffset + 8 * g.tableLen > p.tableLimit {
+    let t = say("too many globals and table entries: ", g.tableOffset + 8 * g.tableLen, " bytes, the limit is ")
+    let lim = Text.fromInt(p.tableLimit)
+    return Text.concat(t, lim)
+  }
+  for i in 0..nImp + len(m.funcs) { vec.push(mut g.funcLab, Buf.newLabel(mut g.e)) }
+  for i in 0..9 { vec.push(mut g.trapLab, Buf.newLabel(mut g.e)) }
+  g.globalsLab = Buf.newLabel(mut g.e)
+  return []
+}
+
+// 数据段的标号（_start 复制数据段时用，tail 里放置）
+pub fn dataLabels(mut g: Cg.G, mut m: Wasm.Module) {
+  for k in 0..len(m.data) { vec.push(mut g.dataLab, Buf.newLabel(mut g.e)) }
+}
+
+// 代码之后的数据：全局变量区、函数表（每项 8 字节：目标地址（0 = 空）和类型号（-1 = 空））、跳转表、数据段。
+// 位置无关（g.pic）时表项存“离锚点的距离”：函数表离镜像起点，跳转表离自己的表头
+pub fn tail(mut g: Cg.G, mut m: Wasm.Module) {
+  Buf.align4(mut g.e)
+  Buf.place(mut g.e, g.globalsLab)
+  for gl in m.globals { Buf.word(mut g.e, gl.init) }
+  for f in m.table {
+    if f < 0 {
+      Buf.word(mut g.e, 0)
+      Buf.word(mut g.e, -1)
+    } else {
+      if g.pic {
+        Buf.wordRel(mut g.e, g.funcLab[f], g.baseLab)
+      } else {
+        Buf.wordLabel(mut g.e, g.funcLab[f])
+      }
+      Buf.word(mut g.e, g.typeIds[g.funcTy[f]])
+    }
+  }
+  var q = 0
+  while q < len(g.jt) {
+    let n = g.jt[q + 1]
+    Buf.place(mut g.e, g.jt[q])
+    for k in 0..n {
+      if g.pic {
+        Buf.wordRel(mut g.e, g.jt[q + 2 + k], g.jt[q])
+      } else {
+        Buf.wordLabel(mut g.e, g.jt[q + 2 + k])
+      }
+    }
+    q += 2 + n
+  }
+  for k in 0..len(m.data) {
+    Buf.place(mut g.e, g.dataLab[k])
+    for b in m.data[k].bytes { Buf.byte(mut g.e, i32(b)) }
+  }
+  Buf.align4(mut g.e)
+}
+
+// 导入函数体：第 i 个导入的机器字是 impWords[impStart[i]..impStart[i+1]]
+pub fn imports(mut g: Cg.G, impWords: []i32, impStart: []i32) {
+  for i in 0..g.nImports {
+    Buf.align4(mut g.e)
+    Buf.place(mut g.e, g.funcLab[i])
+    for q in impStart[i]..impStart[i + 1] { Buf.word(mut g.e, impWords[q]) }
+  }
+}
+
+// 镜像放不下代码区时的说明（空 = 放得下）
+pub fn fits(size: i32, codeBytes: i32, archName: []u8) [*]u8 {
+  let lim = CodeArea.limit(codeBytes)
+  if size <= lim { return [] }
+  var t = Text.concat("program too large for the ", archName)
+  let a = say(" code area: ", size, " bytes, the limit is ")
+  Text.append(mut t, a)
+  let b = say("", lim, "; pass codeBytes (and a larger ramBytes) to translate")
+  Text.append(mut t, b)
+  return t
+}

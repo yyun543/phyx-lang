@@ -1,0 +1,26 @@
+/*
+ * Darwin：macOS 用户态目标共用的常量（arm64 和 x86_64 都经 libSystem 调用系统，打开标志是 macOS 的值，和 Linux 的不同，见 base/Linux）。
+ */
+
+// 打开标志：O_WRONLY | O_CREAT | O_TRUNC
+pub const O_WRONLY_CREAT_TRUNC: i32 = 0x601
+
+// 系统功能的编号：libSystem 的函数指针表（宿主页里 +16 起，每项 8 字节）按这个顺序，名字见 importNames
+pub const F_OPEN: i32 = 0
+pub const F_CLOSE: i32 = 1
+pub const F_READ: i32 = 2
+pub const F_WRITE: i32 = 3
+pub const F_LSEEK: i32 = 4
+pub const F_EXIT: i32 = 5
+pub const F_GETDIRENTRIES: i32 = 6
+// 指针表的项数：宿主页里 +16 起占 8 * N_FUNCS 字节，之后的字段（x86-64 的内存字节数和栈下限）要放在它后面
+pub const N_FUNCS: i32 = 7
+
+// __getdirentries64 的目录记录：u64 ino、u64 seekoff、u16 reclen（偏移 16）、u16 namlen、u8 type（偏移 20），名字紧跟其后、以 NUL 结尾。
+// 和 Linux 的记录只差类型字节的位置（base/Linux），其余布局相同，所以 sys/Sys 只需要知道类型字节的偏移
+pub const DIRENT_TYPE: i32 = 20
+
+// libSystem 的函数名，一个名字一行；顺序同各处理器 Posix 模块的 F_*（open close read write lseek exit getdirentries64）：dyld 按这个顺序把函数指针填进指针表
+pub fn importNames() [*]u8 {
+  return vec.copy("_open\n_close\n_read\n_write\n_lseek\n_exit\n___getdirentries64")
+}

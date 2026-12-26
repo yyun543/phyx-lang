@@ -1,0 +1,222 @@
+/*
+ * phx vm [--ram MiB] 镜像文件 [参数…]：在 Phyx 写的 RV32 仿真器上运行 phx build --target rv32 产出的平坦镜像。
+ *
+ * 镜像装在 0x80000000（QEMU virt 的 RAM 起点），从第一个字节开始执行；宿主调用是 RISC-V 的 semihosting
+ * （slli x0,x0,0x1f / ebreak / srai x0,x0,7，a0 = 操作号，a1 = 参数块），所以同一个文件也能直接交给
+ * `qemu-system-riscv32 -M virt -bios none -device loader,file=镜像,addr=0x80000000 -semihosting-config enable=on,target=native,arg=…`。
+ * 这里按 Arm Semihosting 规范服务 sys/Sys 用到的七个操作（操作号见 base/Semihost）。
+ * 来宾看到的命令行是镜像文件之后的参数（不经过 phx 自己的选项解析，所以 --json 之类原样交给来宾）；--ram 要写在镜像文件之前。
+ * 退出码是来宾入口的返回值（低 8 位）；来宾陷阱时 stderr 写 `trap: 种类`，退出码 1；镜像读不了是用法错误 2。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Report = cli/Report
+use Run = rv32/Run
+use Trap = wasm/Trap
+use Cpu = rv32/Cpu
+use Bus = rv32/Bus
+use Exec = cli/Exec
+use Semihost = base/Semihost
+
+// 打开的文件：文件号 = 下标 + 3（0、1、2 留给标准流）；内容读进内存，写的文件在关闭时一次写出
+struct Files {
+  names: [*][*]u8,
+  data: [*][*]u8,
+  mode: [*]i32,
+  open: [*]i32,
+}
+
+const M_READ: i32 = 0
+const M_WRITE: i32 = 1
+const M_STDOUT: i32 = 2
+const M_STDERR: i32 = 3
+
+// 来宾内存里的绝对地址 → 内存下标；放不下返回 -1
+fn at(mut c: Cpu.Cpu, addr: i32, n: i32) i32 {
+  let a = addr - c.origin
+  if n < 0 || !Bus.inRange(len(c.mem), a, n) { return -1 }
+  return a
+}
+
+fn word(mut c: Cpu.Cpu, addr: i32) i32 {
+  let a = at(mut c, addr, 4)
+  if a < 0 { return 0 }
+  return Bus.load(c.mem, a, 4)
+}
+
+fn setWord(mut c: Cpu.Cpu, addr: i32, v: i32) {
+  let a = at(mut c, addr, 4)
+  if a >= 0 { Bus.store(mut c.mem, a, 4, v) }
+}
+
+fn fetch(mut c: Cpu.Cpu, addr: i32, n: i32) [*]u8 {
+  var out: [*]u8 = []
+  let a = at(mut c, addr, n)
+  if a < 0 { return out }
+  for i in 0..n { vec.push(mut out, c.mem[a + i]) }
+  return out
+}
+
+// 返回假：操作号不认识
+fn serve(mut c: Cpu.Cpu, mut f: Files, cmdline: []u8) bool {
+  let op = c.x[10]
+  let blk = c.x[11]
+  var res = -1
+  if op == Semihost.OPEN {
+    let name = fetch(mut c, word(mut c, blk), word(mut c, blk + 8))
+    let mode = word(mut c, blk + 4)
+    if Text.eq(name, ":tt") {
+      var m = M_STDOUT
+      if mode >= 8 { m = M_STDERR }
+      vec.push(mut f.names, vec.copy(name))
+      vec.push(mut f.data, [])
+      vec.push(mut f.mode, m)
+      vec.push(mut f.open, 1)
+      res = len(f.names) + 2
+    } else if mode < 4 {
+      // r、rb、r+：整个文件读进来
+      if Sys.fileSize(name) >= 0 {
+        vec.push(mut f.names, vec.copy(name))
+        vec.push(mut f.data, Sys.readAll(name))
+        vec.push(mut f.mode, M_READ)
+        vec.push(mut f.open, 1)
+        res = len(f.names) + 2
+      }
+    } else {
+      vec.push(mut f.names, vec.copy(name))
+      vec.push(mut f.data, [])
+      vec.push(mut f.mode, M_WRITE)
+      vec.push(mut f.open, 1)
+      res = len(f.names) + 2
+    }
+  } else if op == Semihost.CLOSE {
+    let i = word(mut c, blk) - 3
+    if i >= 0 && i < len(f.names) && f.open[i] != 0 {
+      f.open[i] = 0
+      res = 0
+      if f.mode[i] == M_WRITE {
+        let w = Sys.writeFile(f.names[i], f.data[i])
+        if w < 0 { res = -1 }
+      }
+    }
+  } else if op == Semihost.WRITE {
+    let i = word(mut c, blk) - 3
+    let n = word(mut c, blk + 8)
+    let bytes = fetch(mut c, word(mut c, blk + 4), n)
+    if i >= 0 && i < len(f.names) && f.open[i] != 0 && len(bytes) == n {
+      if f.mode[i] == M_STDOUT {
+        let r = Sys.out(bytes)
+      } else if f.mode[i] == M_STDERR {
+        let r = Sys.err(bytes)
+      } else if f.mode[i] == M_WRITE {
+        Text.append(mut f.data[i], bytes)
+      }
+      res = 0
+    }
+  } else if op == Semihost.READ {
+    let i = word(mut c, blk) - 3
+    let n = word(mut c, blk + 8)
+    let dst = at(mut c, word(mut c, blk + 4), n)
+    if i >= 0 && i < len(f.names) && f.open[i] != 0 && f.mode[i] == M_READ && dst >= 0 {
+      var k = len(f.data[i])
+      if k > n { k = n }
+      for q in 0..k { c.mem[dst + q] = f.data[i][q] }
+      // 读过的部分去掉，下一次接着读；返回没读到的字节数
+      f.data[i] = vec.copy(f.data[i][k:len(f.data[i])])
+      res = n - k
+    }
+  } else if op == Semihost.FLEN {
+    let i = word(mut c, blk) - 3
+    if i >= 0 && i < len(f.names) && f.open[i] != 0 && f.mode[i] == M_READ { res = len(f.data[i]) }
+  } else if op == Semihost.GET_CMDLINE {
+    let buf = word(mut c, blk)
+    let size = word(mut c, blk + 4)
+    let dst = at(mut c, buf, size)
+    if dst >= 0 && len(cmdline) + 1 <= size {
+      for q in 0..len(cmdline) { c.mem[dst + q] = cmdline[q] }
+      c.mem[dst + len(cmdline)] = 0
+      setWord(mut c, blk + 4, len(cmdline))
+      res = 0
+    }
+  } else {
+    return false
+  }
+  c.x[10] = res
+  Cpu.resume(mut c)
+  return true
+}
+
+fn parseMiB(s: []u8) i32 {
+  if len(s) == 0 { return -1 }
+  var n = 0
+  for i in 0..len(s) {
+    if s[i] < '0' || s[i] > '9' || n > 100000 { return -1 }
+    n = n * 10 + i32(s[i]) - 48
+  }
+  return n
+}
+
+// argv：phx 之后的全部参数（第 0 个是 vm）
+pub fn run(mut argv: [*][*]u8) i32 {
+  let n = len(argv)
+  var at0 = 1
+  var ram = 32
+  var flag: [*]u8 = []
+  if n > 2 { flag = vec.copy(argv[1]) }
+  if Text.eq(flag, "--ram") {
+    ram = parseMiB(argv[2])
+    if ram < 1 || ram > 1000 { return Report.usage("--ram needs a whole number of MiB between 1 and 1000") }
+    at0 = 3
+  }
+  if n <= at0 { return Report.usage("vm needs an image file: phx vm [--ram MiB] <image> [arguments]") }
+  let path = vec.copy(argv[at0])
+  if Sys.fileSize(path) < 0 { return Report.ioError("read", path) }
+  let image = Sys.readAll(path)
+  if len(image) < 4 { return Report.usage("not an RV32 image") }
+  // 代码区大小由镜像长度推出（和 rv32/Abi.limit/shift 一样的规则）：放不下固定区就用大布局，RAM 随之加大
+  let codeBytes = len(image)
+  let ramBytes = Exec.ramBytesFor(codeBytes, ram)
+  var c = Run.loadFlat(image, ramBytes, Exec.RAM_BASE)
+  var line: [*]u8 = []
+  for i in at0 + 1..n {
+    if len(line) > 0 { vec.push(mut line, 32) }
+    Text.append(mut line, argv[i])
+  }
+  var f = Files{names: [], data: [], mode: [], open: []}
+  var code = 0
+  var go = true
+  while go {
+    Cpu.run(mut c, 2000000000)
+    if c.status == Cpu.SEMIHOST {
+      let op = c.x[10]
+      if op == Semihost.EXIT_EXTENDED {
+        code = word(mut c, c.x[11] + 4)
+        go = false
+      } else if !serve(mut c, mut f, line) {
+        Sys.errLine("unsupported semihosting operation")
+        code = 1
+        go = false
+      }
+    } else if c.status == Cpu.ERROR {
+      Sys.errLine(c.err)
+      code = 1
+      go = false
+    } else if c.status == Cpu.HALTED {
+      Sys.errLine("the RV32 program halted without exiting")
+      code = 1
+      go = false
+    } else if c.status != Cpu.RUNNING {
+      Sys.errLine("the RV32 program stopped without a result")
+      code = 1
+      go = false
+    }
+  }
+  if code >= Semihost.EXIT_TRAP_BASE && code < Semihost.EXIT_TRAP_BASE + 9 {
+    var t = vec.copy("trap: ")
+    let k = Trap.name(code - Semihost.EXIT_TRAP_BASE)
+    Text.append(mut t, k)
+    Sys.errLine(t)
+    return Report.PROBLEM
+  }
+  return code & 255
+}

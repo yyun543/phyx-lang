@@ -1,0 +1,1415 @@
+/*
+ * Expand：参数化模块的展开。
+ *
+ *   module Vec(T: type, N: i32)        // 第一行带参数的文件是模板，本身不生成模块
+ *   use IntVec = Vec(i32, 16)          // 任何普通模块里：克隆 Vec，T 换成 i32，N 换成 16，叫 IntVec
+ *
+ * 规则（与参考实现相同，逐条对照）：
+ *   - 纯文本替换：每次 use 克隆一份，各自是独立模块和独立类型；
+ *   - 实参里的名字按 use 所在的模块解析，所以被模板用到的类型和常量必须是 pub；
+ *   - 模板里的局部变量、参数、条目不能和模块参数同名，局部变量也不能叫模板自己的名字；
+ *   - 模板里 `Vec.f` 这种指向自己的限定名，在实例里指向实例；
+ *   - 模板里不能再写 use。
+ *
+ * 与参考实现的结构对应：
+ *   参考实现的 Rewriter 用 Hooks 回调决定名字怎么换；Phyx 没有闭包，这里用“模式 + 上下文 Ctx”：
+ *   M_ID 收集局部名字，M_CHECK 检查名字，M_INST 实例化，M_QUAL 限定 use 实参。同一个遍历函数按模式分支，
+ *   非 M_INST/M_QUAL 模式不产生新节点（返回原下标），遍历顺序与参考实现的求值顺序逐处对应——
+ *   顺序决定报错先后，必须一致。
+ *
+ * 输入：ast.modules 里 [first, first+n) 这一段（解析器的输出，可以混着模板和普通模块）。
+ * 输出：把展开后的模块追加到 ast.expanded，返回追加的个数；出错时返回第一条诊断（文件、行、信息与参考实现相同）。
+ *
+ *   let k = try Expand.expand(mut s, mut ast, 0, len(ast.modules))
+ */
+use Strs = base/Strs
+use Diag = base/Diag
+use R = base/R
+use Text = std/Text
+use Ast = syntax/Ast
+use Path = module/Path
+use Names = module/Names
+
+// 重写模式
+pub const M_ID: i32 = 0 // 只收集局部名字（模板预检查第一遍）
+pub const M_CHECK: i32 = 1 // 检查名字有没有声明（模板预检查第二遍）
+pub const M_INST: i32 = 2 // 实例化：替换参数、改写自引用
+pub const M_QUAL: i32 = 3 // 限定 use 实参里的名字
+
+// bound 的种类
+const K_ITEM: i32 = 0
+const K_LOCAL: i32 = 1
+
+// ---- 小工具
+
+// 有序表（保持插入顺序、不重复）：参考实现的 Set<string> / Map 的键序列。
+// 名字是符号，比较就是比较 i32；表都很小，线性查找足够（与 sema/State 的约定一致）。
+fn setHas(xs: []i32, x: i32) bool {
+  for y in xs {
+    if y == x { return true }
+  }
+  return false
+}
+
+fn setAdd(mut xs: [*]i32, x: i32) {
+  if !setHas(xs, x) { vec.push(mut xs, x) }
+}
+
+// 符号 → i32 的有序映射：IntMap 负责查找，keys/vals 负责插入顺序（迭代顺序影响报错先后）。
+struct Map2 { keys: [*]i32, vals: [*]i32, index: Names.Map }
+
+fn newMap() Map2 {
+  return Map2{keys: [], vals: [], index: Names.new(-1)}
+}
+
+fn mHas(mut m: Map2, k: i32) bool {
+  return Names.get(mut m.index, k).ok
+}
+
+fn mGet(mut m: Map2, k: i32) i32 {
+  let f = Names.get(mut m.index, k)
+  if !f.ok { return -1 }
+  return m.vals[f.value]
+}
+
+fn mPut(mut m: Map2, k: i32, v: i32) {
+  let f = Names.get(mut m.index, k)
+  if f.ok {
+    m.vals[f.value] = v
+    return
+  }
+  vec.push(mut m.keys, k)
+  vec.push(mut m.vals, v)
+  Names.put(mut m.index, k, len(m.keys) - 1)
+}
+
+// 一段 (start, n)：重写一串子节点后返回新的位置
+struct Span { start: i32, n: i32 }
+
+// 重写上下文。Phyx 没有闭包，参考实现的 Hooks 与它捕获的 Set/Map 都放在这里。
+// 字段全部在 newCtx 里初始化成空表；需要填的地方在调用点用 mut cx.xxx 传进去填（结构里有 [*]T，不能整体复制/赋值）。
+struct Ctx {
+  mode: i32,
+  // 预检查：局部名字（M_ID 收集）、条目名、模块参数名、模板目录里的模块短名、模板短名
+  locals: [*]i32, items: [*]i32, params: [*]i32, modNames: [*]i32, tshort: i32,
+  // 实例化 / 限定：use 所在模块、模板、实例名、参数表
+  siteName: i32, siteDir: i32, siteFile: i32, siteLine: i32, useName: i32,
+  tplName: i32, tplFile: i32, instName: i32,
+  types: Map2, consts: Map2,
+  // 限定：use 所在模块的别名表、路径集合
+  qdir: i32, qaliases: Map2, qpaths: Names.Map,
+  // head/path 钩子返回的路径位置池
+  spans: [*]Span,
+}
+
+fn newCtx(mode: i32) Ctx {
+  return Ctx{
+    mode: mode,
+    locals: [], items: [], params: [], modNames: [], tshort: -1,
+    siteName: -1, siteDir: -1, siteFile: -1, siteLine: 0, useName: -1,
+    tplName: -1, tplFile: -1, instName: -1,
+    types: newMap(), consts: newMap(),
+    qdir: -1, qaliases: newMap(), qpaths: Names.new(0),
+    spans: [],
+  }
+}
+
+fn fresh(mut cx: Ctx) bool {
+  return cx.mode == M_INST || cx.mode == M_QUAL
+}
+
+fn spanAdd(mut cx: Ctx, start: i32, n: i32) i32 {
+  vec.push(mut cx.spans, Span{start: start, n: n})
+  return len(cx.spans) - 1
+}
+
+// ---- 往 Ast 池里放节点（下标在 push 之后才算，所以子节点先建）
+
+fn addType(mut ast: Ast.Ast, t: Ast.TypeExpr) i32 {
+  vec.push(mut ast.types, t)
+  return len(ast.types) - 1
+}
+
+fn addPat(mut ast: Ast.Ast, p: Ast.Pattern) i32 {
+  vec.push(mut ast.pats, p)
+  return len(ast.pats) - 1
+}
+
+fn addExpr(mut ast: Ast.Ast, e: Ast.Expr) i32 {
+  vec.push(mut ast.exprs, e)
+  return len(ast.exprs) - 1
+}
+
+fn addStmt(mut ast: Ast.Ast, x: Ast.Stmt) i32 {
+  vec.push(mut ast.stmts, x)
+  return len(ast.stmts) - 1
+}
+
+fn addItem(mut ast: Ast.Ast, it: Ast.Item) i32 {
+  vec.push(mut ast.items, it)
+  return len(ast.items) - 1
+}
+
+fn addList(mut ast: Ast.Ast, ids: []i32) i32 {
+  let start = len(ast.lists)
+  for x in ids { vec.push(mut ast.lists, x) }
+  return start
+}
+
+// ---- 文本拼接（报错信息逐字同参考实现）
+
+fn ta(mut out: [*]u8, t: []u8) {
+  Text.append(mut out, t)
+}
+
+fn ts(mut s: Strs.Strs, mut out: [*]u8, sym: i32) {
+  Strs.append(mut s, sym, mut out)
+}
+
+fn tn(mut out: [*]u8, n: i32) {
+  let t = Text.fromInt(n)
+  Text.append(mut out, t)
+}
+
+// 参考实现的 JSON.stringify：双引号、反斜杠和 < 0x20 的控制字符转义，其余字节原样
+fn hexDigit(n: i32) u8 {
+  if n < 10 { return u8(48 + n) }
+  return u8(87 + n)
+}
+
+fn jsonStr(mut s: Strs.Strs, sym: i32, mut out: [*]u8) {
+  vec.push(mut out, 34)
+  for i in 0..Strs.length(mut s, sym) {
+    let c = i32(Strs.byteAt(mut s, sym, i))
+    if c == 34 {
+      vec.push(mut out, 92)
+      vec.push(mut out, 34)
+    } else if c == 92 {
+      vec.push(mut out, 92)
+      vec.push(mut out, 92)
+    } else if c == 8 {
+      vec.push(mut out, 92)
+      vec.push(mut out, 'b')
+    } else if c == 9 {
+      vec.push(mut out, 92)
+      vec.push(mut out, 't')
+    } else if c == 10 {
+      vec.push(mut out, 92)
+      vec.push(mut out, 'n')
+    } else if c == 12 {
+      vec.push(mut out, 92)
+      vec.push(mut out, 'f')
+    } else if c == 13 {
+      vec.push(mut out, 92)
+      vec.push(mut out, 'r')
+    } else if c < 32 {
+      vec.push(mut out, 92)
+      vec.push(mut out, 'u')
+      vec.push(mut out, 48)
+      vec.push(mut out, 48)
+      vec.push(mut out, hexDigit(c / 16))
+      vec.push(mut out, hexDigit(c % 16))
+    } else {
+      vec.push(mut out, u8(c))
+    }
+  }
+  vec.push(mut out, 34)
+}
+
+// 内部绝对路径："/" + 名字
+fn pathAbs(mut s: Strs.Strs, name: i32) i32 {
+  var out: [*]u8 = []
+  vec.push(mut out, '/')
+  Strs.append(mut s, name, mut out)
+  return Strs.intern(mut s, out)
+}
+
+fn hasSlash(mut s: Strs.Strs, sym: i32) bool {
+  for i in 0..Strs.length(mut s, sym) {
+    if Strs.byteAt(mut s, sym, i) == '/' { return true }
+  }
+  return false
+}
+
+// 按符号字节序排序（参考实现的 [...paths].sort()）
+fn sortedSyms(mut s: Strs.Strs, xs: []i32) [*]i32 {
+  var out: [*]i32 = []
+  for x in xs { vec.push(mut out, x) }
+  var i = 0
+  while i < len(out) {
+    var j = i + 1
+    while j < len(out) {
+      if Strs.compare(mut s, out[j], out[i]) < 0 {
+        let t = out[i]
+        out[i] = out[j]
+        out[j] = t
+      }
+      j += 1
+    }
+    i += 1
+  }
+  return out
+}
+
+// 目标路径的驼峰写法：net/Frame → NetFrame
+fn camel(mut s: Strs.Strs, path: i32) i32 {
+  var out: [*]u8 = []
+  let n = Strs.length(mut s, path)
+  var at = 0
+  while at <= n {
+    var e = at
+    while e < n && Strs.byteAt(mut s, path, e) != '/' { e += 1 }
+    if e > at {
+      let c = Strs.byteAt(mut s, path, at)
+      if c >= 'a' && c <= 'z' { vec.push(mut out, c - 32) } else { vec.push(mut out, c) }
+      for k in at + 1..e { vec.push(mut out, Strs.byteAt(mut s, path, k)) }
+    }
+    at = e + 1
+  }
+  return Strs.intern(mut s, out)
+}
+
+fn isBuiltinType(mut s: Strs.Strs, h: i32) bool {
+  return Strs.eq(mut s, h, "i32") || Strs.eq(mut s, h, "u32") || Strs.eq(mut s, h, "i8") ||
+  Strs.eq(mut s, h, "u8") || Strs.eq(mut s, h, "i16") || Strs.eq(mut s, h, "u16") ||
+  Strs.eq(mut s, h, "char") || Strs.eq(mut s, h, "bool") || Strs.eq(mut s, h, "f32") ||
+  Strs.eq(mut s, h, "f64") || Strs.eq(mut s, h, "str") || Strs.eq(mut s, h, "i64") ||
+  Strs.eq(mut s, h, "u64") || Strs.eq(mut s, h, "int") || Strs.eq(mut s, h, "usize")
+}
+
+fn isBuiltinFn(mut s: Strs.Strs, h: i32) bool {
+  return Strs.eq(mut s, h, "len") || Strs.eq(mut s, h, "trap") || Strs.eq(mut s, h, "assert") ||
+  Strs.eq(mut s, h, "i32") || Strs.eq(mut s, h, "u32") || Strs.eq(mut s, h, "i8") ||
+  Strs.eq(mut s, h, "u8") || Strs.eq(mut s, h, "i16") || Strs.eq(mut s, h, "u16") ||
+  Strs.eq(mut s, h, "char") || Strs.eq(mut s, h, "f32") || Strs.eq(mut s, h, "f64") ||
+  Strs.eq(mut s, h, "i64") || Strs.eq(mut s, h, "u64")
+}
+
+fn isUse(it: Ast.Item) bool {
+  match it {
+    Ast.Item.Use(_, _, _, _, _, _) => return true
+    _ => return false
+  }
+}
+
+// ---- 钩子：path / head / type / bound（参考实现的 Hooks 的四个方法）
+
+// 模板预检查的 known：局部名字、条目名、模块参数名、模板目录里的模块短名、模板自己的短名、vec、内建
+fn known(mut s: Strs.Strs, mut cx: Ctx, h: i32) bool {
+  if setHas(cx.locals, h) || setHas(cx.items, h) || setHas(cx.params, h) ||
+  setHas(cx.modNames, h) {
+    return true
+  }
+  if h == cx.tshort { return true }
+  if Strs.eq(mut s, h, "vec") { return true }
+  return isBuiltinFn(mut s, h) || isBuiltinType(mut s, h)
+}
+
+// 模板预检查的 unknown
+fn unknown(
+  mut s: Strs.Strs,
+  mut cx: Ctx,
+  what: []u8,
+  name: i32,
+  line: i32,
+) R.R {
+  var msg: [*]u8 = []
+  ta(mut msg, "unknown ")
+  ta(mut msg, what)
+  ta(mut msg, " ")
+  ts(mut s, mut msg, name)
+  ta(mut msg, " in template ")
+  ts(mut s, mut msg, cx.tplName)
+  ta(mut msg, " (templates are checked for names even when no use instantiates them)")
+  return Diag.fail(cx.tplFile, line, msg)
+}
+
+// 实例化报错：文件是模板的文件，信息后面带 “(instance X of T, declared at 文件:行)”
+fn instFail(mut s: Strs.Strs, mut cx: Ctx, mut msg: [*]u8, line: i32) R.R {
+  ta(mut msg, " (instance ")
+  ts(mut s, mut msg, cx.useName)
+  ta(mut msg, " of ")
+  ts(mut s, mut msg, cx.tplName)
+  ta(mut msg, ", declared at ")
+  ts(mut s, mut msg, cx.siteFile)
+  ta(mut msg, ":")
+  tn(mut msg, cx.siteLine)
+  ta(mut msg, ")")
+  return Diag.fail(cx.tplFile, line, msg)
+}
+
+fn instFailName(mut s: Strs.Strs, mut cx: Ctx, pre: []u8, name: i32, tail: []u8, line: i32) R.R {
+  var msg: [*]u8 = []
+  ta(mut msg, pre)
+  ts(mut s, mut msg, name)
+  ta(mut msg, tail)
+  return instFail(mut s, mut cx, mut msg, line)
+}
+
+// path 钩子：返回重写后的表达式下标
+fn hookPath(
+  mut s: Strs.Strs,
+  mut ast: Ast.Ast,
+  mut cx: Ctx,
+  id: i32,
+  start: i32,
+  n: i32,
+  line: i32,
+) R.R {
+  let h0 = ast.lists[start]
+  if cx.mode == M_ID {
+    return R.R.Ok(id)
+  }
+  if cx.mode == M_CHECK {
+    if !known(mut s, mut cx, h0) { return unknown(mut s, mut cx, "name", h0, line) }
+    return R.R.Ok(id)
+  }
+  if cx.mode == M_QUAL {
+    if n == 1 {
+      if isBuiltinFn(mut s, h0) { return R.R.Ok(id) }
+      var segs: [*]i32 = []
+      vec.push(mut segs, pathAbs(mut s, cx.siteName))
+      vec.push(mut segs, h0)
+      let st = addList(mut ast, segs)
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Path(st, 2, line)))
+    }
+    var segs2: [*]i32 = []
+    vec.push(mut segs2, qAbs(mut s, mut cx, h0))
+    for i in 1..n { vec.push(mut segs2, ast.lists[start + i]) }
+    let st2 = addList(mut ast, segs2)
+    return R.R.Ok(addExpr(mut ast, Ast.Expr.Path(st2, n, line)))
+  }
+  // M_INST
+  let c = mGet(mut cx.consts, h0)
+  if c != -1 {
+    if n > 1 {
+      return instFailName(mut s, mut cx, "module parameter ", h0, " is a number and has no members", line)
+    }
+    return R.R.Ok(c)
+  }
+  let hsp = try hookHead(mut s, mut ast, mut cx, start, n, line)
+  return R.R.Ok(addExpr(mut ast, Ast.Expr.Path(cx.spans[hsp].start, cx.spans[hsp].n, line)))
+}
+
+// head 钩子：结构体字面量和模式里的路径，只能换类型名。返回 Span 下标。
+fn hookHead(
+  mut s: Strs.Strs,
+  mut ast: Ast.Ast,
+  mut cx: Ctx,
+  start: i32,
+  n: i32,
+  line: i32,
+) R.R {
+  let h0 = ast.lists[start]
+  if cx.mode == M_ID {
+    return R.R.Ok(spanAdd(mut cx, start, n))
+  }
+  if cx.mode == M_CHECK {
+    if !known(mut s, mut cx, h0) { return unknown(mut s, mut cx, "name", h0, line) }
+    return R.R.Ok(spanAdd(mut cx, start, n))
+  }
+  if cx.mode == M_QUAL {
+    return R.R.Ok(spanAdd(mut cx, start, n))
+  }
+  // M_INST
+  if mHas(mut cx.consts, h0) {
+    return instFailName(mut s, mut cx, "module parameter ", h0, " is a number, not a type", line)
+  }
+  if mHas(mut cx.types, h0) {
+    let ty = mGet(mut cx.types, h0)
+    match ast.types[ty] {
+      Ast.TypeExpr.Name(qmod, tname, _) => {
+        var segs: [*]i32 = []
+        if qmod != -1 { vec.push(mut segs, qmod) }
+        vec.push(mut segs, tname)
+        for i in 1..n { vec.push(mut segs, ast.lists[start + i]) }
+        let st = addList(mut ast, segs)
+        return R.R.Ok(spanAdd(mut cx, st, len(segs)))
+      }
+      _ => {
+        return instFailName(
+          mut s,
+          mut cx,
+          "type parameter ",
+          h0,
+          " is not a plain type name, so it cannot be used here",
+          line,
+        )
+      }
+    }
+  }
+  if h0 == Path.shortOf(mut s, cx.tplName) && n > 1 {
+    var segs2: [*]i32 = []
+    vec.push(mut segs2, pathAbs(mut s, cx.instName))
+    for i in 1..n { vec.push(mut segs2, ast.lists[start + i]) }
+    let st2 = addList(mut ast, segs2)
+    return R.R.Ok(spanAdd(mut cx, st2, len(segs2)))
+  }
+  return R.R.Ok(spanAdd(mut cx, start, n))
+}
+
+// type 钩子：类型里的名字（只处理 Name）
+fn hookType(
+  mut s: Strs.Strs,
+  mut ast: Ast.Ast,
+  mut cx: Ctx,
+  id: i32,
+  qmod: i32,
+  name: i32,
+  line: i32,
+) R.R {
+  if cx.mode == M_ID {
+    return R.R.Ok(id)
+  }
+  if cx.mode == M_CHECK {
+    if qmod == -1 {
+      if !isBuiltinType(mut s, name) && !setHas(cx.items, name) && !setHas(cx.params, name) {
+        return unknown(mut s, mut cx, "type", name, line)
+      }
+    } else if !setHas(cx.modNames, qmod) && qmod != cx.tshort {
+      return unknown(mut s, mut cx, "module", qmod, line)
+    }
+    return R.R.Ok(id)
+  }
+  if cx.mode == M_QUAL {
+    if qmod == -1 {
+      if isBuiltinType(mut s, name) { return R.R.Ok(id) }
+      return R.R.Ok(addType(mut ast, Ast.TypeExpr.Name(pathAbs(mut s, cx.siteName), name, line)))
+    }
+    return R.R.Ok(addType(mut ast, Ast.TypeExpr.Name(qAbs(mut s, mut cx, qmod), name, line)))
+  }
+  // M_INST
+  if qmod == -1 {
+    if mHas(mut cx.consts, name) {
+      return instFailName(mut s, mut cx, "module parameter ", name, " is a number, not a type", line)
+    }
+    if mHas(mut cx.types, name) { return R.R.Ok(mGet(mut cx.types, name)) }
+    return R.R.Ok(id)
+  }
+  if qmod == Path.shortOf(mut s, cx.tplName) {
+    return R.R.Ok(addType(
+        mut ast,
+        Ast.TypeExpr.Name(pathAbs(mut s, cx.instName), name, line),
+    ))
+  }
+  return R.R.Ok(id)
+}
+
+// bound 钩子：一个名字被声明（item 是模块级条目，local 是局部变量、参数、循环变量、模式绑定）
+fn bound(mut s: Strs.Strs, mut cx: Ctx, name: i32, line: i32, kind: i32) R.R {
+  if cx.mode == M_ID {
+    if kind == K_LOCAL { setAdd(mut cx.locals, name) }
+    return Diag.ok(0)
+  }
+  if cx.mode == M_CHECK {
+    return Diag.ok(0)
+  }
+  if cx.mode == M_QUAL {
+    var msg: [*]u8 = []
+    ts(mut s, mut msg, name)
+    ta(mut msg, " cannot be declared in a module argument")
+    return Diag.fail(cx.siteFile, line, msg)
+  }
+  // M_INST
+  if mHas(mut cx.types, name) || mHas(mut cx.consts, name) {
+    return instFailName(mut s, mut cx, "", name, " shadows a module parameter", line)
+  }
+  if kind == K_LOCAL && name == Path.shortOf(mut s, cx.tplName) {
+    return instFailName(
+      mut s,
+      mut cx,
+      "",
+      name,
+      " is the name of the module and cannot be a local name",
+      line,
+    )
+  }
+  return Diag.ok(0)
+}
+
+// ---- 遍历与重写（对应 参考实现的 Rewriter）
+
+fn rwItem(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) R.R {
+  let fresh0 = fresh(mut cx)
+  match ast.items[id] {
+    Ast.Item.Fn(fid) => {
+      let nf = try rwFn(mut s, mut ast, mut cx, fid)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addItem(mut ast, Ast.Item.Fn(nf)))
+    }
+    Ast.Item.Struct(name, isPub, fstart, fn0, line) => {
+      let _b = try bound(mut s, mut cx, name, line, K_ITEM)
+      var fs: [*]Ast.FieldDecl = []
+      for i in 0..fn0 {
+        let f = ast.fields[fstart + i]
+        let ty = try rwType(mut s, mut ast, mut cx, f.ty)
+        if fresh0 { vec.push(mut fs, Ast.FieldDecl{name: f.name, ty: ty}) }
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      let fstart2 = len(ast.fields)
+      for f in fs { vec.push(mut ast.fields, f) }
+      return R.R.Ok(addItem(mut ast, Ast.Item.Struct(name, isPub, fstart2, len(fs), line)))
+    }
+    Ast.Item.Enum(name, isPub, vstart, vn, line) => {
+      let _b = try bound(mut s, mut cx, name, line, K_ITEM)
+      var vds: [*]Ast.VariantDecl = []
+      for i in 0..vn {
+        let v = ast.variants[vstart + i]
+        var tids: [*]i32 = []
+        for j in 0..v.n {
+          let ty = try rwType(mut s, mut ast, mut cx, ast.lists[v.fields + j])
+          if fresh0 { vec.push(mut tids, ty) }
+        }
+        if fresh0 {
+          let tfs = addList(mut ast, tids)
+          vec.push(mut vds, Ast.VariantDecl{name: v.name, fields: tfs, n: len(tids)})
+        }
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      let vstart2 = len(ast.variants)
+      for v in vds { vec.push(mut ast.variants, v) }
+      return R.R.Ok(addItem(mut ast, Ast.Item.Enum(name, isPub, vstart2, len(vds), line)))
+    }
+    Ast.Item.Const(name, isPub, ty, value, line) => {
+      let _b = try bound(mut s, mut cx, name, line, K_ITEM)
+      let nty = try rwType(mut s, mut ast, mut cx, ty)
+      let nv = try rwExpr(mut s, mut ast, mut cx, value)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addItem(mut ast, Ast.Item.Const(name, isPub, nty, nv, line)))
+    }
+    Ast.Item.Var(name, isPub, ty, value, line) => {
+      let _b = try bound(mut s, mut cx, name, line, K_ITEM)
+      let nty = try rwType(mut s, mut ast, mut cx, ty)
+      let nv = try rwExpr(mut s, mut ast, mut cx, value)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addItem(mut ast, Ast.Item.Var(name, isPub, nty, nv, line)))
+    }
+    Ast.Item.Use(_, _, _, _, _, _) => {
+      // 展开只处理非 use 条目；模板里的 use 在前面已经报错
+      return R.R.Ok(id)
+    }
+  }
+}
+
+fn rwFn(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) R.R {
+  let d = ast.fns[id]
+  let fresh0 = fresh(mut cx)
+  let _b = try bound(mut s, mut cx, d.name, d.line, K_ITEM)
+  var ps0: [*]Ast.Param = []
+  for i in 0..d.nparams {
+    let p = ast.params[d.params + i]
+    let _pb = try bound(mut s, mut cx, p.name, p.line, K_LOCAL)
+    let ty = try rwType(mut s, mut ast, mut cx, p.ty)
+    if fresh0 {
+      vec.push(mut ps0, Ast.Param{name: p.name, isMut: p.isMut, ty: ty, line: p.line})
+    }
+  }
+  var ret = -1
+  if d.ret != -1 { ret = try rwType(mut s, mut ast, mut cx, d.ret) }
+  var bstart = -1
+  var bn = 0
+  if d.hasBody {
+    let sp = try rwStmts(mut s, mut ast, mut cx, d.body, d.nbody)
+    bstart = cx.spans[sp].start
+    bn = cx.spans[sp].n
+  }
+  if !fresh0 { return R.R.Ok(id) }
+  let ps = len(ast.params)
+  for p in ps0 { vec.push(mut ast.params, p) }
+  vec.push(mut ast.fns, Ast.FnDecl{
+      name: d.name, isPub: d.isPub, isPure: d.isPure, isExtern: d.isExtern,
+      params: ps, nparams: len(ps0), ret: ret,
+      hasBody: d.hasBody, body: bstart, nbody: bn,
+      line: d.line, isTest: d.isTest,
+  })
+  return R.R.Ok(len(ast.fns) - 1)
+}
+
+// 一串语句：返回 Span 下标
+fn rwStmts(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, start: i32, n: i32) R.R {
+  if !fresh(mut cx) {
+    for i in 0..n {
+      let _x = try rwStmt(mut s, mut ast, mut cx, ast.lists[start + i])
+    }
+    return R.R.Ok(spanAdd(mut cx, start, n))
+  }
+  var ids: [*]i32 = []
+  for i in 0..n {
+    let x = try rwStmt(mut s, mut ast, mut cx, ast.lists[start + i])
+    vec.push(mut ids, x)
+  }
+  let st = addList(mut ast, ids)
+  return R.R.Ok(spanAdd(mut cx, st, len(ids)))
+}
+
+fn rwStmt(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) R.R {
+  let fresh0 = fresh(mut cx)
+  match ast.stmts[id] {
+    Ast.Stmt.Let(name, isMut, ty, init, line) => {
+      let _b = try bound(mut s, mut cx, name, line, K_LOCAL)
+      var nty = -1
+      if ty != -1 { nty = try rwType(mut s, mut ast, mut cx, ty) }
+      let ni = try rwExpr(mut s, mut ast, mut cx, init)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addStmt(mut ast, Ast.Stmt.Let(name, isMut, nty, ni, line)))
+    }
+    Ast.Stmt.Assign(op, target, value, line) => {
+      let nt = try rwExpr(mut s, mut ast, mut cx, target)
+      let nv = try rwExpr(mut s, mut ast, mut cx, value)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addStmt(mut ast, Ast.Stmt.Assign(op, nt, nv, line)))
+    }
+    Ast.Stmt.Expr(expr, line) => {
+      let ne = try rwExpr(mut s, mut ast, mut cx, expr)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addStmt(mut ast, Ast.Stmt.Expr(ne, line)))
+    }
+    Ast.Stmt.If(cond, ts0, tn, hasElse, es, en, line) => {
+      let nc = try rwExpr(mut s, mut ast, mut cx, cond)
+      let sp1 = try rwStmts(mut s, mut ast, mut cx, ts0, tn)
+      var es2 = es
+      var en2 = en
+      if hasElse {
+        let sp2 = try rwStmts(mut s, mut ast, mut cx, es, en)
+        es2 = cx.spans[sp2].start
+        en2 = cx.spans[sp2].n
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addStmt(
+          mut ast,
+          Ast.Stmt.If(nc, cx.spans[sp1].start, cx.spans[sp1].n, hasElse, es2, en2, line),
+      ))
+    }
+    Ast.Stmt.While(cond, bs, bn, line) => {
+      let nc = try rwExpr(mut s, mut ast, mut cx, cond)
+      let sp = try rwStmts(mut s, mut ast, mut cx, bs, bn)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addStmt(
+          mut ast,
+          Ast.Stmt.While(nc, cx.spans[sp].start, cx.spans[sp].n, line),
+      ))
+    }
+    Ast.Stmt.For(name, lo, hi, bs, bn, line) => {
+      let _b = try bound(mut s, mut cx, name, line, K_LOCAL)
+      let nlo = try rwExpr(mut s, mut ast, mut cx, lo)
+      var nhi = -1
+      if hi != -1 { nhi = try rwExpr(mut s, mut ast, mut cx, hi) }
+      let sp = try rwStmts(mut s, mut ast, mut cx, bs, bn)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addStmt(
+          mut ast,
+          Ast.Stmt.For(name, nlo, nhi, cx.spans[sp].start, cx.spans[sp].n, line),
+      ))
+    }
+    Ast.Stmt.Match(arg, as0, an, line) => {
+      let na = try rwExpr(mut s, mut ast, mut cx, arg)
+      var ars: [*]Ast.Arm = []
+      for i in 0..an {
+        let a = ast.arms[as0 + i]
+        let np = try rwPat(mut s, mut ast, mut cx, a.pat)
+        let sp = try rwStmts(mut s, mut ast, mut cx, a.body, a.n)
+        if fresh0 {
+          vec.push(mut ars, Ast.Arm{pat: np, body: cx.spans[sp].start, n: cx.spans[sp].n, line: a.line})
+        }
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      let as2 = len(ast.arms)
+      for a in ars { vec.push(mut ast.arms, a) }
+      return R.R.Ok(addStmt(mut ast, Ast.Stmt.Match(na, as2, len(ars), line)))
+    }
+    Ast.Stmt.Return(value, line) => {
+      var nv = -1
+      if value != -1 { nv = try rwExpr(mut s, mut ast, mut cx, value) }
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addStmt(mut ast, Ast.Stmt.Return(nv, line)))
+    }
+    Ast.Stmt.Break(_) => {
+      return R.R.Ok(id)
+    }
+    Ast.Stmt.Continue(_) => {
+      return R.R.Ok(id)
+    }
+    Ast.Stmt.Block(bs, bn, line) => {
+      let sp = try rwStmts(mut s, mut ast, mut cx, bs, bn)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addStmt(
+          mut ast,
+          Ast.Stmt.Block(cx.spans[sp].start, cx.spans[sp].n, line),
+      ))
+    }
+  }
+}
+
+fn rwPat(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) R.R {
+  let fresh0 = fresh(mut cx)
+  match ast.pats[id] {
+    Ast.Pattern.Wild(_) => {
+      return R.R.Ok(id)
+    }
+    Ast.Pattern.Bind(name, line) => {
+      let _b = try bound(mut s, mut cx, name, line, K_LOCAL)
+      return R.R.Ok(id)
+    }
+    Ast.Pattern.Lit(value, line) => {
+      let nv = try rwExpr(mut s, mut ast, mut cx, value)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addPat(mut ast, Ast.Pattern.Lit(nv, line)))
+    }
+    Ast.Pattern.Range(lo, hi, line) => {
+      let nlo = try rwExpr(mut s, mut ast, mut cx, lo)
+      let nhi = try rwExpr(mut s, mut ast, mut cx, hi)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addPat(mut ast, Ast.Pattern.Range(nlo, nhi, line)))
+    }
+    Ast.Pattern.Variant(ps, pn, as0, an, line) => {
+      let hsp = try hookHead(mut s, mut ast, mut cx, ps, pn, line)
+      var aids: [*]i32 = []
+      for i in 0..an {
+        let ap = try rwPat(mut s, mut ast, mut cx, ast.lists[as0 + i])
+        vec.push(mut aids, ap)
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      let as2 = addList(mut ast, aids)
+      return R.R.Ok(addPat(
+          mut ast,
+          Ast.Pattern.Variant(
+            cx.spans[hsp].start,
+            cx.spans[hsp].n,
+            as2,
+            len(aids),
+            line,
+          ),
+      ))
+    }
+    Ast.Pattern.Or(as0, an, line) => {
+      var aids: [*]i32 = []
+      for i in 0..an {
+        let ap = try rwPat(mut s, mut ast, mut cx, ast.lists[as0 + i])
+        vec.push(mut aids, ap)
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      let as2 = addList(mut ast, aids)
+      return R.R.Ok(addPat(mut ast, Ast.Pattern.Or(as2, len(aids), line)))
+    }
+  }
+}
+
+fn rwType(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) R.R {
+  let fresh0 = fresh(mut cx)
+  match ast.types[id] {
+    Ast.TypeExpr.Name(qmod, name, line) => {
+      return hookType(mut s, mut ast, mut cx, id, qmod, name, line)
+    }
+    Ast.TypeExpr.Array(ne, elem, line) => {
+      let nn = try rwExpr(mut s, mut ast, mut cx, ne)
+      let ee = try rwType(mut s, mut ast, mut cx, elem)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addType(mut ast, Ast.TypeExpr.Array(nn, ee, line)))
+    }
+    Ast.TypeExpr.Slice(elem, line) => {
+      let ee = try rwType(mut s, mut ast, mut cx, elem)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addType(mut ast, Ast.TypeExpr.Slice(ee, line)))
+    }
+    Ast.TypeExpr.Vec(elem, line) => {
+      let ee = try rwType(mut s, mut ast, mut cx, elem)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addType(mut ast, Ast.TypeExpr.Vec(ee, line)))
+    }
+    Ast.TypeExpr.Fn(ps, pn, ret, line) => {
+      var tids: [*]i32 = []
+      for i in 0..pn {
+        let tp = try rwType(mut s, mut ast, mut cx, ast.lists[ps + i])
+        vec.push(mut tids, tp)
+      }
+      var nret = -1
+      if ret != -1 { nret = try rwType(mut s, mut ast, mut cx, ret) }
+      if !fresh0 { return R.R.Ok(id) }
+      let tps = addList(mut ast, tids)
+      return R.R.Ok(addType(mut ast, Ast.TypeExpr.Fn(tps, len(tids), nret, line)))
+    }
+  }
+}
+
+fn rwExpr(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) R.R {
+  let fresh0 = fresh(mut cx)
+  match ast.exprs[id] {
+    Ast.Expr.Int(_, _, _, _, _, _, _) => {
+      return R.R.Ok(id)
+    }
+    Ast.Expr.Float(_, _, _, _) => {
+      return R.R.Ok(id)
+    }
+    Ast.Expr.Bool(_, _) => {
+      return R.R.Ok(id)
+    }
+    Ast.Expr.Str(_, _) => {
+      return R.R.Ok(id)
+    }
+    Ast.Expr.Path(start, n, line) => {
+      return hookPath(mut s, mut ast, mut cx, id, start, n, line)
+    }
+    Ast.Expr.Unary(op, arg, line) => {
+      let na = try rwExpr(mut s, mut ast, mut cx, arg)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Unary(op, na, line)))
+    }
+    Ast.Expr.Binary(op, l, r, line) => {
+      let nl = try rwExpr(mut s, mut ast, mut cx, l)
+      let nr = try rwExpr(mut s, mut ast, mut cx, r)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Binary(op, nl, nr, line)))
+    }
+    Ast.Expr.Call(callee, as0, an, line) => {
+      let nc = try rwExpr(mut s, mut ast, mut cx, callee)
+      var ars: [*]Ast.Arg = []
+      for i in 0..an {
+        let a = ast.args[as0 + i]
+        let v = try rwExpr(mut s, mut ast, mut cx, a.value)
+        if fresh0 { vec.push(mut ars, Ast.Arg{isMut: a.isMut, value: v}) }
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      let as2 = len(ast.args)
+      for a in ars { vec.push(mut ast.args, a) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Call(nc, as2, len(ars), line)))
+    }
+    Ast.Expr.Field(arg, name, line) => {
+      let na = try rwExpr(mut s, mut ast, mut cx, arg)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Field(na, name, line)))
+    }
+    Ast.Expr.Index(arg, index, line) => {
+      let na = try rwExpr(mut s, mut ast, mut cx, arg)
+      let ni = try rwExpr(mut s, mut ast, mut cx, index)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Index(na, ni, line)))
+    }
+    Ast.Expr.Slice(arg, lo, hi, line) => {
+      let na = try rwExpr(mut s, mut ast, mut cx, arg)
+      var nlo = -1
+      if lo != -1 { nlo = try rwExpr(mut s, mut ast, mut cx, lo) }
+      var nhi = -1
+      if hi != -1 { nhi = try rwExpr(mut s, mut ast, mut cx, hi) }
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Slice(na, nlo, nhi, line)))
+    }
+    Ast.Expr.Struct(ps, pn, fs, fn0, line) => {
+      let hsp = try hookHead(mut s, mut ast, mut cx, ps, pn, line)
+      var fis: [*]Ast.FieldInit = []
+      for i in 0..fn0 {
+        let f = ast.inits[fs + i]
+        let v = try rwExpr(mut s, mut ast, mut cx, f.value)
+        if fresh0 { vec.push(mut fis, Ast.FieldInit{name: f.name, value: v}) }
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      let fst = len(ast.inits)
+      for f in fis { vec.push(mut ast.inits, f) }
+      return R.R.Ok(addExpr(
+          mut ast,
+          Ast.Expr.Struct(cx.spans[hsp].start, cx.spans[hsp].n, fst, len(fis), line),
+      ))
+    }
+    Ast.Expr.Array(es, en, line) => {
+      var eids: [*]i32 = []
+      for i in 0..en {
+        let ee2 = try rwExpr(mut s, mut ast, mut cx, ast.lists[es + i])
+        vec.push(mut eids, ee2)
+      }
+      if !fresh0 { return R.R.Ok(id) }
+      let est = addList(mut ast, eids)
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Array(est, len(eids), line)))
+    }
+    Ast.Expr.Repeat(value, count, line) => {
+      let nv = try rwExpr(mut s, mut ast, mut cx, value)
+      let nc = try rwExpr(mut s, mut ast, mut cx, count)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Repeat(nv, nc, line)))
+    }
+    Ast.Expr.Par(name, lo, hi, body, line) => {
+      let _b = try bound(mut s, mut cx, name, line, K_LOCAL)
+      let nlo = try rwExpr(mut s, mut ast, mut cx, lo)
+      let nhi = try rwExpr(mut s, mut ast, mut cx, hi)
+      let nb = try rwExpr(mut s, mut ast, mut cx, body)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Par(name, nlo, nhi, nb, line)))
+    }
+    Ast.Expr.Move(name, line) => {
+      // 被搬走的是局部变量；走一遍 path 钩子，预检查才会发现未声明的名字
+      var segs: [*]i32 = []
+      vec.push(mut segs, name)
+      let st = addList(mut ast, segs)
+      let _r = try hookPath(mut s, mut ast, mut cx, -1, st, 1, line)
+      return R.R.Ok(id)
+    }
+    Ast.Expr.Try(arg, line) => {
+      let na = try rwExpr(mut s, mut ast, mut cx, arg)
+      if !fresh0 { return R.R.Ok(id) }
+      return R.R.Ok(addExpr(mut ast, Ast.Expr.Try(na, line)))
+    }
+  }
+}
+
+// ---- use 别名与实参
+
+// 用别名包里的名字解析成绝对路径（参考实现的 abs）：找不到就保留原样
+fn qAbs(mut s: Strs.Strs, mut cx: Ctx, name: i32) i32 {
+  var am = Names.new(-1)
+  for i in 0..len(cx.qaliases.keys) {
+    Names.put(mut am, cx.qaliases.keys[i], cx.qaliases.vals[i])
+  }
+  let full = Path.resolveModule(mut s, cx.qdir, mut am, name, mut cx.qpaths)
+  if full == -1 { return name }
+  return pathAbs(mut s, full)
+}
+
+// 一个文件里的 use 别名（use X = 路径 这种形状）：短名 → 目标的完整路径，按出现顺序放进 out。
+// 检查：目标存在；别名不和同一目录的另一个模块重名；同一个文件里别名不重复。
+fn moduleAliases(
+  mut s: Strs.Strs,
+  mut ast: Ast.Ast,
+  m: Ast.Module,
+  paths: []i32,
+  mut templates: Map2,
+  mut out: Map2,
+) R.R {
+  for i in 0..m.nitems {
+    let id = ast.lists[m.items + i]
+    match ast.items[id] {
+      Ast.Item.Use(name, tpl, line, hasArgs, as0, an) => {
+        if hasArgs { continue }
+        // 同一个名字被多个 use 用了（带实参的也算）
+        var count = 0
+        for j in 0..m.nitems {
+          let id2 = ast.lists[m.items + j]
+          match ast.items[id2] {
+            Ast.Item.Use(name2, _, _, _, _, _) => {
+              if name2 == name { count += 1 }
+            }
+            _ => {}
+          }
+        }
+        let dup = count > 1
+        var msg: [*]u8 = []
+        ta(mut msg, "use ")
+        ts(mut s, mut msg, name)
+        ta(mut msg, " = ")
+        ts(mut s, mut msg, tpl)
+        if dup {
+          ta(mut msg, ": the name ")
+          ts(mut s, mut msg, name)
+          ta(mut msg, " is used by more than one use in this file; pick another name")
+          return Diag.fail(m.file, line, msg)
+        }
+        if !setHas(paths, tpl) {
+          if mHas(mut templates, tpl) {
+            ta(mut msg, ": ")
+            ts(mut s, mut msg, tpl)
+            ta(mut msg, " is a parameterized module; write use ")
+            ts(mut s, mut msg, name)
+            ta(mut msg, " = ")
+            ts(mut s, mut msg, tpl)
+            ta(mut msg, "(arguments)")
+            return Diag.fail(m.file, line, msg)
+          }
+          let near = Path.nearest(mut s, tpl, paths)
+          ta(mut msg, ": no such module")
+          if near != -1 {
+            ta(mut msg, " (did you mean ")
+            ts(mut s, mut msg, near)
+            ta(mut msg, "?)")
+          } else {
+            ta(mut msg, " (modules: ")
+            let sorted = sortedSyms(mut s, paths)
+            if len(sorted) == 0 {
+              ta(mut msg, "none")
+            } else {
+              for k in 0..len(sorted) {
+                if k > 0 { ta(mut msg, ", ") }
+                ts(mut s, mut msg, sorted[k])
+              }
+            }
+            ta(mut msg, ")")
+          }
+          return Diag.fail(m.file, line, msg)
+        }
+        let local = Path.joinPath(mut s, Path.dirOf(mut s, m.name), name)
+        if setHas(paths, local) && local != tpl {
+          ta(mut msg, ": ")
+          ts(mut s, mut msg, name)
+          ta(mut msg, " is also a module in this directory (")
+          ts(mut s, mut msg, local)
+          ta(mut msg, "); write use ")
+          ts(mut s, mut msg, camel(mut s, tpl))
+          ta(mut msg, " = ")
+          ts(mut s, mut msg, tpl)
+          return Diag.fail(m.file, line, msg)
+        }
+        mPut(mut out, name, tpl)
+        let _unused = an
+        let _unused2 = as0
+      }
+      _ => {}
+    }
+  }
+  return Diag.ok(0)
+}
+
+// use 实参 → 类型（参考实现的 argToType）
+fn argToType(
+  mut s: Strs.Strs,
+  mut ast: Ast.Ast,
+  a: i32,
+  pname: i32,
+  siteFile: i32,
+  line: i32,
+) R.R {
+  match ast.useArgs[a] {
+    Ast.UseArg.Type(t) => {
+      return R.R.Ok(t)
+    }
+    Ast.UseArg.Expr(e) => {
+      match ast.exprs[e] {
+        Ast.Expr.Path(start, n, eline) => {
+          if n <= 2 {
+            if n == 2 {
+              return R.R.Ok(addType(
+                  mut ast,
+                  Ast.TypeExpr.Name(ast.lists[start], ast.lists[start + 1], eline),
+              ))
+            }
+            return R.R.Ok(addType(
+                mut ast,
+                Ast.TypeExpr.Name(-1, ast.lists[start], eline),
+            ))
+          }
+        }
+        _ => {}
+      }
+      var msg: [*]u8 = []
+      ta(mut msg, "type parameter ")
+      ts(mut s, mut msg, pname)
+      ta(mut msg, " needs a type")
+      return Diag.fail(siteFile, line, msg)
+    }
+  }
+}
+
+// ---- 模板预检查
+
+// 模板目录里的模块短名（paths 里目录等于 dir 的那些）
+fn namesIn(mut s: Strs.Strs, paths: []i32, dir: i32) [*]i32 {
+  var out: [*]i32 = []
+  for p in paths {
+    if Path.dirOf(mut s, p) == dir { setAdd(mut out, Path.shortOf(mut s, p)) }
+  }
+  return out
+}
+
+// 模板的名字预检查：没有任何 use 实例化它，也会检查。只查“名字有没有声明过”。
+fn precheck(
+  mut s: Strs.Strs,
+  mut ast: Ast.Ast,
+  t: Ast.Module,
+  mut modNames: [*]i32,
+) R.R {
+  var items: [*]i32 = []
+  for i in 0..t.nitems {
+    let id = ast.lists[t.items + i]
+    match ast.items[id] {
+      Ast.Item.Fn(fid) => {
+        setAdd(mut items, ast.fns[fid].name)
+      }
+      Ast.Item.Struct(name, _, _, _, _) => {
+        setAdd(mut items, name)
+      }
+      Ast.Item.Enum(name, _, _, _, _) => {
+        setAdd(mut items, name)
+      }
+      Ast.Item.Const(name, _, _, _, _) => {
+        setAdd(mut items, name)
+      }
+      Ast.Item.Var(name, _, _, _, _) => {
+        setAdd(mut items, name)
+      }
+      Ast.Item.Use(_, _, _, _, _, _) => {}
+    }
+  }
+  var params: [*]i32 = []
+  for i in 0..t.nparams {
+    setAdd(mut params, ast.modParams[t.params + i].name)
+  }
+  for i in 0..t.nitems {
+    let id = ast.lists[t.items + i]
+    if isUse(ast.items[id]) { continue }
+    var cx = newCtx(M_ID)
+    cx.tplName = t.name
+    cx.tplFile = t.file
+    cx.tshort = Path.shortOf(mut s, t.name)
+    for x in items { setAdd(mut cx.items, x) }
+    for x in params { setAdd(mut cx.params, x) }
+    for x in modNames { setAdd(mut cx.modNames, x) }
+    let _r1 = try rwItem(mut s, mut ast, mut cx, id)
+    cx.mode = M_CHECK
+    let _r2 = try rwItem(mut s, mut ast, mut cx, id)
+  }
+  return Diag.ok(0)
+}
+
+// ---- 实例化
+
+// 一个 use 的实例：把模板条目重写后追加到 ast.expanded，返回下标
+fn instantiate(
+  mut s: Strs.Strs,
+  mut ast: Ast.Ast,
+  site: Ast.Module,
+  useId: i32,
+  paths: []i32,
+  mut templates: Map2,
+) R.R {
+  match ast.items[useId] {
+    Ast.Item.Use(name, tpl, line, hasArgs, as0, an) => {
+      var want = tpl
+      if !hasSlash(mut s, tpl) {
+        want = Path.joinPath(mut s, Path.dirOf(mut s, site.name), tpl)
+      }
+      let tidx = mGet(mut templates, want)
+      if tidx == -1 {
+        var other = -1
+        for k in 0..len(templates.keys) {
+          if Path.shortOf(mut s, templates.keys[k]) == Path.shortOf(mut s, tpl) {
+            other = templates.keys[k]
+            break
+          }
+        }
+        var msg: [*]u8 = []
+        ta(mut msg, "unknown module template ")
+        ts(mut s, mut msg, tpl)
+        if other != -1 && other != want {
+          ta(mut msg, " (there is ")
+          ts(mut s, mut msg, other)
+          ta(mut msg, "; write use ")
+          ts(mut s, mut msg, name)
+          ta(mut msg, " = ")
+          ts(mut s, mut msg, other)
+          ta(mut msg, "(...))")
+        } else {
+          ta(
+            mut msg,
+            " (a template is a file whose first line is module Name(T: type, ...); the path starts at the project root, a bare name means this directory)",
+          )
+        }
+        return Diag.fail(site.file, line, msg)
+      }
+      let t = ast.modules[tidx]
+      if an != t.nparams {
+        var msg: [*]u8 = []
+        ts(mut s, mut msg, t.name)
+        ta(mut msg, " takes ")
+        tn(mut msg, t.nparams)
+        ta(mut msg, " argument(s), got ")
+        tn(mut msg, an)
+        return Diag.fail(site.file, line, msg)
+      }
+      let instance = Path.joinPath(mut s, Path.dirOf(mut s, site.name), name)
+      var cx = newCtx(M_INST)
+      cx.siteName = site.name
+      cx.siteDir = Path.dirOf(mut s, site.name)
+      cx.siteFile = site.file
+      cx.siteLine = line
+      cx.useName = name
+      cx.tplName = t.name
+      cx.tplFile = t.file
+      cx.instName = instance
+      // 实参：类型参数走 q.type，常量参数走 q.expr
+      cx.qdir = cx.siteDir
+      for p in paths { Names.put(mut cx.qpaths, p, 1) }
+      let _am = try moduleAliases(mut s, mut ast, site, paths, mut templates, mut cx.qaliases)
+      for i in 0..t.nparams {
+        let p = ast.modParams[t.params + i]
+        let a = as0 + i
+        if p.kind == 0 {
+          let ty = try argToType(mut s, mut ast, a, p.name, site.file, line)
+          let qty = try qType(mut s, mut ast, mut cx, ty)
+          mPut(mut cx.types, p.name, qty)
+        } else {
+          match ast.useArgs[a] {
+            Ast.UseArg.Expr(e) => {
+              let qe = try qExpr(mut s, mut ast, mut cx, e)
+              mPut(mut cx.consts, p.name, qe)
+            }
+            _ => {
+              var msg: [*]u8 = []
+              ta(mut msg, "constant parameter ")
+              ts(mut s, mut msg, p.name)
+              ta(mut msg, " needs a number, not a type")
+              return Diag.fail(site.file, line, msg)
+            }
+          }
+        }
+      }
+      cx.mode = M_INST
+      var ids: [*]i32 = []
+      for i in 0..t.nitems {
+        let id = ast.lists[t.items + i]
+        if isUse(ast.items[id]) { continue }
+        let nid = try rwItem(mut s, mut ast, mut cx, id)
+        vec.push(mut ids, nid)
+      }
+      let ist = addList(mut ast, ids)
+      vec.push(mut ast.expanded, Ast.Expanded{
+          name: instance, file: t.file, dir: Path.dirOf(mut s, t.name),
+          items: ist, nitems: len(ids),
+          aliases: -1, naliases: 0,
+          hasOrigin: true, originTemplate: t.name, originFile: site.file, originLine: line,
+      })
+      return R.R.Ok(len(ast.expanded) - 1)
+    }
+    _ => {
+      return Diag.ok(0)
+    }
+  }
+}
+
+// 限定模式下的类型重写：把参数里的类型按 use 所在模块解析成绝对路径
+fn qType(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, ty: i32) R.R {
+  let saved = cx.mode
+  cx.mode = M_QUAL
+  let r = try rwType(mut s, mut ast, mut cx, ty)
+  cx.mode = saved
+  return R.R.Ok(r)
+}
+
+fn qExpr(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, e: i32) R.R {
+  let saved = cx.mode
+  cx.mode = M_QUAL
+  let r = try rwExpr(mut s, mut ast, mut cx, e)
+  cx.mode = saved
+  return R.R.Ok(r)
+}
+
+// ---- 入口
+
+pub fn expand(mut s: Strs.Strs, mut ast: Ast.Ast, first: i32, n: i32) R.R {
+  // 1. 所有模块名先查路径：每一段必须是标识符
+  for k in first..(first + n) {
+    let m = ast.modules[k]
+    let bad = Path.badSegment(mut s, m.name)
+    if bad != -1 {
+      var msg: [*]u8 = []
+      ta(mut msg, "bad module name ")
+      ts(mut s, mut msg, m.name)
+      ta(mut msg, ": ")
+      jsonStr(mut s, bad, mut msg)
+      ta(
+        mut msg,
+        " is not a name (every directory and file in a module path must be letters, digits and _, and not start with a digit)",
+      )
+      return Diag.fail(m.file, 1, msg)
+    }
+  }
+  // 2. 模板表：重名、重参数、模板里不能有 use
+  var templates = newMap()
+  for k in first..(first + n) {
+    let m = ast.modules[k]
+    if !m.isTemplate { continue }
+    if mHas(mut templates, m.name) {
+      var msg: [*]u8 = []
+      ta(mut msg, "duplicate module ")
+      ts(mut s, mut msg, m.name)
+      return Diag.fail(m.file, 1, msg)
+    }
+    var seen: [*]i32 = []
+    for i in 0..m.nparams {
+      let p = ast.modParams[m.params + i]
+      if setHas(seen, p.name) {
+        var msg: [*]u8 = []
+        ta(mut msg, "duplicate module parameter ")
+        ts(mut s, mut msg, p.name)
+        return Diag.fail(m.file, p.line, msg)
+      }
+      setAdd(mut seen, p.name)
+    }
+    for i in 0..m.nitems {
+      let id = ast.lists[m.items + i]
+      match ast.items[id] {
+        Ast.Item.Use(_, _, uline, _, _, _) => {
+          return Diag.fail(m.file, uline, "a parameterized module cannot contain use")
+        }
+        _ => {}
+      }
+    }
+    mPut(mut templates, m.name, k)
+  }
+  // 3. 所有会成为模块的路径：普通模块，加每个实例（落在 use 所在的目录里）
+  var paths: [*]i32 = []
+  for k in first..(first + n) {
+    let m = ast.modules[k]
+    if m.isTemplate { continue }
+    setAdd(mut paths, m.name)
+    for i in 0..m.nitems {
+      let id = ast.lists[m.items + i]
+      match ast.items[id] {
+        Ast.Item.Use(name, _, _, hasArgs, _, _) => {
+          if hasArgs {
+            setAdd(mut paths, Path.joinPath(mut s, Path.dirOf(mut s, m.name), name))
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  // 4. 模板预检查（顺序 = 模板在输入里的出现顺序）
+  for i in 0..len(templates.keys) {
+    let k = templates.vals[i]
+    let t = ast.modules[k]
+    var names = namesIn(mut s, paths, Path.dirOf(mut s, t.name))
+    let r = try precheck(mut s, mut ast, t, mut names)
+    let _unused = r
+  }
+  // 5. 输出：普通模块，然后它的每个 use 实例
+  var count = 0
+  for k in first..(first + n) {
+    let m = ast.modules[k]
+    if m.isTemplate { continue }
+    var ids: [*]i32 = []
+    for i in 0..m.nitems {
+      let id = ast.lists[m.items + i]
+      if !isUse(ast.items[id]) { vec.push(mut ids, id) }
+    }
+    let ist = addList(mut ast, ids)
+    var am = newMap()
+    let _r = try moduleAliases(mut s, mut ast, m, paths, mut templates, mut am)
+    var astart = -1
+    var an = 0
+    if len(am.keys) > 0 {
+      var pairs: [*]i32 = []
+      for i in 0..len(am.keys) {
+        vec.push(mut pairs, am.keys[i])
+        vec.push(mut pairs, am.vals[i])
+      }
+      astart = addList(mut ast, pairs)
+      an = len(am.keys)
+    }
+    vec.push(mut ast.expanded, Ast.Expanded{
+        name: m.name, file: m.file, dir: -1,
+        items: ist, nitems: len(ids),
+        aliases: astart, naliases: an,
+        hasOrigin: false, originTemplate: -1, originFile: -1, originLine: 0,
+    })
+    count += 1
+    for i in 0..m.nitems {
+      let id = ast.lists[m.items + i]
+      match ast.items[id] {
+        Ast.Item.Use(_, _, _, hasArgs, _, _) => {
+          if hasArgs {
+            let r = try instantiate(mut s, mut ast, m, id, paths, mut templates)
+            let _unused = r
+            count += 1
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  return Diag.ok(count)
+}

@@ -1,0 +1,618 @@
+/*
+ * Validate：Wasm 子集的验证器。
+ *
+ * 操作数栈记录值类型（0 表示“未知”，只出现在不可达代码里），控制栈记录每个块的标号类型、结果类型、
+ * 进入时的栈高度和“后面是否不可达”。验证通过意味着每条指令处的栈高度都是静态已知的，
+ * Wasm→RV32 翻译器正是靠这一点把栈槽分配到寄存器。
+ *
+ *   let errs = Validate.validate(mut m, mut s)     // 空 = 合法；否则每处错误一句，用 "; " 连起来
+ *
+ * 错误的写法与参考实现逐字相同：模块级错误只有一句话；函数里的错误是 `func N instr M: 信息`，
+ * M 是函数体里按先序编号的指令下标（块本身算一条，然后是它的体；end 和 else 不算指令）。
+ * 每个函数只报第一处错误；模块级有错就不再看函数体（和 参考实现 一样）。
+ *
+ * 与参考实现的差别：函数体不是指令树而是字序列（见 wasm/Model.phx），块的开始和结束由 0x02 0x03 0x04 0x05 0x0b 自带，
+ * 所以控制栈随这些标记推进，不递归。
+ * 可观测性：错误带函数下标和指令下标，位置可以对着 `wasm-objdump` 之类的工具核对。
+ */
+use Wasm = wasm/Model
+use Strs = base/Strs
+use Text = std/Text
+use Code = wasm/Code
+
+pub const PAGE: i32 = 65536
+
+const I: i32 = 0x7f
+const F: i32 = 0x7d
+
+// 一个函数的验证状态。控制栈是几个平行的数组；标号类型和结果类型都放在 pool 里，用（起点, 个数）指过去。
+struct V {
+  vals: [*]i32,
+  pool: [*]i32,
+  cLab0: [*]i32,
+  cLabN: [*]i32,
+  cEnd0: [*]i32,
+  cEndN: [*]i32,
+  cHeight: [*]i32,
+  cUnreach: [*]i32,
+  cKind: [*]i32,
+  bad: bool,
+  msg: [*]u8,
+  cur: i32,
+}
+
+// ---------------------------------------------------------------- 文字
+
+// 无符号十进制，例如 -1 → "4294967295"。索引类的立即数是 u32，报错里按无符号写
+fn dec(n: i32) [*]u8 {
+  var out: [*]u8 = []
+  var digits: [*]u8 = []
+  var u = u32(n)
+  if u == 0 { vec.push(mut digits, '0') }
+  while u > 0 {
+    vec.push(mut digits, u8(48 + u % 10))
+    u = u / 10
+  }
+  var i = len(digits)
+  while i > 0 {
+    i -= 1
+    vec.push(mut out, digits[i])
+  }
+  return out
+}
+
+fn tname(t: i32) [*]u8 {
+  if t == F { return vec.copy("f32") }
+  return vec.copy("i32")
+}
+
+// "前缀" + 无符号数 + "后缀"
+fn withNum(head: []u8, n: i32, tail: []u8) [*]u8 {
+  var text = vec.copy(head)
+  let d = dec(n)
+  Text.append(mut text, d)
+  Text.append(mut text, tail)
+  return text
+}
+
+fn fail(mut v: V, why: []u8) {
+  if v.bad { return }
+  v.bad = true
+  v.msg = vec.copy(why)
+}
+
+fn addErr(mut out: [*]u8, msg: []u8) {
+  if len(out) > 0 { Text.append(mut out, "; ") }
+  Text.append(mut out, msg)
+}
+
+// ---------------------------------------------------------------- 操作数栈与控制栈
+
+fn push(mut v: V, t: i32) {
+  vec.push(mut v.vals, t)
+}
+
+// expect = 0 表示不要求类型
+fn pop(mut v: V, expect: i32) i32 {
+  if v.bad { return 0 }
+  let top = len(v.cHeight) - 1
+  if len(v.vals) == v.cHeight[top] {
+    if v.cUnreach[top] != 0 {
+      if expect != 0 { return expect }
+      return 0
+    }
+    var text = vec.copy("type mismatch: expected ")
+    if expect == 0 {
+      Text.append(mut text, "a value")
+    } else {
+      let n = tname(expect)
+      Text.append(mut text, n)
+    }
+    Text.append(mut text, " but the stack is empty")
+    fail(mut v, text)
+    return 0
+  }
+  let x = vec.pop(mut v.vals)
+  if expect != 0 && x != 0 && x != expect {
+    var text = vec.copy("type mismatch: expected ")
+    let a = tname(expect)
+    Text.append(mut text, a)
+    Text.append(mut text, ", got ")
+    let b = tname(x)
+    Text.append(mut text, b)
+    fail(mut v, text)
+  }
+  return x
+}
+
+// 依次弹出 pool[start .. start+n)（从最后一个开始）
+fn pops(mut v: V, start: i32, n: i32) {
+  var j = n
+  while j > 0 && !v.bad {
+    j -= 1
+    let t = v.pool[start + j]
+    let r = pop(mut v, t)
+  }
+}
+
+fn pushAll(mut v: V, start: i32, n: i32) {
+  for j in 0..n {
+    let t = v.pool[start + j]
+    push(mut v, t)
+  }
+}
+
+fn pushCtrl(mut v: V, lab0: i32, labN: i32, end0: i32, endN: i32, kind: i32) {
+  vec.push(mut v.cLab0, lab0)
+  vec.push(mut v.cLabN, labN)
+  vec.push(mut v.cEnd0, end0)
+  vec.push(mut v.cEndN, endN)
+  vec.push(mut v.cHeight, len(v.vals))
+  vec.push(mut v.cUnreach, 0)
+  vec.push(mut v.cKind, kind)
+}
+
+// 弹出栈顶的块：先弹它的结果类型，剩下的栈高必须等于进入时的高度
+fn popCtrl(mut v: V) {
+  if v.bad { return }
+  let top = len(v.cHeight) - 1
+  pops(mut v, v.cEnd0[top], v.cEndN[top])
+  if v.bad { return }
+  if len(v.vals) != v.cHeight[top] {
+    fail(mut v, "type mismatch: values remaining on the stack at end of block")
+    return
+  }
+  let a = vec.pop(mut v.cLab0)
+  let b = vec.pop(mut v.cLabN)
+  let c = vec.pop(mut v.cEnd0)
+  let d = vec.pop(mut v.cEndN)
+  let e = vec.pop(mut v.cHeight)
+  let f = vec.pop(mut v.cUnreach)
+  let g = vec.pop(mut v.cKind)
+}
+
+fn unreachable(mut v: V) {
+  let top = len(v.cHeight) - 1
+  while len(v.vals) > v.cHeight[top] {
+    let x = vec.pop(mut v.vals)
+  }
+  v.cUnreach[top] = 1
+}
+
+// 深度 depth 的标号对应哪个控制栈项；越界报错返回 -1
+fn labelAt(mut v: V, depth: i32) i32 {
+  if u32(depth) >= u32(len(v.cHeight)) {
+    let t = withNum("unknown label ", depth, "")
+    fail(mut v, t)
+    return -1
+  }
+  return len(v.cHeight) - 1 - depth
+}
+
+// ---------------------------------------------------------------- 数值指令的类型
+
+// 0 = 不是数值指令；1 [i32]→i32；2 [i32,i32]→i32；3 [f32]→f32；4 [f32,f32]→f32；5 [f32]→i32；6 [i32]→f32；7 [f32,f32]→i32
+fn sigKind(op: i32) i32 {
+  if op == 0x45 { return 1 }
+  if op >= 0x46 && op <= 0x4f { return 2 }
+  if op >= 0x5b && op <= 0x60 { return 7 }
+  if op >= 0x67 && op <= 0x69 { return 1 }
+  if op >= 0x6a && op <= 0x78 { return 2 }
+  if op >= 0x8b && op <= 0x91 { return 3 }
+  if op >= 0x92 && op <= 0x98 { return 4 }
+  if op == 0xa8 || op == 0xa9 || op == 0xbc || op == 0xfc { return 5 }
+  if op == 0xb2 || op == 0xb3 || op == 0xbe { return 6 }
+  if op == 0xc0 || op == 0xc1 { return 1 }
+  return 0
+}
+
+fn applySig(mut v: V, kind: i32) {
+  if kind == 1 || kind == 6 {
+    let a = pop(mut v, I)
+  } else if kind == 3 || kind == 5 {
+    let a = pop(mut v, F)
+  } else if kind == 2 {
+    let a = pop(mut v, I)
+    let b = pop(mut v, I)
+  } else {
+    let a = pop(mut v, F)
+    let b = pop(mut v, F)
+  }
+  if kind == 1 || kind == 2 || kind == 5 || kind == 7 {
+    push(mut v, I)
+  } else {
+    push(mut v, F)
+  }
+}
+
+// 访存指令一次读写的字节数 → 自然对齐的指数
+fn naturalAlign(op: i32) i32 {
+  if op == 0x2c || op == 0x2d || op == 0x3a { return 0 }
+  if op == 0x2e || op == 0x2f || op == 0x3b { return 1 }
+  return 2
+}
+
+// ---------------------------------------------------------------- 一条指令
+
+// 下标 index 的函数（含导入）的类型号；没有这个函数返回 -1
+fn typeOfFunc(mut m: Wasm.Module, index: i32) i32 {
+  let nImp = len(m.imports)
+  var t = -1
+  if u32(index) < u32(nImp) {
+    t = m.imports[index].ty
+  } else if u32(index - nImp) < u32(len(m.funcs)) {
+    t = m.funcs[index - nImp].ty
+  }
+  if t < 0 || u32(t) >= u32(len(m.types)) { return -1 }
+  return t
+}
+
+// 弹出类型 t 的参数，再压入它的结果
+fn applyType(mut m: Wasm.Module, mut v: V, t: i32) {
+  var j = len(m.types[t].params)
+  while j > 0 && !v.bad {
+    j -= 1
+    let r = pop(mut v, m.types[t].params[j])
+  }
+  for k in 0..len(m.types[t].results) { push(mut v, m.types[t].results[k]) }
+}
+
+fn rd(code: []i32, mut pos: i32) i32 {
+  let x = code[pos]
+  pos += 1
+  return x
+}
+
+// 控制指令（unreachable 到 call_indirect）；不认识的操作码返回假
+fn ctlInstr(mut m: Wasm.Module, mut v: V, code: []i32, mut pos: i32, op: i32) bool {
+  if op == 0x00 {
+    unreachable(mut v)
+  } else if op == 0x01 {
+  } else if op == 0x02 || op == 0x03 {
+    let bt = rd(code, mut pos)
+    let e0 = len(v.pool)
+    var n = 0
+    if bt != 0x40 {
+      vec.push(mut v.pool, bt)
+      n = 1
+    }
+    if op == 0x03 {
+      pushCtrl(mut v, e0, 0, e0, n, 0)
+    } else {
+      pushCtrl(mut v, e0, n, e0, n, 0)
+    }
+  } else if op == 0x04 {
+    let bt = rd(code, mut pos)
+    let c = pop(mut v, I)
+    let e0 = len(v.pool)
+    var n = 0
+    if bt != 0x40 {
+      vec.push(mut v.pool, bt)
+      n = 1
+    }
+    pushCtrl(mut v, e0, n, e0, n, 1)
+  } else if op == 0x0c {
+    let depth = rd(code, mut pos)
+    let ci = labelAt(mut v, depth)
+    if ci >= 0 {
+      pops(mut v, v.cLab0[ci], v.cLabN[ci])
+      unreachable(mut v)
+    }
+  } else if op == 0x0d {
+    let depth = rd(code, mut pos)
+    let c = pop(mut v, I)
+    let ci = labelAt(mut v, depth)
+    if ci >= 0 {
+      let l0 = v.cLab0[ci]
+      let ln = v.cLabN[ci]
+      pops(mut v, l0, ln)
+      pushAll(mut v, l0, ln)
+    }
+  } else if op == 0x0e {
+    let n = rd(code, mut pos)
+    let c = pop(mut v, I)
+    let dflt = code[pos + n]
+    let di = labelAt(mut v, dflt)
+    if di >= 0 {
+      let dn = v.cLabN[di]
+      var k = 0
+      while u32(k) < u32(n) && !v.bad {
+        let d = code[pos + k]
+        let li = labelAt(mut v, d)
+        if li >= 0 {
+          if v.cLabN[li] != dn {
+            fail(mut v, "type mismatch: br_table labels have different arity")
+          } else {
+            // 逐个标号检查栈顶的值，再放回去（规范 2.0 的写法）
+            let saved = vec.copy(v.vals)
+            pops(mut v, v.cLab0[li], v.cLabN[li])
+            while len(v.vals) > 0 {
+              let x = vec.pop(mut v.vals)
+            }
+            for q in saved { vec.push(mut v.vals, q) }
+          }
+        }
+        k += 1
+      }
+      if !v.bad {
+        pops(mut v, v.cLab0[di], v.cLabN[di])
+        unreachable(mut v)
+      }
+    }
+    pos = pos + n + 1
+  } else if op == 0x0f {
+    pops(mut v, v.cLab0[0], v.cLabN[0])
+    unreachable(mut v)
+  } else if op == 0x10 {
+    let f = rd(code, mut pos)
+    let t = typeOfFunc(mut m, f)
+    if t < 0 {
+      let text = withNum("unknown function ", f, "")
+      fail(mut v, text)
+    } else {
+      applyType(mut m, mut v, t)
+    }
+  } else if op == 0x11 {
+    let ti = rd(code, mut pos)
+    if !m.hasTable {
+      fail(mut v, "unknown table 0")
+    } else if u32(ti) >= u32(len(m.types)) {
+      let text = withNum("unknown type ", ti, "")
+      fail(mut v, text)
+    } else {
+      let c = pop(mut v, I)
+      applyType(mut m, mut v, ti)
+    }
+  } else {
+    return false
+  }
+  return true
+}
+
+// 栈和变量指令（drop、select、局部和全局变量）
+fn varInstr(mut m: Wasm.Module, mut v: V, locals: []i32, code: []i32, mut pos: i32, op: i32) bool {
+  if op == 0x1a {
+    let x = pop(mut v, 0)
+  } else if op == 0x1b {
+    let c = pop(mut v, I)
+    let a = pop(mut v, 0)
+    let b = pop(mut v, a)
+    if a == 0 {
+      push(mut v, b)
+    } else {
+      push(mut v, a)
+    }
+  } else if op >= 0x20 && op <= 0x22 {
+    let idx = rd(code, mut pos)
+    if u32(idx) >= u32(len(locals)) {
+      let text = withNum("unknown local ", idx, "")
+      fail(mut v, text)
+    } else {
+      let t = locals[idx]
+      if op == 0x20 {
+        push(mut v, t)
+      } else {
+        let x = pop(mut v, t)
+        if op == 0x22 { push(mut v, t) }
+      }
+    }
+  } else if op == 0x23 || op == 0x24 {
+    let idx = rd(code, mut pos)
+    if u32(idx) >= u32(len(m.globals)) {
+      let text = withNum("unknown global ", idx, "")
+      fail(mut v, text)
+    } else {
+      let t = m.globals[idx].ty
+      if op == 0x23 {
+        push(mut v, t)
+      } else if !m.globals[idx].isMut {
+        fail(mut v, "global is immutable")
+      } else {
+        let x = pop(mut v, t)
+      }
+    }
+  } else {
+    return false
+  }
+  return true
+}
+
+// 内存和常量指令（memory.size/grow、i32/f32.const、加载和存储）
+fn dataInstr(mut m: Wasm.Module, mut v: V, code: []i32, mut pos: i32, op: i32) bool {
+  if op == 0x3f || op == 0x40 {
+    if !m.hasMem {
+      fail(mut v, "unknown memory 0")
+    } else {
+      if op == 0x40 { let x = pop(mut v, I) }
+      push(mut v, I)
+    }
+  } else if op == 0x41 {
+    pos += 1
+    push(mut v, I)
+  } else if op == 0x43 {
+    pos += 1
+    push(mut v, F)
+  } else if Code.isKnownMem(op) {
+    let align = rd(code, mut pos)
+    let offset = rd(code, mut pos)
+    if !m.hasMem {
+      fail(mut v, "unknown memory 0")
+    } else if u32(align) > u32(naturalAlign(op)) {
+      fail(mut v, "alignment must not be larger than natural")
+    } else {
+      var ty = I
+      if op == 0x2a || op == 0x38 { ty = F }
+      if op >= 0x36 {
+        let x = pop(mut v, ty)
+        let a = pop(mut v, I)
+      } else {
+        let a = pop(mut v, I)
+        push(mut v, ty)
+      }
+    }
+  } else {
+    return false
+  }
+  return true
+}
+
+fn instr(mut m: Wasm.Module, mut v: V, locals: []i32, code: []i32, mut pos: i32, op: i32) {
+  if ctlInstr(mut m, mut v, code, mut pos, op) { return }
+  if varInstr(mut m, mut v, locals, code, mut pos, op) { return }
+  if dataInstr(mut m, mut v, code, mut pos, op) { return }
+  let kind = sigKind(op)
+  if kind == 0 {
+    fail(mut v, "unsupported opcode")
+  } else {
+    if op == 0xfc { pos += 1 }
+    applySig(mut v, kind)
+  }
+}
+
+// 一个函数体（字序列）：按标记推进控制栈
+fn body(mut m: Wasm.Module, mut v: V, locals: []i32, code: []i32) {
+  var pos = 0
+  var counter = 0
+  while pos < len(code) && !v.bad {
+    let op = code[pos]
+    pos += 1
+    if op == 0x0b || op == 0x05 {
+      let top = len(v.cHeight) - 1
+      if top < 1 {
+        fail(mut v, "unbalanced end")
+        return
+      }
+      let kind = v.cKind[top]
+      let e0 = v.cEnd0[top]
+      let en = v.cEndN[top]
+      popCtrl(mut v)
+      if op == 0x05 {
+        // 进入 else：同一个标号类型再开一个块
+        pushCtrl(mut v, e0, en, e0, en, 2)
+      } else {
+        if kind == 1 && !v.bad {
+          // 没有写 else 的 if：空的 else 分支也要满足块的结果类型
+          pushCtrl(mut v, e0, en, e0, en, 2)
+          popCtrl(mut v)
+        }
+        if !v.bad { pushAll(mut v, e0, en) }
+      }
+    } else {
+      v.cur = counter
+      counter += 1
+      instr(mut m, mut v, locals, code, mut pos, op)
+    }
+  }
+}
+
+fn runFunc(mut m: Wasm.Module, index: i32) [*]u8 {
+  let fi = index - len(m.imports)
+  let code = vec.copy(m.funcs[fi].body)
+  let ty = m.funcs[fi].ty
+  var locals: [*]i32 = []
+  for p in m.types[ty].params { vec.push(mut locals, p) }
+  for l in m.funcs[fi].locals { vec.push(mut locals, l) }
+  var v = V{
+    vals: [], pool: [], cLab0: [], cLabN: [], cEnd0: [], cEndN: [], cHeight: [], cUnreach: [], cKind: [],
+    bad: false, msg: [], cur: 0,
+  }
+  let r0 = len(v.pool)
+  for r in m.types[ty].results { vec.push(mut v.pool, r) }
+  let rn = len(m.types[ty].results)
+  pushCtrl(mut v, r0, rn, r0, rn, 0)
+  body(mut m, mut v, locals, code)
+  if !v.bad { popCtrl(mut v) }
+  if !v.bad { return [] }
+  var text = vec.copy("func ")
+  let a = dec(index)
+  Text.append(mut text, a)
+  Text.append(mut text, " instr ")
+  let b = dec(v.cur)
+  Text.append(mut text, b)
+  Text.append(mut text, ": ")
+  Text.append(mut text, v.msg)
+  return text
+}
+
+// ---------------------------------------------------------------- 模块
+
+// 验证整个模块；返回全部错误（空 = 合法）。每个函数只报第一处错误。
+pub fn validate(mut m: Wasm.Module, mut s: Strs.Strs) [*]u8 {
+  var out: [*]u8 = []
+  let nImp = len(m.imports)
+  let nFuncs = nImp + len(m.funcs)
+  let nTypes = len(m.types)
+  for i in 0..len(m.imports) {
+    if u32(m.imports[i].ty) >= u32(nTypes) {
+      var t = withNum("import ", i, ": unknown type ")
+      let n = dec(m.imports[i].ty)
+      Text.append(mut t, n)
+      addErr(mut out, t)
+    }
+  }
+  for i in 0..len(m.funcs) {
+    if u32(m.funcs[i].ty) >= u32(nTypes) {
+      var t = withNum("function ", i + nImp, ": unknown type ")
+      let n = dec(m.funcs[i].ty)
+      Text.append(mut t, n)
+      addErr(mut out, t)
+    }
+  }
+  if m.hasTable {
+    for i in 0..len(m.table) {
+      let f = m.table[i]
+      if f != -1 && u32(f) >= u32(nFuncs) {
+        var t = withNum("table element ", i, ": unknown function ")
+        let n = dec(f)
+        Text.append(mut t, n)
+        addErr(mut out, t)
+      }
+    }
+  }
+  if m.hasMem {
+    if u32(m.memMin) > u32(PAGE) { addErr(mut out, "memory size must be at most 65536 pages (4GiB)") }
+    if m.hasMax && u32(m.memMax) > u32(PAGE) { addErr(mut out, "memory size must be at most 65536 pages (4GiB)") }
+    if m.hasMax && u32(m.memMax) < u32(m.memMin) { addErr(mut out, "size minimum must not be greater than maximum") }
+  }
+  for i in 0..len(m.exports) {
+    let nm = m.exports[i].name
+    var dup = false
+    for j in 0..i {
+      if m.exports[j].name == nm { dup = true }
+    }
+    if dup {
+      var t = vec.copy("duplicate export name \"")
+      Strs.append(mut s, nm, mut t)
+      Text.append(mut t, "\"")
+      addErr(mut out, t)
+    }
+    let kind = m.exports[i].kind
+    let idx = m.exports[i].index
+    var why: [*]u8 = []
+    if kind == 0 && u32(idx) >= u32(nFuncs) { why = vec.copy("unknown function") }
+    if kind == 3 && u32(idx) >= u32(len(m.globals)) { why = vec.copy("unknown global") }
+    if kind == 2 && (!m.hasMem || idx != 0) { why = vec.copy("unknown memory") }
+    if len(why) > 0 {
+      var t = vec.copy("export \"")
+      Strs.append(mut s, nm, mut t)
+      Text.append(mut t, "\": ")
+      Text.append(mut t, why)
+      addErr(mut out, t)
+    }
+  }
+  if m.hasStart {
+    let t = typeOfFunc(mut m, m.start)
+    if t < 0 {
+      addErr(mut out, "unknown start function")
+    } else if len(m.types[t].params) > 0 || len(m.types[t].results) > 0 {
+      addErr(mut out, "start function must have type [] -> []")
+    }
+  }
+  if len(m.data) > 0 && !m.hasMem { addErr(mut out, "data segment without a memory") }
+  if len(out) > 0 { return out }
+  for i in 0..len(m.funcs) {
+    let e = runFunc(mut m, i + nImp)
+    if len(e) > 0 { addErr(mut out, e) }
+  }
+  return out
+}

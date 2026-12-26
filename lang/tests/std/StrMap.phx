@@ -1,0 +1,112 @@
+/*
+ * StrMap：以字节串为键的哈希表（，M6）。
+ *
+ *   use Counts = StrMap(i32)
+ *   var m = Counts.new(0, 0)              // 缺省值（找不到时返回它）和哈希种子
+ *   Counts.put(mut m, "alice", 3)         // 键被复制一份，表拥有它
+ *   let f = Counts.get(mut m, "alice")    // Found{ok, value}
+ *   Counts.remove(mut m, "alice")
+ *
+ * 线性探测，容量是 2 的幂，装填（含墓碑）超过一半就扩容并重新放置。哈希是带种子的 FNV-1a（32 位）：
+ * 种子缺省写 0，结果完全确定；处理不可信输入时用随机种子（宿主的随机数）。FNV 不是抗哈希洪泛的哈希，
+ * 对恶意输入只能靠随机种子减轻，不能消除。
+ *
+ * 值类型 V 必须是可复制的类型（整数、结构体……），因为 get 返回它的副本；拥有 [*]T 的 V 在实例化时会被检查器拒绝。
+ * 拥有 [*]T 的参数必须是 mut，所以读操作也要写 mut m。
+ */
+module StrMap(V: type)
+
+pub struct Slot { state: i32, hash: u32, key: [*]u8, val: V }
+pub struct Map { slots: [*]Slot, count: i32, used: i32, seed: u32, zero: V }
+pub struct Found { ok: bool, value: V }
+
+fn empty(zero: V) Slot { return Slot{state: 0, hash: 0, key: [], val: zero} }
+
+pub pure fn hash(key: []u8, seed: u32) u32 {
+  var h: u32 = 0x811c9dc5 ^ seed
+  for c in key { h = (h ^ u32(c)) * 16777619 }
+  return h
+}
+
+pub fn new(zero: V, seed: u32) Map {
+  var slots: [*]Slot = []
+  for i in 0..8 { vec.push(mut slots, empty(zero)) }
+  return Map{slots: move slots, count: 0, used: 0, seed: seed, zero: zero}
+}
+
+// key 所在的槽；没有返回 -1
+fn findSlot(mut m: Map, key: []u8, h: u32) i32 {
+  let mask = u32(len(m.slots)) - 1
+  var i = h & mask
+  var n = 0
+  while n < len(m.slots) {
+    let st = m.slots[i32(i)].state
+    if st == 0 { return -1 }
+    if st == 1 && m.slots[i32(i)].hash == h && Text.eq(m.slots[i32(i)].key, key) { return i32(i) }
+    i = (i + 1) & mask
+    n += 1
+  }
+  return -1
+}
+
+// 扩容（或只是清掉墓碑）：把旧槽一个个弹出来，放进新的槽数组里
+fn grow(mut m: Map) {
+  var cap = len(m.slots)
+  if (m.count + 1) * 2 > cap { cap = cap * 2 }
+  var fresh: [*]Slot = []
+  for i in 0..cap { vec.push(mut fresh, empty(m.zero)) }
+  let mask = u32(cap) - 1
+  while len(m.slots) > 0 {
+    var s = vec.pop(mut m.slots)
+    if s.state == 1 {
+      var i = s.hash & mask
+      while fresh[i32(i)].state != 0 { i = (i + 1) & mask }
+      fresh[i32(i)] = move s
+    }
+  }
+  m.slots = move fresh
+  m.used = m.count
+}
+
+pub fn put(mut m: Map, key: []u8, val: V) {
+  if (m.used + 1) * 2 > len(m.slots) { grow(mut m) }
+  let h = hash(key, m.seed)
+  let at = findSlot(mut m, key, h)
+  if at >= 0 {
+    m.slots[at].val = val
+    return
+  }
+  let mask = u32(len(m.slots)) - 1
+  var i = h & mask
+  while m.slots[i32(i)].state == 1 { i = (i + 1) & mask }
+  if m.slots[i32(i)].state == 0 { m.used += 1 }
+  m.count += 1
+  m.slots[i32(i)] = Slot{state: 1, hash: h, key: vec.copy(key), val: val}
+}
+
+pub fn get(mut m: Map, key: []u8) Found {
+  let at = findSlot(mut m, key, hash(key, m.seed))
+  if at < 0 { return Found{ok: false, value: m.zero} }
+  return Found{ok: true, value: m.slots[at].val}
+}
+
+pub fn has(mut m: Map, key: []u8) bool {
+  return findSlot(mut m, key, hash(key, m.seed)) >= 0
+}
+
+// 删掉 key；原来有返回 true。槽变成墓碑，键的缓冲区立刻释放。
+pub fn remove(mut m: Map, key: []u8) bool {
+  let at = findSlot(mut m, key, hash(key, m.seed))
+  if at < 0 { return false }
+  m.slots[at] = Slot{state: 2, hash: 0, key: [], val: m.zero}
+  m.count -= 1
+  return true
+}
+
+pub fn size(mut m: Map) i32 { return m.count }
+
+// 遍历：槽的个数，第 i 个槽是不是有值，以及它的键（一份拥有的副本）和值
+pub fn slotCount(mut m: Map) i32 { return len(m.slots) }
+pub fn isLive(mut m: Map, i: i32) bool { return m.slots[i].state == 1 }
+pub fn keyAt(mut m: Map, i: i32) [*]u8 { return vec.copy(m.slots[i].key) }
+pub fn valueAt(mut m: Map, i: i32) V { return m.slots[i].val }

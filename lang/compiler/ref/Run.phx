@@ -1,0 +1,217 @@
+/*
+ * Run：参考解释器的入口（对应 PhyxInterp.run、runPhyx 的 'phyx' 分支）。
+ *
+ *   let f = Run.find(mut st.tir, mut st.strs, "Main.main")        // 导出函数的下标；没有返回 -1（"main" 是 "Main.main" 的别名）
+ *   var o = Run.run(mut st, f, args, 2000000000, 0)                   // st 是检查完的 State（Decls.check 之后）
+ *
+ * 结果 Outcome：trap 是陷阱种类（0 = 没有，名字见 wasm/Trap.name；超过 100 的见 Vm），trapAt 是位置加原因，
+ * 写法与参考实现相同：`Main.g line 2 (called from Main.f line 6) (assert x > 0: msg)`。
+ * data 是数据区 [0, dataEnd) 的字节，按 ir/Layout 的布局排（模块变量的初值加运行后的内容，再加字符串区），
+ * 所以能和 Wasm 版的线性内存逐字节比较。steps 是执行的语句数（含每次循环迭代）。
+ */
+use Vm = ref/Vm
+use Eval = ref/Eval
+use Tir = ir/Tir
+use T = ir/Tys
+use L = ir/Layout
+use Trap = wasm/Trap
+use State = sema/State
+use Strs = base/Strs
+use Place = observe/Place
+use Text = std/Text
+
+pub struct Outcome {
+  trap: i32,
+  trapAt: [*]u8,
+  value: i32,
+  hasValue: bool,
+  steps: i32,
+  data: [*]u8,
+}
+
+pub fn find(mut p: Tir.Tir, mut s: Strs.Strs, name: []u8) i32 {
+  var want = vec.copy(name)
+  if Text.eq(name, "main") { want = vec.copy("Main.main") }
+  for i in 0..len(p.fns) {
+    if p.fns[i].exported && !p.fns[i].isExtern && Strs.eq(mut s, p.fns[i].name, want) { return i }
+  }
+  return -1
+}
+
+pub fn trapName(k: i32) [*]u8 {
+  if k == Vm.TRAP_MISSING { return vec.copy("missing host function") }
+  if k == Vm.TRAP_STEPS { return vec.copy("step limit") }
+  if k == Vm.TRAP_FAULT { return vec.copy("interpreter fault") }
+  if k == Vm.TRAP_NO_ENTRY { return vec.copy("no entry function") }
+  return Trap.name(k)
+}
+
+// ---------------------------------------------------------------- 模块变量的初值
+
+fn put(mut v: Vm.Vm, mut t: T.Tys, mut p: Tir.Tir, ty: i32, cv: i32, dst: i32) {
+  if L.scalarLike(mut t, ty) {
+    match p.cvals[cv] {
+      Tir.CVal.Num(b) => Vm.wr(mut v, dst, b)
+      _ => {}
+    }
+    return
+  }
+  match p.cvals[cv] {
+    Tir.CVal.Num(b) => {}
+    Tir.CVal.List(start, n) => {
+      let k = T.kind(mut t, ty)
+      if k == T.K_ARRAY {
+        let e = T.elem(mut t, ty)
+        let w = Vm.sz(mut v, mut t, e)
+        for i in 0..n { put(mut v, mut t, mut p, e, start + i, dst + i * w) }
+      } else if k == T.K_STRUCT {
+        for i in 0..T.fieldCount(mut t, ty) {
+          let f = T.fieldTy(mut t, ty, i)
+          put(mut v, mut t, mut p, f, start + i, dst + Vm.fieldW(mut v, mut t, ty, i))
+        }
+      } else if k == T.K_ENUM {
+        var tag = 0
+        match p.cvals[start] {
+          Tir.CVal.Num(b) => tag = b
+          _ => {}
+        }
+        Vm.wr(mut v, dst, tag)
+        for i in 0..T.variantFieldCount(mut t, ty, tag) {
+          let f = T.variantFieldTy(mut t, ty, tag, i)
+          put(mut v, mut t, mut p, f, start + 1 + i, dst + Vm.payloadW(mut v, mut t, ty, tag, i))
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 数据区的字节
+
+fn store32(mut mem: [*]u8, at: i32, x: i32) {
+  mem[at] = u8(x & 255)
+  mem[at + 1] = u8((x >> 8) & 255)
+  mem[at + 2] = u8((x >> 16) & 255)
+  mem[at + 3] = u8((x >> 24) & 255)
+}
+
+fn emit(mut v: Vm.Vm, mut t: T.Tys, ty: i32, src: i32, mut mem: [*]u8, at: i32) {
+  if L.scalarLike(mut t, ty) {
+    store32(mut mem, at, Vm.rd(mut v, src))
+    return
+  }
+  let k = T.kind(mut t, ty)
+  if k == T.K_ARRAY {
+    let e = T.elem(mut t, ty)
+    let w = Vm.sz(mut v, mut t, e)
+    let stride = L.strideOf(mut t, e)
+    for i in 0..T.arrayLen(mut t, ty) {
+      if T.isNarrow(mut t, e) {
+        L.storeNarrow(mut mem, at + i * stride, e, Vm.rd(mut v, src + i * w))
+      } else {
+        emit(mut v, mut t, e, src + i * w, mut mem, at + i * stride)
+      }
+    }
+  } else if k == T.K_STRUCT {
+    var off = 0
+    for i in 0..T.fieldCount(mut t, ty) {
+      let f = T.fieldTy(mut t, ty, i)
+      emit(mut v, mut t, f, src + Vm.fieldW(mut v, mut t, ty, i), mut mem, at + off)
+      off += L.sizeOf(mut t, f)
+    }
+  } else if k == T.K_ENUM {
+    let tag = Vm.rd(mut v, src)
+    store32(mut mem, at, tag)
+    var off = 4
+    for i in 0..T.variantFieldCount(mut t, ty, tag) {
+      let f = T.variantFieldTy(mut t, ty, tag, i)
+      emit(mut v, mut t, f, src + Vm.payloadW(mut v, mut t, ty, tag, i), mut mem, at + off)
+      off += L.sizeOf(mut t, f)
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 陷阱的位置
+
+fn frameText(mut p: Tir.Tir, mut s: Strs.Strs, f: i32, line: i32) [*]u8 {
+  var t = Strs.copy(mut s, p.fns[f].name)
+  Text.append(mut t, " line ")
+  if line == 0 {
+    Text.append(mut t, "?")
+  } else {
+    let n = Text.fromInt(line)
+    Text.append(mut t, n)
+  }
+  return t
+}
+
+fn placeText(mut v: Vm.Vm, mut p: Tir.Tir, mut s: Strs.Strs) [*]u8 {
+  var frames: [*][*]u8 = []
+  var q = 0
+  while q < len(v.tf) {
+    vec.push(mut frames, frameText(mut p, mut s, v.tf[q], v.tf[q + 1]))
+    q += 2
+  }
+  var at = Place.format(mut frames)
+  if len(v.dpre) > 0 || v.dsym >= 0 {
+    var d = vec.copy(v.dpre)
+    if v.dsym >= 0 {
+      let name = Strs.copy(mut s, v.dsym)
+      Text.append(mut d, name)
+    }
+    if len(at) > 0 { vec.push(mut at, ' ') }
+    vec.push(mut at, '(')
+    Text.append(mut at, d)
+    vec.push(mut at, ')')
+  }
+  return at
+}
+
+// ---------------------------------------------------------------- 运行
+
+pub fn run(mut st: State.State, f: i32, args: []i32, maxSteps: i32, maxDepth: i32) Outcome {
+  var v = Vm.new()
+  v.maxSteps = maxSteps
+  if maxDepth > 0 { v.maxDepth = maxDepth }
+  // 与 Wasm 后端同一个量级的上限：一个 [*]T 的缓冲区不能超过堆的一半
+  let heap = u32(st.tir.maxPages) * 65536 - u32(st.tir.stackTop) - u32(Tir.HEAP_LISTS)
+  v.maxVec = i32(heap / 2)
+  for i in 0..len(st.tir.strings) { vec.push(mut v.h, i32(st.tir.strings[i])) }
+  v.sp = 1
+  for i in 0..len(st.tir.fns) {
+    vec.push(mut v.frameLen, -1)
+    vec.push(mut v.slotStart, 0)
+  }
+  for i in 0..len(st.tir.globals) {
+    let g = st.tir.globals[i]
+    let a = Vm.bump(mut v, Vm.sz(mut v, mut st.tys, g.ty))
+    vec.push(mut v.gaddr, a)
+    put(mut v, mut st.tys, mut st.tir, g.ty, g.init, a)
+  }
+  Eval.layout(mut v, mut st.tir, mut st.tys, f)
+  let fd = st.tir.fns[f]
+  let frame = Vm.bump(mut v, v.frameLen[f])
+  for i in 0..fd.nparams {
+    let prm = st.tir.params[fd.params + i]
+    Vm.wr(mut v, frame + v.slotOff[v.slotStart[f] + prm.slot], args[i])
+  }
+  let dst = Vm.bump(mut v, 1)
+  Eval.invoke(mut v, mut st.tir, mut st.tys, f, frame, dst)
+  var o = Outcome{trap: v.trap, trapAt: [], value: 0, hasValue: false, steps: v.steps, data: []}
+  if v.trap != 0 {
+    o.trapAt = placeText(mut v, mut st.tir, mut st.strs)
+    return o
+  }
+  if fd.ret != T.UNIT {
+    o.hasValue = true
+    o.value = Vm.rd(mut v, dst)
+  }
+  var mem: [*]u8 = []
+  for i in 0..st.tir.dataEnd { vec.push(mut mem, 0) }
+  for i in 0..len(st.tir.strings) { mem[st.tir.strBase + i] = st.tir.strings[i] }
+  for i in 0..len(st.tir.globals) {
+    let g = st.tir.globals[i]
+    emit(mut v, mut st.tys, g.ty, v.gaddr[i], mut mem, g.addr)
+  }
+  o.data = move mem
+  return o
+}

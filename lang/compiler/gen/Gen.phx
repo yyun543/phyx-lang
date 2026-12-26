@@ -1,0 +1,2347 @@
+/*
+ * Gen：Phyx 的 Tir → Wasm 模块。
+ *
+ * 线性内存：
+ *   [0, 8)              不用（地址 0 不是任何值的地址）
+ *   [8, strBase)        模块变量和聚合常量（data 段给初值）
+ *   [strBase, dataEnd)  字符串字面量
+ *   [dataEnd, stackTop) 栈，从 stackTop 往下长，大小固定；栈指针是 Wasm 全局变量 0
+ *   [stackTop, ...)     堆（用了 [*]T 才有），向上长，不够时 memory.grow（见 gen/Heap.phx）
+ *
+ * 一个函数的帧里放：聚合类型的局部变量、被 mut 传出去的标量局部变量、临时值。
+ * 进入函数时 sp -= 帧大小（低于 dataEnd 就 unreachable：栈溢出），返回前加回去。
+ * 栈只和数据区下沿比较：堆在栈之上，两者不会相撞。
+ *
+ * 参数：标量传值；聚合值（不论 mut 与否）和 mut 标量传地址；切片和 str 传 (地址, 长度) 两个 i32；
+ * 返回聚合值的函数多一个隐藏的第一个参数：结果写到哪里。
+ *
+ * 翻译是逐函数、逐分支对照 参考实现 来的，包括类型表的登记顺序、局部变量的分配顺序和错误信息；
+ * 唯一的差别是不保存行号（二进制里没有它）。
+ */
+use T = ir/Tys
+use Tir = ir/Tir
+use L = ir/Layout
+use O = ir/Ops
+use W = wasm/Model
+use S = base/Strs
+use Diag = base/Diag
+use R = base/R
+use Text = std/Text
+use Heap = gen/Heap
+use E = wasm/Encode
+use Code = wasm/Code
+
+const SP: i32 = 0
+const HEAP_LISTS: i32 = 128
+const DATA_BASE: i32 = 8
+const ZERO_RUN: i32 = 64
+
+// Loc 的种类
+const LOC_REG: i32 = 0
+const LOC_VIEW: i32 = 1
+const LOC_FRAME: i32 = 2
+const LOC_PTR: i32 = 3
+// 块标签的种类（与参考实现的 labels 一致）
+const LAB_EXIT: i32 = 0
+const LAB_BREAK: i32 = 1
+const LAB_CONT: i32 = 2
+const LAB_OTHER: i32 = 3
+// 访存种类：i32 f32 是 4 字节；窄整数按自己的宽度
+const MK_I32: i32 = 0
+const MK_F32: i32 = 1
+const MK_U8: i32 = 2
+const MK_I8: i32 = 3
+const MK_U16: i32 = 4
+const MK_I16: i32 = 5
+
+/// 后端的全局状态：函数下标、$copy 和堆函数的位置、函数表。
+pub struct G {
+  index: [*]i32,
+  copyFn: i32,
+  allocFn: i32,
+  freeFn: i32,
+  reserveFn: i32,
+  vcopyFn: i32,
+  table: [*]i32,
+  /// 非空的错误信息表示生成失败（对应 参考实现 里 throw 的那几处）。
+  errText: [*]u8,
+  /// -g：在指令流里写行号标记字（E.LINE_MARK | 行号），Encode 据此写 phyx.lines 段。关着时输出与参考实现逐字节相同。
+  lines: bool,
+}
+
+/// 一个函数生成过程中的状态。
+pub struct F {
+  id: i32,
+  /// Wasm 局部变量的值类型（参数之后的部分）。
+  locals: [*]i32,
+  /// 每个 Phyx 槽位的 Loc：种类、首个下标/帧偏移、view 的第二个下标。
+  locK: [*]i32,
+  locA: [*]i32,
+  locB: [*]i32,
+  nparams: i32,
+  frame: i32,
+  fp: i32,
+  retLocal: i32,
+  destParam: i32,
+  /// 正在生成的语句的行号（0 = 没有）；只在 -g 下用
+  line: i32,
+  labels: [*]i32,
+  /// 被 mut 传出去的标量局部变量（槽位号）。
+  slots: [*]i32,
+  /// 拥有 [*]T 的局部变量：交替存 (帧偏移, 类型号)。
+  frames: [*]i32,
+  // 从 G 抄进来的函数下标，省得每个辅助函数都多传一个参数
+  copyFn: i32,
+  allocFn: i32,
+  freeFn: i32,
+  reserveFn: i32,
+  vcopyFn: i32,
+}
+
+/// 内存里的一个位置：Wasm 局部变量 base 里的地址 + 常量偏移。
+struct Dst { base: i32, off: i32 }
+
+/// match 的被匹配值：标量（base 是保存值的局部变量）或内存里的聚合值。
+struct Acc { k: i32, base: i32, off: i32, ty: i32 }
+
+/// 赋值时判断“右边是否读到了左边的根变量”。
+struct Root { k: i32, v: i32 }
+
+// ---------------------------------------------------------------- 指令拼接
+
+fn cat(mut out: [*]i32, xs: []i32) { for x in xs { vec.push(mut out, x) } }
+fn ig(mut o: [*]i32, i: i32) { vec.push(mut o, O.LOCAL_GET); vec.push(mut o, i) }
+fn iset(mut o: [*]i32, i: i32) { vec.push(mut o, O.LOCAL_SET); vec.push(mut o, i) }
+fn itee(mut o: [*]i32, i: i32) { vec.push(mut o, O.LOCAL_TEE); vec.push(mut o, i) }
+fn ic(mut o: [*]i32, v: i32) { vec.push(mut o, O.I32_CONST); vec.push(mut o, v) }
+fn fc(mut o: [*]i32, bits: i32) { vec.push(mut o, O.F32_CONST); vec.push(mut o, bits) }
+fn io(mut o: [*]i32, op: i32) { vec.push(mut o, op) }
+fn ibr(mut o: [*]i32, d: i32) { vec.push(mut o, O.BR); vec.push(mut o, d) }
+fn ibrIf(mut o: [*]i32, d: i32) { vec.push(mut o, O.BR_IF); vec.push(mut o, d) }
+fn icall(mut o: [*]i32, f: i32) { vec.push(mut o, O.CALL); vec.push(mut o, f) }
+fn icalli(mut o: [*]i32, ty: i32) { vec.push(mut o, O.CALL_INDIRECT); vec.push(mut o, ty) }
+fn iglobal(mut o: [*]i32, i: i32) { vec.push(mut o, O.GLOBAL_GET); vec.push(mut o, i) }
+fn isetGlobal(mut o: [*]i32, i: i32) { vec.push(mut o, O.GLOBAL_SET); vec.push(mut o, i) }
+fn iblock(mut o: [*]i32) { vec.push(mut o, O.BLOCK); vec.push(mut o, W.EMPTY_BLOCK) }
+fn iloop(mut o: [*]i32) { vec.push(mut o, O.LOOP); vec.push(mut o, W.EMPTY_BLOCK) }
+fn iif(mut o: [*]i32) { vec.push(mut o, O.IF); vec.push(mut o, W.EMPTY_BLOCK) }
+fn iifI32(mut o: [*]i32) { vec.push(mut o, O.IF); vec.push(mut o, W.I32) }
+fn ielse(mut o: [*]i32) { vec.push(mut o, O.ELSE) }
+fn iend(mut o: [*]i32) { vec.push(mut o, O.END) }
+
+fn iload(mut o: [*]i32, kind: i32, off: i32) {
+  if kind == MK_F32 {
+    vec.push(mut o, O.F32_LOAD)
+  } else if kind == MK_U8 {
+    vec.push(mut o, O.I32_LOAD8_U)
+  } else if kind == MK_I8 {
+    vec.push(mut o, O.I32_LOAD8_S)
+  } else if kind == MK_U16 {
+    vec.push(mut o, O.I32_LOAD16_U)
+  } else if kind == MK_I16 {
+    vec.push(mut o, O.I32_LOAD16_S)
+  } else {
+    vec.push(mut o, O.I32_LOAD)
+  }
+  vec.push(mut o, alignOf(kind))
+  vec.push(mut o, off)
+}
+
+fn istore(mut o: [*]i32, kind: i32, off: i32) {
+  if kind == MK_F32 {
+    vec.push(mut o, O.F32_STORE)
+  } else if kind == MK_U8 || kind == MK_I8 {
+    vec.push(mut o, O.I32_STORE8)
+  } else if kind == MK_U16 || kind == MK_I16 {
+    vec.push(mut o, O.I32_STORE16)
+  } else {
+    vec.push(mut o, O.I32_STORE)
+  }
+  vec.push(mut o, alignOf(kind))
+  vec.push(mut o, off)
+}
+
+fn alignOf(kind: i32) i32 {
+  if kind == MK_U8 || kind == MK_I8 { return 0 }
+  if kind == MK_U16 || kind == MK_I16 { return 1 }
+  return 2
+}
+
+// 条件为真就陷阱：if (empty) { unreachable } end
+fn trapIf(mut o: [*]i32) {
+  vec.push(mut o, O.IF)
+  vec.push(mut o, W.EMPTY_BLOCK)
+  vec.push(mut o, O.UNREACHABLE)
+  vec.push(mut o, O.END)
+}
+
+fn pushLabel(mut f: F, k: i32) { vec.push(mut f.labels, k) }
+fn popLabel(mut f: F) { let gone = vec.pop(mut f.labels) }
+
+fn depthTo(mut f: F, kind: i32) i32 {
+  var i = len(f.labels) - 1
+  while i >= 0 {
+    if f.labels[i] == kind { return len(f.labels) - 1 - i }
+    i -= 1
+  }
+  trap()
+}
+
+/// 乘一个编译期常量（1 和 2 的幂用移位）。
+fn mulConst(mut o: [*]i32, n: i32) {
+  if n == 1 { return }
+  if (n & (n - 1)) == 0 {
+    var b = 0
+    var x = n
+    while x > 1 { x = x >> 1; b += 1 }
+    ic(mut o, b)
+    io(mut o, O.I32_SHL)
+    return
+  }
+  ic(mut o, n)
+  io(mut o, O.I32_MUL)
+}
+
+fn valType(mut t: T.Tys, ty: i32) i32 {
+  if T.kind(mut t, ty) == T.K_F32 { return W.F32 }
+  return W.I32
+}
+
+fn scalarKind(mut t: T.Tys, ty: i32) i32 {
+  if T.kind(mut t, ty) == T.K_F32 { return MK_F32 }
+  return MK_I32
+}
+
+/// 数组元素的访存种类：窄整数按自己的宽度，其余同 scalarKind。
+fn elemKind(mut t: T.Tys, ty: i32) i32 {
+  let k = T.kind(mut t, ty)
+  if k == T.K_U8 { return MK_U8 }
+  if k == T.K_I8 { return MK_I8 }
+  if k == T.K_U16 { return MK_U16 }
+  if k == T.K_I16 { return MK_I16 }
+  return scalarKind(mut t, ty)
+}
+
+fn wrapInto(mut o: [*]i32, w: Tir.Wrap) {
+  match w {
+    Tir.Wrap.None => {}
+    Tir.Wrap.U8 => { ic(mut o, 255); io(mut o, O.I32_AND) }
+    Tir.Wrap.U16 => { ic(mut o, 65535); io(mut o, O.I32_AND) }
+    Tir.Wrap.I8 => { io(mut o, O.I32_EXTEND8_S) }
+    Tir.Wrap.I16 => { io(mut o, O.I32_EXTEND16_S) }
+  }
+}
+
+// ---------------------------------------------------------------- 类型和签名
+
+/// 一个 Phyx 函数的 Wasm 签名（wasmSignature）。
+fn sigOfFn(mut ps: [*]i32, mut rs: [*]i32, mut t: T.Tys, mut p: Tir.Tir, id: i32) {
+  let ret = p.fns[id].ret
+  if ret != T.UNIT && !L.scalarLike(mut t, ret) { vec.push(mut ps, W.I32) }
+  for i in 0..p.fns[id].nparams {
+    let prm = p.params[p.fns[id].params + i]
+    let k = T.kind(mut t, prm.ty)
+    if k == T.K_SLICE || k == T.K_STR {
+      vec.push(mut ps, W.I32)
+      vec.push(mut ps, W.I32)
+    } else if prm.isMut || !L.scalarLike(mut t, prm.ty) {
+      vec.push(mut ps, W.I32)
+    } else {
+      vec.push(mut ps, valType(mut t, prm.ty))
+    }
+  }
+  if ret != T.UNIT && L.scalarLike(mut t, ret) { vec.push(mut rs, valType(mut t, ret)) }
+}
+
+/// 函数值调用的 Wasm 签名（参数都不 mut）。
+fn sigOfFnType(mut ps: [*]i32, mut rs: [*]i32, mut t: T.Tys, fty: i32) {
+  let ret = T.fnRet(mut t, fty)
+  if ret != T.UNIT && !L.scalarLike(mut t, ret) { vec.push(mut ps, W.I32) }
+  for i in 0..T.fnParamCount(mut t, fty) {
+    let ty = T.fnParam(mut t, fty, i)
+    let k = T.kind(mut t, ty)
+    if k == T.K_SLICE || k == T.K_STR {
+      vec.push(mut ps, W.I32)
+      vec.push(mut ps, W.I32)
+    } else if !L.scalarLike(mut t, ty) {
+      vec.push(mut ps, W.I32)
+    } else {
+      vec.push(mut ps, valType(mut t, ty))
+    }
+  }
+  if ret != T.UNIT && L.scalarLike(mut t, ret) { vec.push(mut rs, valType(mut t, ret)) }
+}
+
+// ---------------------------------------------------------------- 表达式帮助
+
+fn isPlace(mut p: Tir.Tir, e: i32) bool {
+  match p.exprs[e] {
+    Tir.Expr.Local(_, _) => return true
+    Tir.Expr.Global(_, _) => return true
+    Tir.Expr.Field(_, _, _) => return true
+    Tir.Expr.Index(_, _, _) => return true
+    _ => return false
+  }
+}
+
+fn isLocal(mut p: Tir.Tir, e: i32) bool {
+  match p.exprs[e] {
+    Tir.Expr.Local(_, _) => return true
+    _ => return false
+  }
+}
+
+fn isTrap(mut p: Tir.Tir, e: i32) bool {
+  match p.exprs[e] {
+    Tir.Expr.Trap(_, _) => return true
+    _ => return false
+  }
+}
+
+fn isCallish(mut p: Tir.Tir, e: i32) bool {
+  match p.exprs[e] {
+    Tir.Expr.Call(_, _, _, _) => return true
+    Tir.Expr.CallI(_, _, _, _) => return true
+    _ => return false
+  }
+}
+
+fn rootOf(mut p: Tir.Tir, e: i32) Root {
+  match p.exprs[e] {
+    Tir.Expr.Local(_, slot) => return Root{k: 1, v: slot}
+    Tir.Expr.Global(_, id) => return Root{k: 2, v: id}
+    Tir.Expr.Field(_, base, _) => return rootOf(mut p, base)
+    Tir.Expr.Index(_, base, _) => return rootOf(mut p, base)
+    Tir.Expr.Slice(_, base, _, _) => return rootOf(mut p, base)
+    Tir.Expr.View(_, base) => return rootOf(mut p, base)
+    _ => return Root{k: 0, v: 0}
+  }
+}
+
+/// 表达式的直接子表达式，顺序与参考实现的 childExprs 相同。
+fn childExprs(mut out: [*]i32, mut p: Tir.Tir, e: i32) {
+  match p.exprs[e] {
+    Tir.Expr.Field(_, base, _) => vec.push(mut out, base)
+    Tir.Expr.View(_, base) => vec.push(mut out, base)
+    Tir.Expr.Len(_, base) => vec.push(mut out, base)
+    Tir.Expr.Index(_, base, index) => {
+      vec.push(mut out, base)
+      vec.push(mut out, index)
+    }
+    Tir.Expr.Slice(_, base, lo, hi) => {
+      vec.push(mut out, base)
+      if lo >= 0 { vec.push(mut out, lo) }
+      if hi >= 0 { vec.push(mut out, hi) }
+    }
+    Tir.Expr.Op(_, _, start, n, _) => {
+      for i in 0..n { vec.push(mut out, p.lists[start + i]) }
+    }
+    Tir.Expr.Same(_, arg) => vec.push(mut out, arg)
+    Tir.Expr.Not(_, arg) => vec.push(mut out, arg)
+    Tir.Expr.And(_, a, b) => {
+      vec.push(mut out, a)
+      vec.push(mut out, b)
+    }
+    Tir.Expr.Or(_, a, b) => {
+      vec.push(mut out, a)
+      vec.push(mut out, b)
+    }
+    Tir.Expr.CharCk(_, arg) => vec.push(mut out, arg)
+    Tir.Expr.Call(_, _, start, n) => {
+      for i in 0..n { vec.push(mut out, p.args[start + i].e) }
+    }
+    Tir.Expr.CallI(_, fexpr, start, n) => {
+      vec.push(mut out, fexpr)
+      for i in 0..n { vec.push(mut out, p.args[start + i].e) }
+    }
+    Tir.Expr.Struct(_, start, n) => {
+      for i in 0..n { vec.push(mut out, p.lists[start + i]) }
+    }
+    Tir.Expr.Array(_, start, n) => {
+      for i in 0..n { vec.push(mut out, p.lists[start + i]) }
+    }
+    Tir.Expr.Repeat(_, value, _) => vec.push(mut out, value)
+    Tir.Expr.Tab(_, _, _, _, body) => vec.push(mut out, body)
+    Tir.Expr.Variant(_, _, start, n) => {
+      for i in 0..n { vec.push(mut out, p.lists[start + i]) }
+    }
+    Tir.Expr.VecPush(_, arr, x) => {
+      vec.push(mut out, arr)
+      vec.push(mut out, x)
+    }
+    Tir.Expr.VecPop(_, arr) => vec.push(mut out, arr)
+    Tir.Expr.VecCopy(_, src) => vec.push(mut out, src)
+    _ => {}
+  }
+}
+
+fn mentionsRoot(mut p: Tir.Tir, e: i32, root: Root) bool {
+  match p.exprs[e] {
+    Tir.Expr.Local(_, slot) => {
+      if root.k == 1 && slot == root.v { return true }
+    }
+    Tir.Expr.Global(_, id) => {
+      if root.k == 2 && id == root.v { return true }
+    }
+    _ => {}
+  }
+  var xs: [*]i32 = []
+  childExprs(mut xs, mut p, e)
+  var hit = false
+  for i in 0..len(xs) {
+    if mentionsRoot(mut p, xs[i], root) { hit = true }
+  }
+  return hit
+}
+
+fn containsCall(mut p: Tir.Tir, e: i32) bool {
+  if isCallish(mut p, e) { return true }
+  var xs: [*]i32 = []
+  childExprs(mut xs, mut p, e)
+  var hit = false
+  for i in 0..len(xs) {
+    if containsCall(mut p, xs[i]) { hit = true }
+  }
+  return hit
+}
+
+fn alwaysMatches(mut p: Tir.Tir, pat: i32) bool {
+  match p.pats[pat] {
+    Tir.Pat.Wild => return true
+    Tir.Pat.Bind(_) => return true
+    Tir.Pat.Or(start, n) => {
+      for i in 0..n {
+        if alwaysMatches(mut p, p.lists[start + i]) { return true }
+      }
+      return false
+    }
+    _ => return false
+  }
+}
+
+// ---------------------------------------------------------------- 帧和局部变量
+
+fn hasSlot(mut f: F, slot: i32) bool {
+  for i in 0..len(f.slots) {
+    if f.slots[i] == slot { return true }
+  }
+  return false
+}
+
+fn newLocal(mut f: F, vt: i32) i32 {
+  vec.push(mut f.locals, vt)
+  return f.nparams + len(f.locals) - 1
+}
+
+fn alloc(mut f: F, bytes: i32) i32 {
+  let off = f.frame
+  f.frame += (bytes + 3) & -4
+  return off
+}
+
+// ---------------------------------------------------------------- match 的测试和绑定
+
+fn accValue(mut o: [*]i32, mut t: T.Tys, a: Acc) {
+  if a.k == 0 {
+    ig(mut o, a.base)
+  } else {
+    ig(mut o, a.base)
+    iload(mut o, scalarKind(mut t, a.ty), a.off)
+  }
+}
+
+fn subAcc(mut t: T.Tys, a: Acc, tag: i32, i: i32) Acc {
+  // 字段值一律在内存里（标量字段也是）：Acc.k=1 表示从 base+off 读
+  let fty = T.variantFieldTy(mut t, a.ty, tag, i)
+  let off = a.off + L.payloadOffset(mut t, a.ty, tag, i)
+  return Acc{k: 1, base: a.base, off: off, ty: fty}
+}
+
+fn testPat(mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, pat: i32, a: Acc) {
+  match p.pats[pat] {
+    Tir.Pat.Wild => ic(mut o, 1)
+    Tir.Pat.Bind(_) => ic(mut o, 1)
+    Tir.Pat.Eq(bits) => {
+      accValue(mut o, mut t, a)
+      ic(mut o, bits)
+      io(mut o, O.I32_EQ)
+    }
+    Tir.Pat.Range(lo, hi, signed) => {
+      // and([lo <= v, v <= hi])：第一个条件为假时短路成 0
+      ic(mut o, lo)
+      accValue(mut o, mut t, a)
+      if signed { io(mut o, O.I32_LE_S) } else { io(mut o, O.I32_LE_U) }
+      iifI32(mut o)
+      accValue(mut o, mut t, a)
+      ic(mut o, hi)
+      if signed { io(mut o, O.I32_LE_S) } else { io(mut o, O.I32_LE_U) }
+      ielse(mut o)
+      ic(mut o, 0)
+      iend(mut o)
+    }
+    Tir.Pat.Or(start, n) => {
+      // alts[0] 之后每个：if (1) 1 else test(alt)
+      testPat(mut o, mut p, mut t, p.lists[start], a)
+      for i in 1..n {
+        iifI32(mut o)
+        ic(mut o, 1)
+        ielse(mut o)
+        testPat(mut o, mut p, mut t, p.lists[start + i], a)
+        iend(mut o)
+      }
+    }
+    Tir.Pat.Variant(tag, start, n) => {
+      // 标签相等，再 and 上每个非通配的子模式
+      if a.k == 0 {
+        ig(mut o, a.base)
+        ic(mut o, tag)
+        io(mut o, O.I32_EQ)
+      } else {
+        ig(mut o, a.base)
+        iload(mut o, MK_I32, a.off)
+        ic(mut o, tag)
+        io(mut o, O.I32_EQ)
+      }
+      for i in 0..n {
+        let sub = p.lists[start + i]
+        if !alwaysMatches(mut p, sub) {
+          iifI32(mut o)
+          testPat(mut o, mut p, mut t, sub, subAcc(mut t, a, tag, i))
+          ielse(mut o)
+          ic(mut o, 0)
+          iend(mut o)
+        }
+      }
+    }
+  }
+}
+
+fn bindPat(mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut f: F, pat: i32, a: Acc) {
+  match p.pats[pat] {
+    Tir.Pat.Bind(slot) => {
+      if L.hasVec(mut t, a.ty) {
+        // 消费式 match：把字段从被匹配的临时值里搬进绑定的变量
+        let off = f.locA[slot]
+        let size = L.sizeOf(mut t, a.ty)
+        releaseInto(mut o, mut p, mut t, mut f, a.ty, f.fp, off)
+        copyInto(mut o, mut f, Dst{base: f.fp, off: off}, Dst{base: a.base, off: a.off}, size)
+        zeroFillInto(mut o, mut f, a.base, a.off, size)
+        return
+      }
+      if f.locK[slot] == LOC_REG {
+        accValue(mut o, mut t, a)
+        iset(mut o, f.locA[slot])
+        return
+      }
+      let off = f.locA[slot]
+      if a.k == 0 {
+        ig(mut o, f.fp)
+        accValue(mut o, mut t, a)
+        istore(mut o, scalarKind(mut t, a.ty), off)
+      } else {
+        copyInto(
+          mut o, mut f, Dst{base: f.fp, off: off}, Dst{base: a.base, off: a.off},
+          L.sizeOf(mut t, a.ty),
+        )
+      }
+    }
+    Tir.Pat.Variant(tag, start, n) => {
+      for i in 0..n {
+        bindPat(mut o, mut p, mut t, mut f, p.lists[start + i], subAcc(mut t, a, tag, i))
+      }
+    }
+    _ => {}
+  }
+}
+
+// ---------------------------------------------------------------- 值、视图、地址
+
+fn valueInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, e: i32,
+) {
+  match p.exprs[e] {
+    Tir.Expr.Const(ty, bits) => {
+      if T.kind(mut t, ty) == T.K_F32 {
+        let u = u32(bits)
+        if (u & 0x7f800000) == 0x7f800000 && (u & 0x007fffff) != 0 {
+          ic(mut o, bits)
+          io(mut o, O.F32_REINTERPRET_I32)
+        } else {
+          fc(mut o, bits)
+        }
+      } else {
+        ic(mut o, bits)
+      }
+    }
+    Tir.Expr.Local(ty, slot) => {
+      let k = f.locK[slot]
+      if k == LOC_REG {
+        ig(mut o, f.locA[slot])
+      } else if k == LOC_PTR {
+        ig(mut o, f.locA[slot])
+        iload(mut o, scalarKind(mut t, ty), 0)
+      } else if k == LOC_FRAME {
+        ig(mut o, f.fp)
+        iload(mut o, scalarKind(mut t, ty), f.locA[slot])
+      } else {
+        trap()
+      }
+    }
+    Tir.Expr.Global(ty, _) => {
+      let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, e)
+      iload(mut o, scalarKind(mut t, ty), off)
+    }
+    Tir.Expr.Field(ty, _, _) => {
+      let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, e)
+      iload(mut o, scalarKind(mut t, ty), off)
+    }
+    Tir.Expr.Index(ty, _, _) => {
+      let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, e)
+      iload(mut o, elemKind(mut t, ty), off)
+    }
+    Tir.Expr.Len(_, base) => {
+      let tmp = newLocal(mut f, W.I32)
+      viewInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+      iset(mut o, tmp)
+      io(mut o, O.DROP)
+      ig(mut o, tmp)
+    }
+    Tir.Expr.Op(_, op, start, n, wrap) => {
+      for i in 0..n { valueInto(mut o, mut p, mut t, mut m, mut g, mut f, p.lists[start + i]) }
+      // 0xFC 前缀的饱和转换（Ops 里写成 0xFC00 | 子操作码）：指令流里是 [0xFC, 子操作码] 两个字
+      if op >= 0xfc00 {
+        io(mut o, 0xfc)
+        io(mut o, op & 0xff)
+      } else {
+        io(mut o, op)
+      }
+      wrapInto(mut o, wrap)
+    }
+    Tir.Expr.Same(_, arg) => valueInto(mut o, mut p, mut t, mut m, mut g, mut f, arg)
+    Tir.Expr.And(_, a, b) => {
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, a)
+      iifI32(mut o)
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, b)
+      ielse(mut o)
+      ic(mut o, 0)
+      iend(mut o)
+    }
+    Tir.Expr.Or(_, a, b) => {
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, a)
+      iifI32(mut o)
+      ic(mut o, 1)
+      ielse(mut o)
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, b)
+      iend(mut o)
+    }
+    Tir.Expr.Not(_, arg) => {
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, arg)
+      io(mut o, O.I32_EQZ)
+    }
+    Tir.Expr.CharCk(_, arg) => {
+      let tmp = newLocal(mut f, W.I32)
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, arg)
+      itee(mut o, tmp)
+      ic(mut o, 0x110000)
+      io(mut o, O.I32_GE_U)
+      ig(mut o, tmp)
+      ic(mut o, 0xd800)
+      io(mut o, O.I32_SUB)
+      ic(mut o, 0x800)
+      io(mut o, O.I32_LT_U)
+      io(mut o, O.I32_OR)
+      trapIf(mut o)
+      ig(mut o, tmp)
+    }
+    Tir.Expr.Call(ty, _, _, _) => {
+      if ty != T.UNIT && !L.scalarLike(mut t, ty) { trap() }
+      callInto(mut o, mut p, mut t, mut m, mut g, mut f, e, false, 0, 0)
+    }
+    Tir.Expr.CallI(ty, _, _, _) => {
+      if ty != T.UNIT && !L.scalarLike(mut t, ty) { trap() }
+      callInto(mut o, mut p, mut t, mut m, mut g, mut f, e, false, 0, 0)
+    }
+    Tir.Expr.FnRef(_, fref) => {
+      var at = -1
+      for i in 0..len(p.table) {
+        if p.table[i] == fref { at = i }
+      }
+      ic(mut o, at)
+    }
+    Tir.Expr.Trap(_, _) => io(mut o, O.UNREACHABLE)
+    Tir.Expr.VecPush(_, vec, x) => {
+      vecPushInto(mut o, mut p, mut t, mut m, mut g, mut f, vec, x)
+    }
+    Tir.Expr.VecPop(ty, vec) => vecPopInto(mut o, mut p, mut t, mut m, mut g, mut f, ty, vec)
+    _ => trap()
+  }
+}
+
+/// 视图（切片、str）：留下 (地址, 长度)。
+fn viewInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, e: i32,
+) {
+  match p.exprs[e] {
+    Tir.Expr.Local(_, slot) => {
+      if f.locK[slot] != LOC_VIEW { trap() }
+      ig(mut o, f.locA[slot])
+      ig(mut o, f.locB[slot])
+    }
+    Tir.Expr.Str(_, off, n) => {
+      ic(mut o, p.strBase + off)
+      ic(mut o, n)
+    }
+    Tir.Expr.View(_, base) => {
+      let bt = Tir.tyOf(mut p, base)
+      let bk = T.kind(mut t, bt)
+      if bk == T.K_STR {
+        viewInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+      } else if bk == T.K_VEC {
+        // 先算基地址（里面的临时局部变量先分配），再分配头地址的临时变量：局部变量编号要和 参考实现 一致
+        let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+        let hb = newLocal(mut f, W.I32)
+        iset(mut o, hb)
+        ig(mut o, hb)
+        iload(mut o, MK_I32, off)
+        ig(mut o, hb)
+        iload(mut o, MK_I32, off + 4)
+      } else {
+        let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+        if off != 0 {
+          ic(mut o, off)
+          io(mut o, O.I32_ADD)
+        }
+        ic(mut o, T.arrayLen(mut t, bt))
+      }
+    }
+    Tir.Expr.Slice(_, base, lo, hi) => {
+      let bt = Tir.tyOf(mut p, base)
+      let bk = T.kind(mut t, bt)
+      var elem = T.elem(mut t, bt)
+      if bk == T.K_STR { elem = T.U8 }
+      let a = newLocal(mut f, W.I32)
+      let n = newLocal(mut f, W.I32)
+      let loL = newLocal(mut f, W.I32)
+      let hiL = newLocal(mut f, W.I32)
+      if bk == T.K_ARRAY {
+        let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+        if off != 0 {
+          ic(mut o, off)
+          io(mut o, O.I32_ADD)
+        }
+        ic(mut o, T.arrayLen(mut t, bt))
+      } else {
+        viewInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+      }
+      iset(mut o, n)
+      iset(mut o, a)
+      if lo >= 0 { valueInto(mut o, mut p, mut t, mut m, mut g, mut f, lo) } else { ic(mut o, 0) }
+      iset(mut o, loL)
+      if hi >= 0 { valueInto(mut o, mut p, mut t, mut m, mut g, mut f, hi) } else { ig(mut o, n) }
+      iset(mut o, hiL)
+      ig(mut o, loL)
+      ig(mut o, hiL)
+      io(mut o, O.I32_GT_U)
+      ig(mut o, hiL)
+      ig(mut o, n)
+      io(mut o, O.I32_GT_U)
+      io(mut o, O.I32_OR)
+      trapIf(mut o)
+      ig(mut o, a)
+      ig(mut o, loL)
+      mulConst(mut o, L.strideOf(mut t, elem))
+      io(mut o, O.I32_ADD)
+      ig(mut o, hiL)
+      ig(mut o, loL)
+      io(mut o, O.I32_SUB)
+    }
+    _ => trap()
+  }
+}
+
+/// 一个位置（或临时值）的地址：追加求基地址的代码，返回常量偏移。
+fn addrInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, e: i32,
+) i32 {
+  match p.exprs[e] {
+    Tir.Expr.Local(_, slot) => {
+      if f.locK[slot] == LOC_FRAME {
+        ig(mut o, f.fp)
+        return f.locA[slot]
+      }
+      if f.locK[slot] == LOC_PTR {
+        ig(mut o, f.locA[slot])
+        return 0
+      }
+      trap()
+    }
+    Tir.Expr.Global(_, id) => {
+      ic(mut o, p.globals[id].addr)
+      return 0
+    }
+    Tir.Expr.Field(_, base, index) => {
+      let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+      return off + L.fieldOffset(mut t, Tir.tyOf(mut p, base), index)
+    }
+    Tir.Expr.Same(_, arg) => return addrInto(mut o, mut p, mut t, mut m, mut g, mut f, arg)
+    Tir.Expr.Index(ty, base, index) => {
+      let tmp = newLocal(mut f, W.I32)
+      let stride = L.strideOf(mut t, ty)
+      let bt = Tir.tyOf(mut p, base)
+      if T.kind(mut t, bt) == T.K_ARRAY {
+        let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+        valueInto(mut o, mut p, mut t, mut m, mut g, mut f, index)
+        itee(mut o, tmp)
+        ic(mut o, T.arrayLen(mut t, bt))
+        io(mut o, O.I32_GE_U)
+        trapIf(mut o)
+        ig(mut o, tmp)
+        mulConst(mut o, stride)
+        io(mut o, O.I32_ADD)
+        return off
+      }
+      let n = newLocal(mut f, W.I32)
+      viewInto(mut o, mut p, mut t, mut m, mut g, mut f, base)
+      iset(mut o, n)
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, index)
+      itee(mut o, tmp)
+      ig(mut o, n)
+      io(mut o, O.I32_GE_U)
+      trapIf(mut o)
+      ig(mut o, tmp)
+      mulConst(mut o, stride)
+      io(mut o, O.I32_ADD)
+      return 0
+    }
+    _ => {
+      let off = alloc(mut f, L.sizeOf(mut t, Tir.tyOf(mut p, e)))
+      storeInto(
+        mut o, mut p, mut t, mut m, mut g, mut f, e, Dst{base: f.fp, off: off},
+      )
+      ig(mut o, f.fp)
+      return off
+    }
+  }
+}
+
+fn vecPushInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, vec: i32,
+  x: i32,
+) {
+  let elem = T.elem(mut t, Tir.tyOf(mut p, vec))
+  let stride = L.strideOf(mut t, elem)
+  let hb = newLocal(mut f, W.I32)
+  var acode: [*]i32 = []
+  let hoff = addrInto(mut acode, mut p, mut t, mut m, mut g, mut f, vec)
+  if !L.scalarLike(mut t, elem) {
+    let size = L.sizeOf(mut t, elem)
+    let tmp = Dst{base: f.fp, off: alloc(mut f, size)}
+    let at = newLocal(mut f, W.I32)
+    storeInto(mut o, mut p, mut t, mut m, mut g, mut f, x, tmp)
+    cat(mut o, acode)
+    iset(mut o, hb)
+    ig(mut o, hb)
+    if hoff != 0 {
+      ic(mut o, hoff)
+      io(mut o, O.I32_ADD)
+    }
+    ic(mut o, stride)
+    icall(mut o, f.reserveFn)
+    ig(mut o, hb)
+    iload(mut o, MK_I32, hoff)
+    ig(mut o, hb)
+    iload(mut o, MK_I32, hoff + 4)
+    mulConst(mut o, stride)
+    io(mut o, O.I32_ADD)
+    iset(mut o, at)
+    copyInto(mut o, mut f, Dst{base: at, off: 0}, tmp, size)
+    ig(mut o, hb)
+    ig(mut o, hb)
+    iload(mut o, MK_I32, hoff + 4)
+    ic(mut o, 1)
+    io(mut o, O.I32_ADD)
+    istore(mut o, MK_I32, hoff + 4)
+    return
+  }
+  let xt = newLocal(mut f, valType(mut t, elem))
+  let kind = elemKind(mut t, elem)
+  valueInto(mut o, mut p, mut t, mut m, mut g, mut f, x)
+  iset(mut o, xt)
+  cat(mut o, acode)
+  iset(mut o, hb)
+  ig(mut o, hb)
+  if hoff != 0 {
+    ic(mut o, hoff)
+    io(mut o, O.I32_ADD)
+  }
+  ic(mut o, stride)
+  icall(mut o, f.reserveFn)
+  ig(mut o, hb)
+  iload(mut o, MK_I32, hoff)
+  ig(mut o, hb)
+  iload(mut o, MK_I32, hoff + 4)
+  mulConst(mut o, stride)
+  io(mut o, O.I32_ADD)
+  ig(mut o, xt)
+  istore(mut o, kind, 0)
+  ig(mut o, hb)
+  ig(mut o, hb)
+  iload(mut o, MK_I32, hoff + 4)
+  ic(mut o, 1)
+  io(mut o, O.I32_ADD)
+  istore(mut o, MK_I32, hoff + 4)
+}
+
+fn vecPopInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, elem: i32,
+  vec: i32,
+) {
+  let stride = L.strideOf(mut t, elem)
+  let hb = newLocal(mut f, W.I32)
+  let n = newLocal(mut f, W.I32)
+  let hoff = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, vec)
+  iset(mut o, hb)
+  ig(mut o, hb)
+  iload(mut o, MK_I32, hoff + 4)
+  io(mut o, O.I32_EQZ)
+  trapIf(mut o)
+  ig(mut o, hb)
+  iload(mut o, MK_I32, hoff + 4)
+  ic(mut o, 1)
+  io(mut o, O.I32_SUB)
+  iset(mut o, n)
+  ig(mut o, hb)
+  ig(mut o, n)
+  istore(mut o, MK_I32, hoff + 4)
+  ig(mut o, hb)
+  iload(mut o, MK_I32, hoff)
+  ig(mut o, n)
+  mulConst(mut o, stride)
+  io(mut o, O.I32_ADD)
+  iload(mut o, elemKind(mut t, elem), 0)
+}
+
+// ---------------------------------------------------------------- 写内存
+
+fn isIndexExpr(mut p: Tir.Tir, e: i32) bool {
+  match p.exprs[e] {
+    Tir.Expr.Index(_, _, _) => return true
+    _ => return false
+  }
+}
+
+/// 把 e 的值写进 dst（对应 参考实现的 store）。
+fn storeInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, e: i32,
+  dst: Dst,
+) {
+  let ty = Tir.tyOf(mut p, e)
+  if L.scalarLike(mut t, ty) {
+    ig(mut o, dst.base)
+    valueInto(mut o, mut p, mut t, mut m, mut g, mut f, e)
+    istore(mut o, scalarKind(mut t, ty), dst.off)
+    return
+  }
+  match p.exprs[e] {
+    Tir.Expr.Struct(_, start, n) => {
+      for i in 0..n {
+        let x = p.lists[start + i]
+        storeInto(
+          mut o, mut p, mut t, mut m, mut g, mut f, x,
+          Dst{base: dst.base, off: dst.off + L.fieldOffset(mut t, ty, i)},
+        )
+      }
+    }
+    Tir.Expr.Array(_, start, n) => {
+      let elem = T.elem(mut t, ty)
+      let stride = L.strideOf(mut t, elem)
+      if T.isNarrow(mut t, elem) {
+        for i in 0..n {
+          let x = p.lists[start + i]
+          ig(mut o, dst.base)
+          valueInto(mut o, mut p, mut t, mut m, mut g, mut f, x)
+          istore(mut o, elemKind(mut t, elem), dst.off + i * stride)
+        }
+      } else {
+        for i in 0..n {
+          let x = p.lists[start + i]
+          storeInto(
+            mut o, mut p, mut t, mut m, mut g, mut f, x,
+            Dst{base: dst.base, off: dst.off + i * stride},
+          )
+        }
+      }
+      zeroPadInto(mut o, mut t, ty, dst)
+    }
+    Tir.Expr.Repeat(_, value, n) => {
+      let elem = Tir.tyOf(mut p, value)
+      let stride = L.strideOf(mut t, elem)
+      let i = newLocal(mut f, W.I32)
+      let at = newLocal(mut f, W.I32)
+      if L.scalarLike(mut t, elem) {
+        let v = newLocal(mut f, valType(mut t, elem))
+        valueInto(mut o, mut p, mut t, mut m, mut g, mut f, value)
+        iset(mut o, v)
+        ig(mut o, dst.base)
+        iset(mut o, at)
+        ic(mut o, 0)
+        iset(mut o, i)
+        loopBegin(mut o, mut f)
+        var cnd: [*]i32 = []
+        ig(mut cnd, i)
+        ic(mut cnd, n)
+        io(mut cnd, O.I32_LT_U)
+        loopTest(mut o, mut f, cnd)
+        loopBodyBegin(mut o, mut f)
+        ig(mut o, at)
+        ig(mut o, v)
+        istore(mut o, elemKind(mut t, elem), dst.off)
+        var stp: [*]i32 = []
+        ig(mut stp, i)
+        ic(mut stp, 1)
+        io(mut stp, O.I32_ADD)
+        iset(mut stp, i)
+        ig(mut stp, at)
+        ic(mut stp, stride)
+        io(mut stp, O.I32_ADD)
+        iset(mut stp, at)
+        loopEnd(mut o, mut f, stp)
+      } else {
+        let size = L.sizeOf(mut t, elem)
+        let tmp = Dst{base: f.fp, off: alloc(mut f, size)}
+        storeInto(mut o, mut p, mut t, mut m, mut g, mut f, value, tmp)
+        ig(mut o, dst.base)
+        iset(mut o, at)
+        ic(mut o, 0)
+        iset(mut o, i)
+        loopBegin(mut o, mut f)
+        var cnd: [*]i32 = []
+        ig(mut cnd, i)
+        ic(mut cnd, n)
+        io(mut cnd, O.I32_LT_U)
+        loopTest(mut o, mut f, cnd)
+        loopBodyBegin(mut o, mut f)
+        copyInto(mut o, mut f, Dst{base: at, off: dst.off}, tmp, size)
+        var stp: [*]i32 = []
+        ig(mut stp, i)
+        ic(mut stp, 1)
+        io(mut stp, O.I32_ADD)
+        iset(mut stp, i)
+        ig(mut stp, at)
+        ic(mut stp, stride)
+        io(mut stp, O.I32_ADD)
+        iset(mut stp, at)
+        loopEnd(mut o, mut f, stp)
+      }
+      zeroPadInto(mut o, mut t, ty, dst)
+    }
+    Tir.Expr.Tab(_, slot, lo, n, body) => {
+      let elem = Tir.tyOf(mut p, body)
+      let stride = L.strideOf(mut t, elem)
+      let idx = f.locA[slot]
+      let i = newLocal(mut f, W.I32)
+      let at = newLocal(mut f, W.I32)
+      ig(mut o, dst.base)
+      iset(mut o, at)
+      ic(mut o, 0)
+      iset(mut o, i)
+      loopBegin(mut o, mut f)
+      var cnd: [*]i32 = []
+      ig(mut cnd, i)
+      ic(mut cnd, n)
+      io(mut cnd, O.I32_LT_U)
+      loopTest(mut o, mut f, cnd)
+      loopBodyBegin(mut o, mut f)
+      ig(mut o, i)
+      ic(mut o, lo)
+      io(mut o, O.I32_ADD)
+      iset(mut o, idx)
+      if L.scalarLike(mut t, elem) {
+        ig(mut o, at)
+        valueInto(mut o, mut p, mut t, mut m, mut g, mut f, body)
+        istore(mut o, elemKind(mut t, elem), dst.off)
+      } else {
+        storeInto(mut o, mut p, mut t, mut m, mut g, mut f, body, Dst{base: at, off: dst.off})
+      }
+      var stp: [*]i32 = []
+      ig(mut stp, i)
+      ic(mut stp, 1)
+      io(mut stp, O.I32_ADD)
+      iset(mut stp, i)
+      ig(mut stp, at)
+      ic(mut stp, stride)
+      io(mut stp, O.I32_ADD)
+      iset(mut stp, at)
+      loopEnd(mut o, mut f, stp)
+      zeroPadInto(mut o, mut t, ty, dst)
+    }
+    Tir.Expr.VecNew(_) => {
+      var off = 0
+      while off < 12 {
+        ig(mut o, dst.base)
+        ic(mut o, 0)
+        istore(mut o, MK_I32, dst.off + off)
+        off += 4
+      }
+    }
+    Tir.Expr.VecCopy(_, src) => {
+      let elem = T.elem(mut t, ty)
+      ig(mut o, dst.base)
+      if dst.off != 0 {
+        ic(mut o, dst.off)
+        io(mut o, O.I32_ADD)
+      }
+      viewInto(mut o, mut p, mut t, mut m, mut g, mut f, src)
+      ic(mut o, L.strideOf(mut t, elem))
+      icall(mut o, f.vcopyFn)
+    }
+    Tir.Expr.Variant(_, tag, start, n) => {
+      let used = L.payloadOffset(mut t, ty, tag, n)
+      let size = L.sizeOf(mut t, ty)
+      ig(mut o, dst.base)
+      ic(mut o, tag)
+      istore(mut o, MK_I32, dst.off)
+      for i in 0..n {
+        let x = p.lists[start + i]
+        storeInto(
+          mut o, mut p, mut t, mut m, mut g, mut f, x,
+          Dst{base: dst.base, off: dst.off + L.payloadOffset(mut t, ty, tag, i)},
+        )
+      }
+      var pad = used
+      while pad < size {
+        ig(mut o, dst.base)
+        ic(mut o, 0)
+        istore(mut o, MK_I32, dst.off + pad)
+        pad += 4
+      }
+    }
+    Tir.Expr.VecPop(_, vec) => {
+      // 记录、数组、枚举元素：把末尾元素按字复制到 dst，长度减一
+      let size = L.sizeOf(mut t, ty)
+      let hb2 = newLocal(mut f, W.I32)
+      let n2 = newLocal(mut f, W.I32)
+      let at = newLocal(mut f, W.I32)
+      let hoff = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, vec)
+      iset(mut o, hb2)
+      ig(mut o, hb2)
+      iload(mut o, MK_I32, hoff + 4)
+      io(mut o, O.I32_EQZ)
+      trapIf(mut o)
+      ig(mut o, hb2)
+      iload(mut o, MK_I32, hoff + 4)
+      ic(mut o, 1)
+      io(mut o, O.I32_SUB)
+      iset(mut o, n2)
+      ig(mut o, hb2)
+      ig(mut o, n2)
+      istore(mut o, MK_I32, hoff + 4)
+      ig(mut o, hb2)
+      iload(mut o, MK_I32, hoff)
+      ig(mut o, n2)
+      mulConst(mut o, L.strideOf(mut t, ty))
+      io(mut o, O.I32_ADD)
+      iset(mut o, at)
+      copyInto(mut o, mut f, dst, Dst{base: at, off: 0}, size)
+    }
+    Tir.Expr.Move(_, slot) => {
+      let off = f.locA[slot]
+      let size = L.sizeOf(mut t, ty)
+      copyInto(mut o, mut f, dst, Dst{base: f.fp, off: off}, size)
+      zeroFillInto(mut o, mut f, f.fp, off, size)
+    }
+    Tir.Expr.Call(_, _, _, _) => callInto(mut o, mut p, mut t, mut m, mut g, mut f, e, true, dst.base, dst.off)
+    Tir.Expr.CallI(_, _, _, _) => callInto(mut o, mut p, mut t, mut m, mut g, mut f, e, true, dst.base, dst.off)
+    Tir.Expr.Trap(_, _) => io(mut o, O.UNREACHABLE)
+    _ => {
+      let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, e)
+      let s = newLocal(mut f, W.I32)
+      iset(mut o, s)
+      copyInto(mut o, mut f, dst, Dst{base: s, off: off}, L.sizeOf(mut t, ty))
+    }
+  }
+}
+
+fn zeroPadInto(mut o: [*]i32, mut t: T.Tys, ty: i32, dst: Dst) {
+  if T.kind(mut t, ty) != T.K_ARRAY { return }
+  let elem = T.elem(mut t, ty)
+  if !T.isNarrow(mut t, elem) { return }
+  let size = L.sizeOf(mut t, ty)
+  var i = T.arrayLen(mut t, ty) * T.elemWidth(mut t, elem)
+  while i < size {
+    ig(mut o, dst.base)
+    ic(mut o, 0)
+    istore(mut o, MK_U8, dst.off + i)
+    i += 1
+  }
+}
+
+/// 复制 n 字节（4 的倍数）：小的展开，大的调用 $copy。
+fn copyInto(mut o: [*]i32, mut f: F, dst: Dst, src: Dst, n: i32) {
+  if n <= 64 {
+    var k = 0
+    while k < n {
+      ig(mut o, dst.base)
+      ig(mut o, src.base)
+      iload(mut o, MK_I32, src.off + k)
+      istore(mut o, MK_I32, dst.off + k)
+      k += 4
+    }
+    return
+  }
+  ig(mut o, dst.base)
+  if dst.off != 0 {
+    ic(mut o, dst.off)
+    io(mut o, O.I32_ADD)
+  }
+  ig(mut o, src.base)
+  if src.off != 0 {
+    ic(mut o, src.off)
+    io(mut o, O.I32_ADD)
+  }
+  ic(mut o, n)
+  icall(mut o, f.copyFn)
+}
+
+/// 把 base+off 起的 size 字节清零（小的展开，大的用循环）。
+fn zeroFillInto(mut o: [*]i32, mut f: F, base: i32, off: i32, size: i32) {
+  if size <= 64 {
+    var k = 0
+    while k < size {
+      ig(mut o, base)
+      ic(mut o, 0)
+      istore(mut o, MK_I32, off + k)
+      k += 4
+    }
+    return
+  }
+  let at = newLocal(mut f, W.I32)
+  let end = newLocal(mut f, W.I32)
+  ig(mut o, base)
+  if off != 0 {
+    ic(mut o, off)
+    io(mut o, O.I32_ADD)
+  }
+  iset(mut o, at)
+  ig(mut o, at)
+  ic(mut o, size)
+  io(mut o, O.I32_ADD)
+  iset(mut o, end)
+  loopBegin(mut o, mut f)
+  var cnd: [*]i32 = []
+  ig(mut cnd, at)
+  ig(mut cnd, end)
+  io(mut cnd, O.I32_LT_U)
+  loopTest(mut o, mut f, cnd)
+  loopBodyBegin(mut o, mut f)
+  ig(mut o, at)
+  ic(mut o, 0)
+  istore(mut o, MK_I32, 0)
+  var stp: [*]i32 = []
+  ig(mut stp, at)
+  ic(mut stp, 4)
+  io(mut stp, O.I32_ADD)
+  iset(mut stp, at)
+  loopEnd(mut o, mut f, stp)
+}
+
+/// 释放 base+off 处一个值拥有的全部缓冲区。
+fn releaseInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut f: F, ty: i32, base: i32, off: i32,
+) {
+  if !L.hasVec(mut t, ty) { return }
+  let k = T.kind(mut t, ty)
+  if k == T.K_STRUCT {
+    for i in 0..T.fieldCount(mut t, ty) {
+      releaseInto(
+        mut o, mut p, mut t, mut f, T.fieldTy(mut t, ty, i), base,
+        off + L.fieldOffset(mut t, ty, i),
+      )
+    }
+    return
+  }
+  if k == T.K_ARRAY {
+    let stride = L.strideOf(mut t, T.elem(mut t, ty))
+    let i = newLocal(mut f, W.I32)
+    let at = newLocal(mut f, W.I32)
+    ic(mut o, 0)
+    iset(mut o, i)
+    ig(mut o, base)
+    if off != 0 {
+      ic(mut o, off)
+      io(mut o, O.I32_ADD)
+    }
+    iset(mut o, at)
+    loopBegin(mut o, mut f)
+    var cnd: [*]i32 = []
+    ig(mut cnd, i)
+    ic(mut cnd, T.arrayLen(mut t, ty))
+    io(mut cnd, O.I32_LT_U)
+    loopTest(mut o, mut f, cnd)
+    loopBodyBegin(mut o, mut f)
+    releaseInto(mut o, mut p, mut t, mut f, T.elem(mut t, ty), at, 0)
+    var stp: [*]i32 = []
+    ig(mut stp, i)
+    ic(mut stp, 1)
+    io(mut stp, O.I32_ADD)
+    iset(mut stp, i)
+    ig(mut stp, at)
+    ic(mut stp, stride)
+    io(mut stp, O.I32_ADD)
+    iset(mut stp, at)
+    loopEnd(mut o, mut f, stp)
+    return
+  }
+  if k == T.K_ENUM {
+    for tag in 0..T.variantCount(mut t, ty) {
+      var fields: [*]i32 = []
+      for i in 0..T.variantFieldCount(mut t, ty, tag) {
+        releaseInto(
+          mut fields, mut p, mut t, mut f, T.variantFieldTy(mut t, ty, tag, i), base,
+          off + L.payloadOffset(mut t, ty, tag, i),
+        )
+      }
+      if len(fields) > 0 {
+        ig(mut o, base)
+        iload(mut o, MK_I32, off)
+        ic(mut o, tag)
+        io(mut o, O.I32_EQ)
+        iif(mut o)
+        cat(mut o, fields)
+        iend(mut o)
+      }
+    }
+    return
+  }
+  if k != T.K_VEC { return }
+  if L.hasVec(mut t, T.elem(mut t, ty)) {
+    let buf = newLocal(mut f, W.I32)
+    let n = newLocal(mut f, W.I32)
+    let i = newLocal(mut f, W.I32)
+    let at = newLocal(mut f, W.I32)
+    let stride = L.strideOf(mut t, T.elem(mut t, ty))
+    ig(mut o, base)
+    iload(mut o, MK_I32, off)
+    iset(mut o, buf)
+    ig(mut o, base)
+    iload(mut o, MK_I32, off + 4)
+    iset(mut o, n)
+    ic(mut o, 0)
+    iset(mut o, i)
+    ig(mut o, buf)
+    iset(mut o, at)
+    loopBegin(mut o, mut f)
+    var cnd: [*]i32 = []
+    ig(mut cnd, i)
+    ig(mut cnd, n)
+    io(mut cnd, O.I32_LT_U)
+    loopTest(mut o, mut f, cnd)
+    loopBodyBegin(mut o, mut f)
+    releaseInto(mut o, mut p, mut t, mut f, T.elem(mut t, ty), at, 0)
+    var stp: [*]i32 = []
+    ig(mut stp, i)
+    ic(mut stp, 1)
+    io(mut stp, O.I32_ADD)
+    iset(mut stp, i)
+    ig(mut stp, at)
+    ic(mut stp, stride)
+    io(mut stp, O.I32_ADD)
+    iset(mut stp, at)
+    loopEnd(mut o, mut f, stp)
+  }
+  ig(mut o, base)
+  iload(mut o, MK_I32, off)
+  ig(mut o, base)
+  iload(mut o, MK_I32, off + 8)
+  icall(mut o, f.freeFn)
+}
+
+/// 调用；hasDst 时结果（聚合值）写到 db+doff。
+fn callInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, e: i32,
+  hasDst: bool, db: i32, doff: i32,
+) {
+  let ety = Tir.tyOf(mut p, e)
+  if ety != T.UNIT && !L.scalarLike(mut t, ety) {
+    if !hasDst { trap() }
+    ig(mut o, db)
+    if doff != 0 {
+      ic(mut o, doff)
+      io(mut o, O.I32_ADD)
+    }
+  }
+  match p.exprs[e] {
+    Tir.Expr.Call(_, fidx, start, n) => {
+      for i in 0..n {
+        let a = p.args[start + i]
+        argInto(mut o, mut p, mut t, mut m, mut g, mut f, a)
+      }
+      icall(mut o, g.index[fidx])
+    }
+    Tir.Expr.CallI(_, fe, start, n) => {
+      for i in 0..n {
+        let a = p.args[start + i]
+        argInto(mut o, mut p, mut t, mut m, mut g, mut f, a)
+      }
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, fe)
+      var ps: [*]i32 = []
+      var rs: [*]i32 = []
+      sigOfFnType(mut ps, mut rs, mut t, Tir.tyOf(mut p, fe))
+      icalli(mut o, W.typeIndex(mut m, ps, rs))
+    }
+    _ => trap()
+  }
+}
+
+fn argInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, a: Tir.Arg,
+) {
+  let ty = Tir.tyOf(mut p, a.e)
+  let k = T.kind(mut t, ty)
+  if k == T.K_SLICE || k == T.K_STR {
+    viewInto(mut o, mut p, mut t, mut m, mut g, mut f, a.e)
+    return
+  }
+  if !a.isMut && L.scalarLike(mut t, ty) {
+    valueInto(mut o, mut p, mut t, mut m, mut g, mut f, a.e)
+    return
+  }
+  let off = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, a.e)
+  if off != 0 {
+    ic(mut o, off)
+    io(mut o, O.I32_ADD)
+  }
+}
+
+// ---------------------------------------------------------------- 循环形状
+
+fn loopBegin(mut o: [*]i32, mut f: F) {
+  pushLabel(mut f, LAB_BREAK)
+  iblock(mut o)
+  iloop(mut o)
+  pushLabel(mut f, LAB_OTHER)
+}
+
+fn loopTest(mut o: [*]i32, mut f: F, cond: []i32) {
+  if len(cond) == 2 && cond[0] == O.I32_CONST && cond[1] == 1 { return }
+  cat(mut o, cond)
+  io(mut o, O.I32_EQZ)
+  ibrIf(mut o, depthTo(mut f, LAB_BREAK))
+}
+
+fn loopBodyBegin(mut o: [*]i32, mut f: F) {
+  pushLabel(mut f, LAB_CONT)
+  iblock(mut o)
+}
+
+fn loopEnd(mut o: [*]i32, mut f: F, step: []i32) {
+  iend(mut o)
+  popLabel(mut f)
+  cat(mut o, step)
+  ibr(mut o, 0)
+  iend(mut o)
+  popLabel(mut f)
+  iend(mut o)
+  popLabel(mut f)
+}
+
+// ---------------------------------------------------------------- 语句
+
+/// 拥有 [*]T 的 let / 赋值：先算到临时区，再释放旧缓冲区，最后复制。
+fn setOwnedInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, v: i32,
+  baseCode: []i32, off: i32,
+) {
+  let size = L.sizeOf(mut t, Tir.tyOf(mut p, v))
+  let base = newLocal(mut f, W.I32)
+  let tmp = Dst{base: f.fp, off: alloc(mut f, size)}
+  storeInto(mut o, mut p, mut t, mut m, mut g, mut f, v, tmp)
+  cat(mut o, baseCode)
+  iset(mut o, base)
+  releaseInto(mut o, mut p, mut t, mut f, Tir.tyOf(mut p, v), base, off)
+  copyInto(mut o, mut f, Dst{base: base, off: off}, tmp, size)
+}
+
+fn stmtsInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, start: i32,
+  n: i32,
+) {
+  // 语句块是 Tir.lists 里的 (start, n)：元素是 Tir.stmts 的下标
+  for i in 0..n { stmtMarked(mut o, mut p, mut t, mut m, mut g, mut f, p.lists[start + i]) }
+}
+
+// 语句 st 的指令前写行号标记字，语句结束后恢复外层的行号（外层语句余下的指令仍属于外层的行）。
+// 没有行号（0）的语句沿用外层的行号，和 参考实现的 stampLines 一样。
+fn stmtMarked(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, st: i32,
+) {
+  let line = p.stmts[st].line
+  if !g.lines || line <= 0 {
+    stmtInto(mut o, mut p, mut t, mut m, mut g, mut f, st)
+    return
+  }
+  let saved = f.line
+  vec.push(mut o, E.LINE_MARK + line)
+  f.line = line
+  stmtInto(mut o, mut p, mut t, mut m, mut g, mut f, st)
+  f.line = saved
+  vec.push(mut o, E.LINE_MARK + saved)
+}
+
+fn assignInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, st: i32,
+) {
+  match p.stmts[st].body {
+    Tir.StmtBody.Assign(target, value, op, wrap) => {
+      // 写进寄存器里的局部变量
+      match p.exprs[target] {
+        Tir.Expr.Local(_, slot) => {
+          if f.locK[slot] == LOC_REG {
+            let idx = f.locA[slot]
+            if op < 0 {
+              valueInto(mut o, mut p, mut t, mut m, mut g, mut f, value)
+              iset(mut o, idx)
+            } else {
+              ig(mut o, idx)
+              valueInto(mut o, mut p, mut t, mut m, mut g, mut f, value)
+              io(mut o, op)
+              wrapInto(mut o, wrap)
+              iset(mut o, idx)
+            }
+            return
+          }
+        }
+        _ => {}
+      }
+      let tty = Tir.tyOf(mut p, target)
+      if L.hasVec(mut t, tty) {
+        // 地址代码先算，再算新值（求值顺序与参考解释器相同）
+        var acode: [*]i32 = []
+        let aoff = addrInto(mut acode, mut p, mut t, mut m, mut g, mut f, target)
+        setOwnedInto(mut o, mut p, mut t, mut m, mut g, mut f, value, acode, aoff)
+        return
+      }
+      let aoff = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, target)
+      let base = newLocal(mut f, W.I32)
+      if L.scalarLike(mut t, tty) {
+        var kind = scalarKind(mut t, tty)
+        if isIndexExpr(mut p, target) { kind = elemKind(mut t, tty) }
+        if op < 0 {
+          iset(mut o, base)
+          ig(mut o, base)
+          valueInto(mut o, mut p, mut t, mut m, mut g, mut f, value)
+          istore(mut o, kind, aoff)
+        } else {
+          iset(mut o, base)
+          ig(mut o, base)
+          ig(mut o, base)
+          iload(mut o, kind, aoff)
+          valueInto(mut o, mut p, mut t, mut m, mut g, mut f, value)
+          io(mut o, op)
+          wrapInto(mut o, wrap)
+          istore(mut o, kind, aoff)
+        }
+        return
+      }
+      // 聚合值：右边如果读到了左边的根变量（或可能按名字读模块变量的调用），先算到临时区再复制
+      let root = rootOf(mut p, target)
+      let risky = !isPlace(mut p, value) &&
+      (mentionsRoot(mut p, value, root) || (root.k == 2 && containsCall(mut p, value)))
+      let size = L.sizeOf(mut t, tty)
+      if !risky {
+        iset(mut o, base)
+        storeInto(
+          mut o, mut p, mut t, mut m, mut g, mut f, value, Dst{base: base, off: aoff},
+        )
+        return
+      }
+      let toff = alloc(mut f, size)
+      iset(mut o, base)
+      storeInto(
+        mut o, mut p, mut t, mut m, mut g, mut f, value, Dst{base: f.fp, off: toff},
+      )
+      copyInto(mut o, mut f, Dst{base: base, off: aoff}, Dst{base: f.fp, off: toff}, size)
+    }
+    _ => trap()
+  }
+}
+
+fn eachInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, slot: i32,
+  seq: i32, start: i32, n: i32,
+) {
+  let elem = T.elem(mut t, Tir.tyOf(mut p, seq))
+  let stride = L.strideOf(mut t, elem)
+  let a = newLocal(mut f, W.I32)
+  let nL = newLocal(mut f, W.I32)
+  let i = newLocal(mut f, W.I32)
+  var bind: [*]i32 = []
+  if f.locK[slot] == LOC_REG {
+    ig(mut bind, a)
+    ig(mut bind, i)
+    mulConst(mut bind, stride)
+    io(mut bind, O.I32_ADD)
+    iload(mut bind, elemKind(mut t, elem), 0)
+    iset(mut bind, f.locA[slot])
+  } else {
+    let src = newLocal(mut f, W.I32)
+    ig(mut bind, a)
+    ig(mut bind, i)
+    mulConst(mut bind, stride)
+    io(mut bind, O.I32_ADD)
+    iset(mut bind, src)
+    copyInto(
+      mut bind, mut f, Dst{base: f.fp, off: f.locA[slot]}, Dst{base: src, off: 0},
+      L.sizeOf(mut t, elem),
+    )
+  }
+  viewInto(mut o, mut p, mut t, mut m, mut g, mut f, seq)
+  iset(mut o, nL)
+  iset(mut o, a)
+  ic(mut o, 0)
+  iset(mut o, i)
+  loopBegin(mut o, mut f)
+  var cnd: [*]i32 = []
+  ig(mut cnd, i)
+  ig(mut cnd, nL)
+  io(mut cnd, O.I32_LT_U)
+  loopTest(mut o, mut f, cnd)
+  loopBodyBegin(mut o, mut f)
+  cat(mut o, bind)
+  stmtsInto(mut o, mut p, mut t, mut m, mut g, mut f, start, n)
+  var stp: [*]i32 = []
+  ig(mut stp, i)
+  ic(mut stp, 1)
+  io(mut stp, O.I32_ADD)
+  iset(mut stp, i)
+  loopEnd(mut o, mut f, stp)
+}
+
+/// 按 UTF-8 解码一个字符到 cp，长度写进 k。
+fn decodeChar(mut o: [*]i32, a: i32, i: i32, k: i32, cp: i32) {
+  // 首字节
+  ig(mut o, a)
+  ig(mut o, i)
+  io(mut o, O.I32_ADD)
+  iload(mut o, MK_U8, 0)
+  iset(mut o, cp)
+  ig(mut o, cp)
+  ic(mut o, 0x80)
+  io(mut o, O.I32_LT_U)
+  iif(mut o)
+  ic(mut o, 1)
+  iset(mut o, k)
+  ielse(mut o)
+  ig(mut o, cp)
+  ic(mut o, 0xe0)
+  io(mut o, O.I32_LT_U)
+  iif(mut o)
+  // 两字节
+  ig(mut o, cp)
+  ic(mut o, 0x1f)
+  io(mut o, O.I32_AND)
+  ic(mut o, 6)
+  io(mut o, O.I32_SHL)
+  ig(mut o, a)
+  ig(mut o, i)
+  io(mut o, O.I32_ADD)
+  iload(mut o, MK_U8, 1)
+  ic(mut o, 0x3f)
+  io(mut o, O.I32_AND)
+  io(mut o, O.I32_OR)
+  iset(mut o, cp)
+  ic(mut o, 2)
+  iset(mut o, k)
+  ielse(mut o)
+  ig(mut o, cp)
+  ic(mut o, 0xf0)
+  io(mut o, O.I32_LT_U)
+  iif(mut o)
+  // 三字节
+  ig(mut o, cp)
+  ic(mut o, 0x0f)
+  io(mut o, O.I32_AND)
+  ic(mut o, 12)
+  io(mut o, O.I32_SHL)
+  ig(mut o, a)
+  ig(mut o, i)
+  io(mut o, O.I32_ADD)
+  iload(mut o, MK_U8, 1)
+  ic(mut o, 0x3f)
+  io(mut o, O.I32_AND)
+  ic(mut o, 6)
+  io(mut o, O.I32_SHL)
+  io(mut o, O.I32_OR)
+  ig(mut o, a)
+  ig(mut o, i)
+  io(mut o, O.I32_ADD)
+  iload(mut o, MK_U8, 2)
+  ic(mut o, 0x3f)
+  io(mut o, O.I32_AND)
+  io(mut o, O.I32_OR)
+  iset(mut o, cp)
+  ic(mut o, 3)
+  iset(mut o, k)
+  ielse(mut o)
+  // 四字节
+  ig(mut o, cp)
+  ic(mut o, 0x07)
+  io(mut o, O.I32_AND)
+  ic(mut o, 18)
+  io(mut o, O.I32_SHL)
+  ig(mut o, a)
+  ig(mut o, i)
+  io(mut o, O.I32_ADD)
+  iload(mut o, MK_U8, 1)
+  ic(mut o, 0x3f)
+  io(mut o, O.I32_AND)
+  ic(mut o, 12)
+  io(mut o, O.I32_SHL)
+  io(mut o, O.I32_OR)
+  ig(mut o, a)
+  ig(mut o, i)
+  io(mut o, O.I32_ADD)
+  iload(mut o, MK_U8, 2)
+  ic(mut o, 0x3f)
+  io(mut o, O.I32_AND)
+  ic(mut o, 6)
+  io(mut o, O.I32_SHL)
+  io(mut o, O.I32_OR)
+  ig(mut o, a)
+  ig(mut o, i)
+  io(mut o, O.I32_ADD)
+  iload(mut o, MK_U8, 3)
+  ic(mut o, 0x3f)
+  io(mut o, O.I32_AND)
+  io(mut o, O.I32_OR)
+  iset(mut o, cp)
+  ic(mut o, 4)
+  iset(mut o, k)
+  iend(mut o)
+  iend(mut o)
+  iend(mut o)
+}
+
+fn charsInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, slot: i32,
+  seq: i32, start: i32, n: i32,
+) {
+  let a = newLocal(mut f, W.I32)
+  let nL = newLocal(mut f, W.I32)
+  let i = newLocal(mut f, W.I32)
+  let k = newLocal(mut f, W.I32)
+  let cp = f.locA[slot]
+  viewInto(mut o, mut p, mut t, mut m, mut g, mut f, seq)
+  iset(mut o, nL)
+  iset(mut o, a)
+  ic(mut o, 0)
+  iset(mut o, i)
+  loopBegin(mut o, mut f)
+  var cnd: [*]i32 = []
+  ig(mut cnd, i)
+  ig(mut cnd, nL)
+  io(mut cnd, O.I32_LT_U)
+  loopTest(mut o, mut f, cnd)
+  loopBodyBegin(mut o, mut f)
+  decodeChar(mut o, a, i, k, cp)
+  stmtsInto(mut o, mut p, mut t, mut m, mut g, mut f, start, n)
+  var stp: [*]i32 = []
+  ig(mut stp, i)
+  ig(mut stp, k)
+  io(mut stp, O.I32_ADD)
+  iset(mut stp, i)
+  loopEnd(mut o, mut f, stp)
+}
+
+fn chainInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, start: i32,
+  n: i32, i: i32, acc: Acc,
+) {
+  let arm = p.arms[start + i]
+  if i == n - 1 || alwaysMatches(mut p, arm.pat) {
+    bindPat(mut o, mut p, mut t, mut f, arm.pat, acc)
+    stmtsInto(mut o, mut p, mut t, mut m, mut g, mut f, arm.body, arm.n)
+    return
+  }
+  testPat(mut o, mut p, mut t, arm.pat, acc)
+  iif(mut o)
+  pushLabel(mut f, LAB_OTHER)
+  bindPat(mut o, mut p, mut t, mut f, arm.pat, acc)
+  stmtsInto(mut o, mut p, mut t, mut m, mut g, mut f, arm.body, arm.n)
+  popLabel(mut f)
+  // 后面的分支一条指令都不生成时，参考实现的 else 是空数组，不写 0x05；先生成到临时流再判断。
+  var rest: [*]i32 = []
+  pushLabel(mut f, LAB_OTHER)
+  chainInto(mut rest, mut p, mut t, mut m, mut g, mut f, start, n, i + 1, acc)
+  popLabel(mut f)
+  if len(rest) > 0 {
+    ielse(mut o)
+    cat(mut o, rest)
+  }
+  iend(mut o)
+}
+
+fn matchInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, arg: i32,
+  astart: i32, an: i32,
+) {
+  let ty = Tir.tyOf(mut p, arg)
+  if L.scalarLike(mut t, ty) {
+    let tv = newLocal(mut f, W.I32)
+    valueInto(mut o, mut p, mut t, mut m, mut g, mut f, arg)
+    iset(mut o, tv)
+    chainInto(
+      mut o, mut p, mut t, mut m, mut g, mut f, astart, an, 0,
+      Acc{k: 0, base: tv, off: 0, ty: ty},
+    )
+    return
+  }
+  let base = newLocal(mut f, W.I32)
+  let aoff = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, arg)
+  iset(mut o, base)
+  chainInto(
+    mut o, mut p, mut t, mut m, mut g, mut f, astart, an, 0,
+    Acc{k: 1, base: base, off: aoff, ty: ty},
+  )
+}
+
+fn stmtInto(
+  mut o: [*]i32, mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut f: F, st: i32,
+) {
+  match p.stmts[st].body {
+    Tir.StmtBody.Let(slot, init) => {
+      if f.locK[slot] == LOC_REG {
+        valueInto(mut o, mut p, mut t, mut m, mut g, mut f, init)
+        iset(mut o, f.locA[slot])
+        return
+      }
+      if L.hasVec(mut t, Tir.tyOf(mut p, init)) {
+        var bc: [*]i32 = []
+        ig(mut bc, f.fp)
+        setOwnedInto(mut o, mut p, mut t, mut m, mut g, mut f, init, bc, f.locA[slot])
+        return
+      }
+      storeInto(
+        mut o, mut p, mut t, mut m, mut g, mut f, init, Dst{base: f.fp, off: f.locA[slot]},
+      )
+    }
+    Tir.StmtBody.Assign(_, _, _, _) => assignInto(mut o, mut p, mut t, mut m, mut g, mut f, st)
+    Tir.StmtBody.Expr(e) => {
+      if isTrap(mut p, e) {
+        io(mut o, O.UNREACHABLE)
+        return
+      }
+      let ety = Tir.tyOf(mut p, e)
+      if ety != T.UNIT && !L.scalarLike(mut t, ety) {
+        let off = alloc(mut f, L.sizeOf(mut t, ety))
+        storeInto(mut o, mut p, mut t, mut m, mut g, mut f, e, Dst{base: f.fp, off: off})
+        return
+      }
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, e)
+      if ety != T.UNIT { io(mut o, O.DROP) }
+    }
+    Tir.StmtBody.If(c, ts, tn, es, en) => {
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, c)
+      iif(mut o)
+      pushLabel(mut f, LAB_OTHER)
+      stmtsInto(mut o, mut p, mut t, mut m, mut g, mut f, ts, tn)
+      popLabel(mut f)
+      // 参考实现的 IR 里 else 是空的就不写 0x05（参考实现: if (ins.else.length)），
+      // 而“语句非空但一条指令都不生成”也会是空，所以先把 else 生成到临时流里再看长度。
+      var ecode: [*]i32 = []
+      pushLabel(mut f, LAB_OTHER)
+      stmtsInto(mut ecode, mut p, mut t, mut m, mut g, mut f, es, en)
+      popLabel(mut f)
+      if Code.hasInstr(ecode, E.LINE_MARK) {
+        ielse(mut o)
+        cat(mut o, ecode)
+      }
+      iend(mut o)
+    }
+    Tir.StmtBody.While(c, bs, bn) => {
+      var cnd: [*]i32 = []
+      valueInto(mut cnd, mut p, mut t, mut m, mut g, mut f, c)
+      loopBegin(mut o, mut f)
+      loopTest(mut o, mut f, cnd)
+      loopBodyBegin(mut o, mut f)
+      stmtsInto(mut o, mut p, mut t, mut m, mut g, mut f, bs, bn)
+      var stp: [*]i32 = []
+      loopEnd(mut o, mut f, stp)
+    }
+    Tir.StmtBody.Range(slot, lo, hi, signed, bs, bn) => {
+      let idx = f.locA[slot]
+      let hiL = newLocal(mut f, W.I32)
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, lo)
+      iset(mut o, idx)
+      valueInto(mut o, mut p, mut t, mut m, mut g, mut f, hi)
+      iset(mut o, hiL)
+      loopBegin(mut o, mut f)
+      var cnd: [*]i32 = []
+      ig(mut cnd, idx)
+      ig(mut cnd, hiL)
+      if signed { io(mut cnd, O.I32_LT_S) } else { io(mut cnd, O.I32_LT_U) }
+      loopTest(mut o, mut f, cnd)
+      loopBodyBegin(mut o, mut f)
+      stmtsInto(mut o, mut p, mut t, mut m, mut g, mut f, bs, bn)
+      var stp: [*]i32 = []
+      ig(mut stp, idx)
+      ic(mut stp, 1)
+      io(mut stp, O.I32_ADD)
+      iset(mut stp, idx)
+      loopEnd(mut o, mut f, stp)
+    }
+    Tir.StmtBody.Each(slot, seq, bs, bn) => {
+      eachInto(mut o, mut p, mut t, mut m, mut g, mut f, slot, seq, bs, bn)
+    }
+    Tir.StmtBody.Chars(slot, seq, bs, bn) => {
+      charsInto(mut o, mut p, mut t, mut m, mut g, mut f, slot, seq, bs, bn)
+    }
+    Tir.StmtBody.Match(arg, astart, an, _) => {
+      matchInto(mut o, mut p, mut t, mut m, mut g, mut f, arg, astart, an)
+    }
+    Tir.StmtBody.Return(e) => {
+      if e >= 0 {
+        let ety = Tir.tyOf(mut p, e)
+        if L.hasVec(mut t, ety) && isLocal(mut p, e) {
+          // 把整个值搬给调用者，本地的清零，出口就不会再释放这些缓冲区
+          let src = addrInto(mut o, mut p, mut t, mut m, mut g, mut f, e)
+          let sb = newLocal(mut f, W.I32)
+          iset(mut o, sb)
+          let size = L.sizeOf(mut t, ety)
+          copyInto(
+            mut o, mut f, Dst{base: f.destParam, off: 0}, Dst{base: sb, off: src}, size,
+          )
+          zeroFillInto(mut o, mut f, sb, src, size)
+        } else if f.retLocal >= 0 {
+          valueInto(mut o, mut p, mut t, mut m, mut g, mut f, e)
+          iset(mut o, f.retLocal)
+        } else {
+          storeInto(
+            mut o, mut p, mut t, mut m, mut g, mut f, e, Dst{base: f.destParam, off: 0},
+          )
+        }
+      }
+      ibr(mut o, depthTo(mut f, LAB_EXIT))
+    }
+    Tir.StmtBody.Break => ibr(mut o, depthTo(mut f, LAB_BREAK))
+    Tir.StmtBody.Continue => ibr(mut o, depthTo(mut f, LAB_CONT))
+    Tir.StmtBody.Block(bs, bn) => {
+      stmtsInto(mut o, mut p, mut t, mut m, mut g, mut f, bs, bn)
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 扫出要放进帧的局部变量
+
+fn scanCallArgs(mut p: Tir.Tir, mut f: F, start: i32, n: i32) {
+  for i in 0..n {
+    let a = p.args[start + i]
+    if a.isMut {
+      match p.exprs[a.e] {
+        Tir.Expr.Local(_, slot) => {
+          if slot >= p.fns[f.id].nparams && !hasSlot(mut f, slot) {
+            vec.push(mut f.slots, slot)
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+fn scanExpr(mut p: Tir.Tir, mut f: F, e: i32) {
+  match p.exprs[e] {
+    Tir.Expr.Call(_, _, start, n) => scanCallArgs(mut p, mut f, start, n)
+    Tir.Expr.CallI(_, _, start, n) => scanCallArgs(mut p, mut f, start, n)
+    _ => {}
+  }
+  var ch: [*]i32 = []
+  childExprs(mut ch, mut p, e)
+  for i in 0..len(ch) { scanExpr(mut p, mut f, ch[i]) }
+}
+
+fn scanStmt(mut p: Tir.Tir, mut f: F, st: i32) {
+  match p.stmts[st].body {
+    Tir.StmtBody.Let(_, init) => scanExpr(mut p, mut f, init)
+    Tir.StmtBody.Assign(target, value, _, _) => {
+      scanExpr(mut p, mut f, target)
+      scanExpr(mut p, mut f, value)
+    }
+    Tir.StmtBody.Expr(e) => scanExpr(mut p, mut f, e)
+    Tir.StmtBody.If(c, ts, tn, es, en) => {
+      scanExpr(mut p, mut f, c)
+      scanRange(mut p, mut f, ts, tn)
+      if en > 0 { scanRange(mut p, mut f, es, en) }
+    }
+    Tir.StmtBody.While(c, bs, bn) => {
+      scanExpr(mut p, mut f, c)
+      scanRange(mut p, mut f, bs, bn)
+    }
+    Tir.StmtBody.Range(_, lo, hi, _, bs, bn) => {
+      scanExpr(mut p, mut f, lo)
+      scanExpr(mut p, mut f, hi)
+      scanRange(mut p, mut f, bs, bn)
+    }
+    Tir.StmtBody.Each(_, seq, bs, bn) => {
+      scanExpr(mut p, mut f, seq)
+      scanRange(mut p, mut f, bs, bn)
+    }
+    Tir.StmtBody.Chars(_, seq, bs, bn) => {
+      scanExpr(mut p, mut f, seq)
+      scanRange(mut p, mut f, bs, bn)
+    }
+    Tir.StmtBody.Match(arg, astart, an, _) => {
+      scanExpr(mut p, mut f, arg)
+      for i in 0..an {
+        let a = p.arms[astart + i]
+        scanRange(mut p, mut f, a.body, a.n)
+      }
+    }
+    Tir.StmtBody.Return(e) => {
+      if e >= 0 { scanExpr(mut p, mut f, e) }
+    }
+    _ => {}
+  }
+}
+
+fn scanRange(mut p: Tir.Tir, mut f: F, start: i32, n: i32) {
+  for i in 0..n { scanStmt(mut p, mut f, p.lists[start + i]) }
+}
+
+// ---------------------------------------------------------------- 一个函数
+
+fn frameErr(mut s: S.Strs, name: i32, frame: i32, stackBytes: i32) [*]u8 {
+  var msg: [*]u8 = []
+  S.append(mut s, name, mut msg)
+  Text.append(mut msg, ": its locals need ")
+  let a = Text.fromInt(frame)
+  Text.append(mut msg, a)
+  Text.append(mut msg, " bytes of stack but the whole stack is ")
+  let b = Text.fromInt(stackBytes)
+  Text.append(mut msg, b)
+  Text.append(
+    mut msg, " bytes; make the arrays smaller, use a [*]T on the heap, or raise stackBytes",
+  )
+  return msg
+}
+
+fn genFn(mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut s: S.Strs, id: i32) bool {
+  var fdef = p.fns[id]
+  var ps: [*]i32 = []
+  var rs: [*]i32 = []
+  sigOfFn(mut ps, mut rs, mut t, mut p, id)
+  var f = F{
+    id: id, locals: [], locK: [], locA: [], locB: [], nparams: len(ps), frame: 0, fp: 0,
+    retLocal: -1, destParam: -1, line: 0, labels: [], slots: [], frames: [], copyFn: g.copyFn,
+    allocFn: g.allocFn, freeFn: g.freeFn, reserveFn: g.reserveFn, vcopyFn: g.vcopyFn,
+  }
+  for slot in 0..fdef.nlocals {
+    vec.push(mut f.locK, LOC_REG)
+    vec.push(mut f.locA, 0)
+    vec.push(mut f.locB, 0)
+  }
+  var w = 0
+  if fdef.ret != T.UNIT && !L.scalarLike(mut t, fdef.ret) {
+    f.destParam = w
+    w += 1
+  }
+  for i in 0..fdef.nparams {
+    let prm = p.params[fdef.params + i]
+    let k = T.kind(mut t, prm.ty)
+    if k == T.K_SLICE || k == T.K_STR {
+      f.locK[prm.slot] = LOC_VIEW
+      f.locA[prm.slot] = w
+      f.locB[prm.slot] = w + 1
+      w += 2
+    } else if prm.isMut || !L.scalarLike(mut t, prm.ty) {
+      f.locK[prm.slot] = LOC_PTR
+      f.locA[prm.slot] = w
+      w += 1
+    } else {
+      f.locK[prm.slot] = LOC_REG
+      f.locA[prm.slot] = w
+      w += 1
+    }
+  }
+  let fpv = newLocal(mut f, W.I32)
+  f.fp = fpv
+  if len(rs) > 0 {
+    let rl = newLocal(mut f, rs[0])
+    f.retLocal = rl
+  }
+  // 被 mut 传出去的标量局部变量放进帧里
+  for i in 0..fdef.nbody {
+    let st = p.lists[fdef.body + i]
+    scanStmt(mut p, mut f, st)
+  }
+  for slot in fdef.nparams..fdef.nlocals {
+    let lty = p.lists[fdef.locals + slot]
+    if !L.scalarLike(mut t, lty) {
+      let off = alloc(mut f, L.sizeOf(mut t, lty))
+      f.locK[slot] = LOC_FRAME
+      f.locA[slot] = off
+    } else if hasSlot(mut f, slot) {
+      let off = alloc(mut f, 4)
+      f.locK[slot] = LOC_FRAME
+      f.locA[slot] = off
+    } else {
+      let idx = newLocal(mut f, valType(mut t, lty))
+      f.locK[slot] = LOC_REG
+      f.locA[slot] = idx
+    }
+  }
+  pushLabel(mut f, LAB_EXIT)
+  var body: [*]i32 = []
+  for i in 0..fdef.nbody {
+    let st = p.lists[fdef.body + i]
+    stmtMarked(mut body, mut p, mut t, mut m, mut g, mut f, st)
+  }
+  popLabel(mut f)
+  // 拥有 [*]T 的局部变量（不含参数，那是调用者的）：入口整个清零，出口深释放
+  var ownOff: [*]i32 = []
+  var ownTy: [*]i32 = []
+  for slot in fdef.nparams..fdef.nlocals {
+    let lty = p.lists[fdef.locals + slot]
+    if L.hasVec(mut t, lty) {
+      vec.push(mut ownOff, f.locA[slot])
+      vec.push(mut ownTy, lty)
+    }
+  }
+  let stackBytes = p.stackTop - p.dataEnd
+  if f.frame > stackBytes {
+    g.errText = frameErr(mut s, fdef.name, f.frame, stackBytes)
+    return false
+  }
+  var out: [*]i32 = []
+  // 序言属于函数的第一行：栈溢出的陷阱就出在这里，报“Main.r line 2”，不是只有函数名
+  var firstLine = 0
+  if g.lines && f.frame > 0 {
+    var k = 0
+    while firstLine == 0 && k < fdef.nbody {
+      firstLine = p.stmts[p.lists[fdef.body + k]].line
+      k += 1
+    }
+    if firstLine > 0 { vec.push(mut out, E.LINE_MARK + firstLine) }
+  }
+  if f.frame > 0 {
+    iglobal(mut out, SP)
+    ic(mut out, f.frame)
+    io(mut out, O.I32_SUB)
+    itee(mut out, f.fp)
+    ic(mut out, p.dataEnd)
+    io(mut out, O.I32_LT_U)
+    trapIf(mut out)
+    ig(mut out, f.fp)
+    isetGlobal(mut out, SP)
+    if firstLine > 0 { vec.push(mut out, E.LINE_MARK) }
+  }
+  for i in 0..len(ownOff) {
+    zeroFillInto(mut out, mut f, f.fp, ownOff[i], L.sizeOf(mut t, ownTy[i]))
+  }
+  iblock(mut out)
+  cat(mut out, body)
+  iend(mut out)
+  for i in 0..len(ownOff) {
+    releaseInto(mut out, mut p, mut t, mut f, ownTy[i], f.fp, ownOff[i])
+  }
+  if f.frame > 0 {
+    ig(mut out, f.fp)
+    ic(mut out, f.frame)
+    io(mut out, O.I32_ADD)
+    isetGlobal(mut out, SP)
+  }
+  if f.retLocal >= 0 { ig(mut out, f.retLocal) }
+  let tyIdx = W.typeIndex(mut m, ps, rs)
+  let wf = W.Func{ty: tyIdx, locals: vec.copy(f.locals), name: fdef.name, body: move out, lines: []}
+  vec.push(mut m.funcs, move wf)
+  return true
+}
+
+// ---------------------------------------------------------------- 模块
+
+fn copyBody() [*]i32 {
+  var b: [*]i32 = []
+  iblock(mut b)
+  iloop(mut b)
+  ig(mut b, 2)
+  io(mut b, O.I32_EQZ)
+  ibrIf(mut b, 1)
+  ig(mut b, 0)
+  ig(mut b, 1)
+  iload(mut b, MK_I32, 0)
+  istore(mut b, MK_I32, 0)
+  ig(mut b, 0)
+  ic(mut b, 4)
+  io(mut b, O.I32_ADD)
+  iset(mut b, 0)
+  ig(mut b, 1)
+  ic(mut b, 4)
+  io(mut b, O.I32_ADD)
+  iset(mut b, 1)
+  ig(mut b, 2)
+  ic(mut b, 4)
+  io(mut b, O.I32_SUB)
+  iset(mut b, 2)
+  ibr(mut b, 0)
+  iend(mut b)
+  iend(mut b)
+  return b
+}
+
+fn build(mut p: Tir.Tir, mut t: T.Tys, mut m: W.Module, mut g: G, mut s: S.Strs) bool {
+  let nfns = len(p.fns)
+  for i in 0..nfns { vec.push(mut g.index, 0) }
+  var nexterns = 0
+  for i in 0..nfns {
+    if p.fns[i].isExtern { nexterns += 1 }
+  }
+  var e = 0
+  var d = 0
+  for i in 0..nfns {
+    if p.fns[i].isExtern {
+      g.index[i] = e
+      e += 1
+    } else {
+      g.index[i] = nexterns + d
+      d += 1
+    }
+  }
+  let host = S.intern(mut s, "host")
+  for i in 0..nfns {
+    if p.fns[i].isExtern {
+      var ps: [*]i32 = []
+      var rs: [*]i32 = []
+      sigOfFn(mut ps, mut rs, mut t, mut p, i)
+      vec.push(
+        mut m.imports, W.Import{module: host, name: p.fns[i].name, ty: W.typeIndex(mut m, ps, rs)},
+      )
+    }
+  }
+  g.copyFn = nexterns + d
+  g.allocFn = g.copyFn + 1
+  g.freeFn = g.copyFn + 2
+  g.reserveFn = g.copyFn + 3
+  g.vcopyFn = g.copyFn + 4
+  for i in 0..nfns {
+    if !p.fns[i].isExtern {
+      if !genFn(mut p, mut t, mut m, mut g, mut s, i) { return false }
+    }
+  }
+  // $copy(dst, src, n)：n 是 4 的倍数，逐字复制
+  var three: [*]i32 = []
+  vec.push(mut three, W.I32)
+  vec.push(mut three, W.I32)
+  vec.push(mut three, W.I32)
+  var noRes: [*]i32 = []
+  let copyTy = W.typeIndex(mut m, three, noRes)
+  let copyName = S.intern(mut s, "$copy")
+  var cbody = copyBody()
+  vec.push(
+    mut m.funcs,
+    W.Func{ty: copyTy, locals: [], name: copyName, body: move cbody, lines: []},
+  )
+  if p.usesVec {
+    var one: [*]i32 = []
+    vec.push(mut one, W.I32)
+    var two: [*]i32 = []
+    vec.push(mut two, W.I32)
+    vec.push(mut two, W.I32)
+    var four: [*]i32 = []
+    vec.push(mut four, W.I32)
+    vec.push(mut four, W.I32)
+    vec.push(mut four, W.I32)
+    vec.push(mut four, W.I32)
+    let tAlloc = W.typeIndex(mut m, one, one)
+    let tFree = W.typeIndex(mut m, two, noRes)
+    let tReserve = W.typeIndex(mut m, two, noRes)
+    let tVcopy = W.typeIndex(mut m, four, noRes)
+    let fns = Heap.Fns{
+      copy: g.copyFn, alloc: g.allocFn, free: g.freeFn, reserve: g.reserveFn, vcopy: g.vcopyFn,
+    }
+    let hty = Heap.Types{alloc: tAlloc, free: tFree, reserve: tReserve, vcopy: tVcopy}
+    var hf = Heap.funcs(p.stackTop, fns, hty, mut s)
+    var tmp: [*]W.Func = []
+    while len(hf) > 0 { vec.push(mut tmp, vec.pop(mut hf)) }
+    while len(tmp) > 0 { vec.push(mut m.funcs, vec.pop(mut tmp)) }
+  }
+  vec.push(
+    mut m.globals, W.Global{ty: W.I32, isMut: true, init: p.stackTop},
+  )
+  if p.usesVec {
+    vec.push(
+      mut m.globals, W.Global{ty: W.I32, isMut: true, init: p.stackTop + HEAP_LISTS},
+    )
+  }
+  m.hasMem = true
+  m.memMin = p.pages
+  if p.usesVec {
+    m.hasMax = true
+    m.memMax = p.maxPages
+  }
+  if len(p.table) > 0 {
+    m.hasTable = true
+    for i in 0..len(p.table) { vec.push(mut m.table, g.index[p.table[i]]) }
+  }
+  // 数据段：模块变量的初值 + 字符串
+  var data: [*]u8 = []
+  for i in 0..(p.dataEnd - DATA_BASE) { vec.push(mut data, 0) }
+  for i in 0..len(p.globals) {
+    let gl = p.globals[i]
+    L.encode(mut t, mut data, gl.addr - DATA_BASE, gl.ty, p.cvals, gl.init)
+  }
+  for i in 0..len(p.strings) {
+    data[p.strBase - DATA_BASE + i] = p.strings[i]
+  }
+  // 线性内存本来就是零，所以数据段在 64 字节以上的零段处断开、跳过
+  var i = 0
+  let dataLen = len(data)
+  while i < dataLen {
+    if data[i] == 0 {
+      i += 1
+      continue
+    }
+    var end = i
+    var j = i
+    while j < dataLen && j - end < ZERO_RUN {
+      if data[j] != 0 { end = j + 1 }
+      j += 1
+    }
+    var seg: [*]u8 = []
+    for k in i..end { vec.push(mut seg, data[k]) }
+    vec.push(mut m.data, W.DataSeg{offset: DATA_BASE + i, bytes: move seg})
+    i = end
+  }
+  let memName = S.intern(mut s, "memory")
+  vec.push(mut m.exports, W.Export{name: memName, kind: 2, index: 0})
+  let mainFull = S.intern(mut s, "Main.main")
+  let mainShort = S.intern(mut s, "main")
+  for i in 0..nfns {
+    if p.fns[i].exported && !p.fns[i].isExtern {
+      vec.push(
+        mut m.exports,
+        W.Export{name: p.fns[i].name, kind: 0, index: g.index[i]},
+      )
+      if p.fns[i].name == mainFull {
+        vec.push(mut m.exports, W.Export{name: mainShort, kind: 0, index: g.index[i]})
+      }
+    }
+  }
+  return true
+}
+
+/// 入口：把一个 Tir 生成为 .wasm 的字节（与参考实现的 encode(compilePhyxToWasm(p)) 逐字节相同）。
+pub fn gen(mut p: Tir.Tir, mut t: T.Tys, mut s: S.Strs, lines: bool, mut out: [*]u8) R.R {
+  var m = W.newModule()
+  var g = G{
+    index: [], copyFn: -1, allocFn: -1, freeFn: -1, reserveFn: -1, vcopyFn: -1, table: [],
+    errText: [], lines: lines,
+  }
+  if !build(mut p, mut t, mut m, mut g, mut s) {
+    return Diag.fail(-1, 0, g.errText)
+  }
+  let words = W.flatten(mut m, mut s)
+  let bytes = W.wordsToBytes(words)
+  let wasm = E.encode(bytes)
+  for i in 0..len(wasm) { vec.push(mut out, wasm[i]) }
+  return Diag.ok(0)
+}

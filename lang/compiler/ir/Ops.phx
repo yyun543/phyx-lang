@@ -1,0 +1,106 @@
+/*
+ * Ops：Wasm 指令的操作码。
+ *
+ * 编译器里的“数值运算”（Tir 的 Op）就用 Wasm 操作码本身表示，所以代码生成不需要再查表：
+ * 一条没有立即数的指令占一个字，值就是操作码字节。0xFC 前缀的饱和转换占一个字 0xFC00 | 子操作码，
+ * 输出时拆成 0xFC 和子操作码两个字（见 gen/Gen.phx）。
+ *
+ *   Ops.I32_ADD = 0x6a      Ops.I32_TRUNC_SAT_F32_S = 0xFC00      Ops.I32_LOAD = 0x28
+ */
+
+pub const UNREACHABLE: i32 = 0x00
+pub const NOP: i32 = 0x01
+pub const RETURN: i32 = 0x0f
+pub const DROP: i32 = 0x1a
+pub const SELECT: i32 = 0x1b
+pub const I32_EQZ: i32 = 0x45
+pub const I32_EQ: i32 = 0x46
+pub const I32_NE: i32 = 0x47
+pub const I32_LT_S: i32 = 0x48
+pub const I32_LT_U: i32 = 0x49
+pub const I32_GT_S: i32 = 0x4a
+pub const I32_GT_U: i32 = 0x4b
+pub const I32_LE_S: i32 = 0x4c
+pub const I32_LE_U: i32 = 0x4d
+pub const I32_GE_S: i32 = 0x4e
+pub const I32_GE_U: i32 = 0x4f
+pub const F32_EQ: i32 = 0x5b
+pub const F32_NE: i32 = 0x5c
+pub const F32_LT: i32 = 0x5d
+pub const F32_GT: i32 = 0x5e
+pub const F32_LE: i32 = 0x5f
+pub const F32_GE: i32 = 0x60
+pub const I32_CLZ: i32 = 0x67
+pub const I32_CTZ: i32 = 0x68
+pub const I32_POPCNT: i32 = 0x69
+pub const I32_ADD: i32 = 0x6a
+pub const I32_SUB: i32 = 0x6b
+pub const I32_MUL: i32 = 0x6c
+pub const I32_DIV_S: i32 = 0x6d
+pub const I32_DIV_U: i32 = 0x6e
+pub const I32_REM_S: i32 = 0x6f
+pub const I32_REM_U: i32 = 0x70
+pub const I32_AND: i32 = 0x71
+pub const I32_OR: i32 = 0x72
+pub const I32_XOR: i32 = 0x73
+pub const I32_SHL: i32 = 0x74
+pub const I32_SHR_S: i32 = 0x75
+pub const I32_SHR_U: i32 = 0x76
+pub const I32_ROTL: i32 = 0x77
+pub const I32_ROTR: i32 = 0x78
+pub const F32_ABS: i32 = 0x8b
+pub const F32_NEG: i32 = 0x8c
+pub const F32_CEIL: i32 = 0x8d
+pub const F32_FLOOR: i32 = 0x8e
+pub const F32_TRUNC: i32 = 0x8f
+pub const F32_NEAREST: i32 = 0x90
+pub const F32_SQRT: i32 = 0x91
+pub const F32_ADD: i32 = 0x92
+pub const F32_SUB: i32 = 0x93
+pub const F32_MUL: i32 = 0x94
+pub const F32_DIV: i32 = 0x95
+pub const F32_MIN: i32 = 0x96
+pub const F32_MAX: i32 = 0x97
+pub const F32_COPYSIGN: i32 = 0x98
+pub const I32_TRUNC_F32_S: i32 = 0xa8
+pub const I32_TRUNC_F32_U: i32 = 0xa9
+pub const F32_CONVERT_I32_S: i32 = 0xb2
+pub const F32_CONVERT_I32_U: i32 = 0xb3
+pub const I32_REINTERPRET_F32: i32 = 0xbc
+pub const F32_REINTERPRET_I32: i32 = 0xbe
+pub const I32_EXTEND8_S: i32 = 0xc0
+pub const I32_EXTEND16_S: i32 = 0xc1
+pub const I32_TRUNC_SAT_F32_S: i32 = 0xfc00
+pub const I32_TRUNC_SAT_F32_U: i32 = 0xfc01
+
+// 访存指令（立即数是 align 和 offset）
+pub const I32_LOAD: i32 = 0x28
+pub const F32_LOAD: i32 = 0x2a
+pub const I32_LOAD8_S: i32 = 0x2c
+pub const I32_LOAD8_U: i32 = 0x2d
+pub const I32_LOAD16_S: i32 = 0x2e
+pub const I32_LOAD16_U: i32 = 0x2f
+pub const I32_STORE: i32 = 0x36
+pub const F32_STORE: i32 = 0x38
+pub const I32_STORE8: i32 = 0x3a
+pub const I32_STORE16: i32 = 0x3b
+
+// 结构化控制和其他有立即数的指令
+pub const BLOCK: i32 = 0x02
+pub const LOOP: i32 = 0x03
+pub const IF: i32 = 0x04
+pub const ELSE: i32 = 0x05
+pub const END: i32 = 0x0b
+pub const BR: i32 = 0x0c
+pub const BR_IF: i32 = 0x0d
+pub const CALL: i32 = 0x10
+pub const CALL_INDIRECT: i32 = 0x11
+pub const LOCAL_GET: i32 = 0x20
+pub const LOCAL_SET: i32 = 0x21
+pub const LOCAL_TEE: i32 = 0x22
+pub const GLOBAL_GET: i32 = 0x23
+pub const GLOBAL_SET: i32 = 0x24
+pub const MEMORY_SIZE: i32 = 0x3f
+pub const MEMORY_GROW: i32 = 0x40
+pub const I32_CONST: i32 = 0x41
+pub const F32_CONST: i32 = 0x43

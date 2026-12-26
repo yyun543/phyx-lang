@@ -1,0 +1,44 @@
+/*
+ * phx files [目录]：把项目的 .phx 文件列表写进项目根的 phx.files（每行一个相对路径，按字节序）。
+ * 只能在能列目录的宿主上运行（Linux、macOS 的可执行文件可以；QEMU 的 semihosting 不能列目录，那里 phx 靠这份清单找文件）。
+ * 已经有清单时先看它是否就是当前的列表：是就什么也不写，否则覆盖。输出一行 `phx.files: N files`。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Args = cli/Args
+use Project = cli/Project
+use Report = cli/Report
+use Source = tool/Source
+
+pub fn run(mut a: Args.Args) i32 {
+  var dir: [*]u8 = []
+  if len(a.rest) > 0 { dir = vec.copy(a.rest[0]) }
+  // 先不读已有清单：直接列目录
+  var root = vec.copy(dir)
+  if len(dir) == 0 { root = vec.copy(".") }
+  if !Sys.canList() { return Report.usage("this host cannot list directories, so phx files cannot run here; run it on Linux or macOS") }
+  if !Sys.isDir(root) {
+    let why = Text.concat(root, " is not a directory")
+    return Report.usage(why)
+  }
+  let lpath = Sys.join(root, "phx.files")
+  var files = Source.Files{rel: [], src: []}
+  Project.collect(mut files, root)
+  if len(files.rel) == 0 {
+    let t = Text.concat("no .phx files under ", root)
+    return Report.usage(t)
+  }
+  let want = Project.listing(mut files)
+  var have: [*]u8 = []
+  if Sys.fileSize(lpath) >= 0 { have = Sys.readAll(lpath) }
+  if !Text.eq(have, want) {
+    let w = Sys.writeFile(lpath, want)
+    if w < 0 { return Report.ioError("write", lpath) }
+  }
+  var t = vec.copy("phx.files: ")
+  let n = Text.fromInt(len(files.rel))
+  Text.append(mut t, n)
+  Text.append(mut t, " files")
+  Sys.line(t)
+  return Report.OK
+}

@@ -1,0 +1,84 @@
+/*
+ * phx build [目录] -o 文件.wasm：编译成 .wasm（调试信息不进文件，除非 -g），打印 `文件: N bytes`。
+ * 加 --target 时 -o 写的是目标文件：rv32 / aarch64 是裸机平坦镜像（在 QEMU 里运行），aarch64-linux 是 Linux 用户态的静态 ELF。
+ * --ram 是线性内存的 MiB 数，编译时就定死了（程序不能自己要更多）。堆用完时生成的代码陷阱 unreachable，进程以 129 退出，没有别的信息；
+ * 所以把 phx 自己（入口 cli/Phx.main）编成目标文件时，--ram 低于 MIN_PHX_RAM 就拒绝并说明改法。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Args = cli/Args
+use Project = cli/Project
+use Compile = cli/Compile
+use Report = cli/Report
+use Common = cli/Common
+use Exec = cli/Exec
+use Target = cli/Target
+
+// phx 自己（cli/Phx.main）编成目标文件后，用它编一个项目要的内存。2026-11-15 实测：编 phyxc 到 wasm 要 56 MiB 以上，
+// 编原生版 phx 自己要 104 MiB 以上（100 失败，arm64-macos 和 x86_64-linux 一样）；源码变大这个数会涨，所以留余量
+const MIN_PHX_RAM: i32 = 128
+const PHX_ENTRY: str = "cli/Phx.main"
+
+fn tooLittleRam(entry: []u8, ram: i32) [*]u8 {
+  if ram >= MIN_PHX_RAM || !Text.eq(entry, PHX_ENTRY) { return [] }
+  var t = vec.copy("--ram ")
+  let n = Text.fromInt(ram)
+  Text.append(mut t, n)
+  Text.append(mut t, " is too little for cli/Phx.main: it is the compiler itself and runs out of memory (exit code 129) when it compiles a project; use --ram 160 or more")
+  return t
+}
+
+pub fn run(mut a: Args.Args) i32 {
+  let o = Args.value(mut a, "-o")
+  if !o.ok { return Report.usage("build needs -o <file.wasm>") }
+  var p = Common.open(mut a, true)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  var b = Compile.compile(mut p, false, false)
+  if !b.ok {
+    Sys.errLine(b.text)
+    return Report.PROBLEM
+  }
+  var bytes = vec.copy(b.wasm)
+  let target = Args.value(mut a, "--target")
+  if target.ok {
+    let tg = Target.parse(target.text)
+    if tg.cpu < 0 {
+      var msg = vec.copy("unknown target (targets: ")
+      let names = Target.listing()
+      Text.append(mut msg, names)
+      Text.append(mut msg, ")")
+      return Report.usage(msg)
+    }
+    let e = Common.entryOf(mut p, mut a)
+    if len(e.err) > 0 { return Report.usage(e.err) }
+    let bad = Common.checkEntry(mut b.st, e.name)
+    if len(bad) > 0 { return Report.usage(bad) }
+    var ram = 4
+    let rv = Args.value(mut a, "--ram")
+    if rv.ok {
+      ram = 0
+      for i in 0..len(rv.text) {
+        if rv.text[i] < '0' || rv.text[i] > '9' { return Report.usage("--ram needs a whole number of MiB") }
+        ram = ram * 10 + i32(rv.text[i]) - 48
+      }
+      if ram < 1 || ram > 1000 { return Report.usage("--ram needs a whole number of MiB between 1 and 1000") }
+    }
+    let little = tooLittleRam(e.name, ram)
+    if len(little) > 0 { return Report.usage(little) }
+    let img = Exec.buildImage(b.wasm, e.name, ram, tg)
+    if len(img.err) > 0 {
+      Sys.errLine(img.err)
+      return Report.PROBLEM
+    }
+    bytes = vec.copy(img.bytes)
+  }
+  let w = Sys.writeFile(o.text, bytes)
+  if w < 0 { return Report.ioError("write", o.text) }
+  var t = vec.copy(o.text)
+  Text.append(mut t, ": ")
+  let n = Text.fromInt(len(bytes))
+  Text.append(mut t, n)
+  Text.append(mut t, " bytes")
+  Sys.line(t)
+  return Report.OK
+}

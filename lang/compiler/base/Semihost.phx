@@ -1,0 +1,39 @@
+/*
+ * Semihost：semihosting 的操作号、打开模式和退出块（Arm Semihosting 规范，RISC-V 沿用）。
+ * 宿主调用的编码只写这一处：来宾一侧（sys/Sys）、RV32 翻译器的退出序列（backend/Translate）、
+ * Phyx 写的仿真器（cli/CmdVm）都从这里取。Node 一侧的 相关测试 是它的另一份实现，
+ * 由 相关测试 断言两边的数字相同。
+ *
+ * 参数块是一串小端 32 位字；块里的指针是来宾的绝对地址。
+ *   OPEN   (路径地址, 模式, 路径长度)           → 文件号，失败 -1
+ *   CLOSE  (文件号)                            → 0
+ *   WRITE  (文件号, 缓冲区地址, 字节数)          → 没写出的字节数
+ *   READ   (文件号, 缓冲区地址, 字节数)          → 没读到的字节数
+ *   FLEN   (文件号)                            → 文件字节数
+ *   GET_CMDLINE (缓冲区地址, 大小)              → 0；块的第二个字改成实际长度
+ *   READ_DIR (文件号, 缓冲区地址, 字节数, 空出 8 字节)  → 写入的字节数（0 表示读完），失败 < 0；缓冲区里是操作系统的目录记录
+ *   EXIT_EXTENDED (原因, 退出码)               → 不返回
+ */
+
+pub const OPEN: i32 = 1
+pub const CLOSE: i32 = 2
+pub const WRITE: i32 = 5
+pub const READ: i32 = 6
+pub const FLEN: i32 = 12
+pub const GET_CMDLINE: i32 = 21
+pub const EXIT_EXTENDED: i32 = 32
+// 读目录：Arm 规范把 0x100..0x1ff 留给应用自定义，QEMU 的 semihosting 不认它，所以只有能列目录的环境
+// （Linux、macOS 用户态，以及 Wasm 宿主）才会收到；其余环境上 Sys.dirent 返回 -1，sys/Sys 不会发这个操作
+pub const READ_DIR: i32 = 0x100
+
+// 打开模式（C 的 fopen 模式的编号）：rb、wb；打开 ":tt" 时 4 是标准输出、8 是标准错误
+pub const MODE_RB: i32 = 1
+pub const MODE_WB: i32 = 5
+pub const MODE_STDOUT: i32 = 4
+pub const MODE_STDERR: i32 = 8
+
+// EXIT_EXTENDED 的原因：ADP_Stopped_ApplicationExit。退出块 = {EXIT_REASON, 退出码}
+pub const EXIT_REASON: i32 = 0x20026
+
+// 陷阱时的退出码是 EXIT_TRAP_BASE + 陷阱码（shell 只看低 8 位，所以不用 256）
+pub const EXIT_TRAP_BASE: i32 = 128

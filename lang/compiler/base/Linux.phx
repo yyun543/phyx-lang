@@ -1,0 +1,23 @@
+/*
+ * Linux：Linux 用户态目标共用的系统调用号和打开标志。arm64 和 riscv64 用同一张“通用”系统调用表（asm-generic），
+ * 所以这两个处理器的 Linux 环境（a64/Posix、rv64/Linux）都从这里取数；x86-64 的号码不同，将来有自己的表。
+ */
+
+pub const SYS_OPENAT: i32 = 56
+pub const SYS_CLOSE: i32 = 57
+pub const SYS_LSEEK: i32 = 62
+pub const SYS_READ: i32 = 63
+pub const SYS_WRITE: i32 = 64
+pub const SYS_GETDENTS64: i32 = 61
+pub const SYS_EXIT_GROUP: i32 = 94
+
+// openat 的“当前目录”描述符 AT_FDCWD（-100）
+pub const AT_FDCWD: i32 = -100
+// 打开标志：O_WRONLY | O_CREAT | O_TRUNC；新建文件的权限 0644
+pub const O_WRONLY_CREAT_TRUNC: i32 = 0x241
+pub const FILE_MODE: i32 = 0x1a4
+pub const SEEK_SET: i32 = 0
+pub const SEEK_END: i32 = 2
+
+// getdents64 的目录记录：u64 ino、u64 off、u16 reclen（偏移 16）、u8 type（偏移 18），名字紧跟其后、以 NUL 结尾（各处理器相同）
+pub const DIRENT_TYPE: i32 = 18

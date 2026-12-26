@@ -1,0 +1,94 @@
+/*
+ * Main：phyxc 的驱动。读宿主的请求，依次跑 解析 → 模块展开 → 检查 → 代码生成，把结果发回宿主。
+ * 协议见 README.md「驱动的宿主协议」；宿主一侧是 相关测试。
+ *
+ * 一次进程只服务一次编译：请求读完、应答发出就返回。出错时应答第一个字节是 1，
+ * 后面是诊断文本，每条一行 `文件:行: 信息`，没有位置的只有信息，和 `phx check` 的输出相同。
+ */
+use Host = Host
+use Text = std/Text
+use Diag = base/Diag
+use R = base/R
+use State = sema/State
+use Source = tool/Source
+use Pipeline = driver/Pipeline
+
+// 读下一个请求的全部字节。没有请求了返回空（调用者先查 Host.peek）。
+fn recvAll() [*]u8 {
+  let n = Host.peek()
+  var raw: [*]u8 = []
+  var i = 0
+  while i < n {
+    vec.push(mut raw, 0)
+    i += 1
+  }
+  let got = Host.recv(mut raw)
+  if got < 0 { return [] }
+  return raw
+}
+
+fn word(b: []u8, at: i32) i32 {
+  let w = u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+  return i32(w)
+}
+
+// 把宿主发来的 nfiles 个文件（模块名、内容）收进内存；文件名是模块名加 .phx
+fn recvFiles(nfiles: i32) Source.Files {
+  var files = Source.Files{rel: [], src: []}
+  for k in 0..nfiles {
+    let name = recvAll()
+    var src = recvAll()
+    vec.push(mut files.rel, Text.concat(name, ".phx"))
+    vec.push(mut files.src, move src)
+  }
+  return files
+}
+
+// 整条流水线。成功时 .wasm 的字节追加进 out。
+fn compile(mut st: State.State, nfiles: i32, mut out: [*]u8) R.R {
+  var files = recvFiles(nfiles)
+  return Pipeline.compile(mut st, mut files, mut out)
+}
+
+fn showErrs(mut st: State.State, mut errs: Diag.Errs) [*]u8 {
+  var text: [*]u8 = []
+  vec.push(mut text, 1)
+  let shown = Diag.show(mut st.strs, mut errs)
+  Text.append(mut text, shown)
+  return text
+}
+
+pub fn main() i32 {
+  let head = recvAll()
+  if len(head) < 16 { return 1 }
+  var opts = State.newOpts()
+  opts.tests = (word(head, 0) & 1) != 0
+  opts.lines = (word(head, 0) & 2) != 0
+  let stack = word(head, 4)
+  if stack != 0 {
+    opts.hasStack = true
+    opts.stackBytes = stack
+  }
+  let maxPages = word(head, 8)
+  if maxPages != 0 {
+    opts.hasMaxPages = true
+    opts.maxPages = maxPages
+  }
+  let nfiles = word(head, 12)
+  var st = State.new(opts)
+  var wasm: [*]u8 = []
+  vec.push(mut wasm, 0)
+  let r = compile(mut st, nfiles, mut wasm)
+  match move r {
+    R.R.Ok(v) => {
+      Host.send(wasm)
+      return 0
+    }
+    R.R.Err(list) => {
+      var errs = move list
+      let text = showErrs(mut st, mut errs)
+      Host.send(text)
+      return 1
+    }
+  }
+}

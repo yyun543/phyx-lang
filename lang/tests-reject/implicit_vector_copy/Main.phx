@@ -1,0 +1,5 @@
+pub fn main() i32 {
+  var a: [*]i32 = []
+  let b = a
+  return len(b)
+}

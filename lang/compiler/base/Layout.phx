@@ -1,0 +1,40 @@
+/*
+ * Layout：64 位目标（AArch64、RV64、x86-64）共用的平坦镜像布局和 macOS 的分段布局。数字只写这一处，各目标的 Abi 引用它，
+ * 所以 Wasm 线性内存、栈、入口参数在三个处理器上的相对位置完全一致。
+ *
+ * 低地址起：代码区 → 栈（向下长，栈顶 STACK_TOP）→ 宿主页 HOST_PAGE（4 KiB）→ 入口参数 ARGS → 线性内存 MEM_BASE。
+ * 没有邮箱：入口返回或陷阱都退出进程（退出码 = 返回值的低 8 位；陷阱 = 128 + 陷阱码）。
+ * 宿主页归运行环境使用：裸机上放页表（AArch64，要 4 KiB 对齐），Linux 上放内核给的初始 sp（argc/argv 在那里）。
+ * 镜像装入地址和 shift（见 base/CodeArea）都是 1 MiB 的整数倍，所以对齐自然成立。
+ */
+
+pub const STACK_TOP: i32 = 0xfe000
+pub const HOST_PAGE: i32 = 0xfe000
+// 入口函数的参数（每个 4 字节，最多 48 个）
+pub const ARGS: i32 = 0xff000
+// Wasm 线性内存的第 0 字节
+pub const MEM_BASE: i32 = 0x100000
+pub const PAGE: i32 = 65536
+// Linux 用户态：静态 ELF 的装载地址（64 KiB 对齐，兼容 4 KiB 和 64 KiB 页的内核；低 64 KiB 内核不让映射）
+pub const LINUX_BASE: i32 = 0x400000
+// 线性内存基址往回数到宿主页的字节数：位置无关的函数体靠它从线性内存基址寄存器找到宿主页
+pub const HOST_BELOW_MEM: i32 = MEM_BASE - HOST_PAGE
+
+// macOS 用户态：Mach-O 的 __TEXT 是只读的，可写的东西不能放在代码后面，布局和裸机、Linux 不同。地址都相对镜像起点，
+// 镜像被 dyld 整体平移，所以代码里只能用 adrp 取地址（Buf.laAt）：
+//   [0, MAC_HEADER)                    Mach-O 头和加载命令
+//   [MAC_HEADER, limit)                __TEXT：代码、函数表和跳转表（存距离）、数据段字节、全局变量初值，全部只读
+//   [limit, MAC_HOST)                  __STACK：只有虚拟大小的零页，栈向下长，栈顶 MAC_STACK_TOP
+//   [MAC_HOST, +16 KiB)                __DATA 的文件页：宿主页（+0 argv，+8 argc，+16 起是 dyld 绑定的 libSystem 函数指针）和入口参数
+//   [MAC_GLOBALS, MEM_BASE)            全局变量区：_start 把初值和函数表复制进来，x24 指向它（零页）
+//   MEM_BASE 起                        线性内存（零页）
+// 以上各段在 shift 的整体后移下一起移动；各段都按 16 KiB 对齐（arm64 的 macOS 页大小；x86_64 的 macOS 页是 4 KiB，16 KiB 对齐的段照样能装）。
+// 指针表必须在 __DATA 的第一页（链式 fixups 只覆盖有文件内容的页）。
+pub const MAC_HEADER: i32 = 0x1000
+pub const MAC_STACK_TOP: i32 = 0xf8000
+pub const MAC_HOST: i32 = 0xf8000
+pub const MAC_ARGS: i32 = 0xf9000
+pub const MAC_GLOBALS: i32 = 0xfc000
+pub const MAC_HOST_BELOW_MEM: i32 = MEM_BASE - MAC_HOST
+// 指针表在宿主页里的偏移
+pub const MAC_GOT: i32 = 16

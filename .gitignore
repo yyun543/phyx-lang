@@ -1,0 +1,32 @@
+# Editor and OS
+.DS_Store
+.idea/
+*.swp
+
+# Build and test output
+node_modules/
+dist/
+dist-vsix/
+dist-cli/
+coverage/
+out/
+tmp/
+*.vsix
+
+# Website
+web/.vitepress/cache/
+web/.vitepress/dist/
+web/src/.generated/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Generated website content (see web/scripts/sync-docs.mjs)
+web/src/docs/
+web/src/zh/docs/
+web/src/reference/
+
+# Website is maintained separately and is not part of this repository
+/web/

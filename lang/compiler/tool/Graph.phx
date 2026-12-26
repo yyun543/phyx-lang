@@ -1,0 +1,658 @@
+/*
+ * Graph：phx deps 和 phx doc（对应 参考实现/graph.ts）。都只读源码，不编译：
+ *   deps  模块之间的依赖，和依赖里的环
+ *   doc   每个模块 pub 的签名，加声明上方紧挨着的 // 注释
+ *
+ *   var p = Graph.parseAll(mut files)           // p.err 非空是语法错误（每行 文件:行: 信息）
+ *   let d = Graph.deps(mut p, false)            // d.out 是正常输出，d.err 是环（一行一个），d.cycles 个数
+ *   let text = Graph.doc(mut p, mut files)
+ *
+ * deps 的边来自三处：use 行的目标（别的目录的模块，或泛型模板）、同一目录里按短名引用的模块、限定类型 Mod.Type 里的模块。
+ * 边按名字读，不区分局部变量：局部变量恰好和模块短名相同时会多报一条边（多报，不会漏报）。
+ * 语法树遍历和 module/Expand.phx 的重写器访问同样的位置，但只读，不建新节点。
+ *
+ * 与参考实现的差别（边角）：doc 里去空白（trim）只认 ASCII 的空格、制表符、回车，参考实现的 trim 还认 Unicode 空白。
+ */
+use Ast = syntax/Ast
+use Parse = syntax/Parse
+use Strs = base/Strs
+use Diag = base/Diag
+use R = base/R
+use Path = module/Path
+use Names = std/IntMap(i32)
+use Text = std/Text
+use Json = std/Json
+use Source = tool/Source
+
+pub struct Parsed { err: [*]u8, ast: Ast.Ast, strs: Strs.Strs }
+
+// 解析全部文件：第 k 个文件对应 ast.modules[k]
+pub fn parseAll(mut f: Source.Files) Parsed {
+  var strs = Strs.new()
+  var ast = Ast.new()
+  var errs: [*]Diag.Err = []
+  for k in 0..len(f.rel) {
+    let file = Strs.intern(mut strs, f.rel[k])
+    let r = Parse.parse(f.src[k], file, f.rel[k], mut strs, mut ast)
+    match move r {
+      R.R.Ok(v) => {}
+      R.R.Err(list) => {
+        var got = move list
+        Diag.collect(mut errs, mut got)
+      }
+    }
+  }
+  var err: [*]u8 = []
+  if len(errs) > 0 {
+    var all = Diag.Errs{list: move errs}
+    err = Diag.show(mut strs, mut all)
+  }
+  return Parsed{err: move err, ast: move ast, strs: move strs}
+}
+
+// ---------------------------------------------------------------- 一个模块引用了哪些模块
+
+struct Ctx { dir: i32, me: i32, aliases: Names.Map, paths: Names.Map, found: [*]i32 }
+
+fn addFound(mut cx: Ctx, t: i32) {
+  for x in cx.found { if x == t { return } }
+  vec.push(mut cx.found, t)
+}
+
+// 代码里写的模块短名 first：先看本文件的 use 别名，再看同一目录；是项目里的模块（且不是自己）就记一条边
+fn see(mut s: Strs.Strs, mut cx: Ctx, first: i32) {
+  let al = Names.get(mut cx.aliases, first)
+  var t = first
+  if al.ok {
+    t = al.value
+  } else {
+    t = Path.joinPath(mut s, cx.dir, first)
+  }
+  if t != cx.me && Names.has(mut cx.paths, t) { addFound(mut cx, t) }
+}
+
+fn walkType(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) {
+  match ast.types[id] {
+    Ast.TypeExpr.Name(qmod, name, line) => {
+      if qmod != -1 { see(mut s, mut cx, qmod) }
+    }
+    Ast.TypeExpr.Array(n, elem, line) => {
+      walkExpr(mut s, mut ast, mut cx, n)
+      walkType(mut s, mut ast, mut cx, elem)
+    }
+    Ast.TypeExpr.Slice(elem, line) => { walkType(mut s, mut ast, mut cx, elem) }
+    Ast.TypeExpr.Vec(elem, line) => { walkType(mut s, mut ast, mut cx, elem) }
+    Ast.TypeExpr.Fn(ps, pn, ret, line) => {
+      for i in 0..pn { walkType(mut s, mut ast, mut cx, ast.lists[ps + i]) }
+      if ret != -1 { walkType(mut s, mut ast, mut cx, ret) }
+    }
+  }
+}
+
+fn walkPat(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) {
+  match ast.pats[id] {
+    Ast.Pattern.Wild(line) => {}
+    Ast.Pattern.Bind(name, line) => {}
+    Ast.Pattern.Lit(value, line) => { walkExpr(mut s, mut ast, mut cx, value) }
+    Ast.Pattern.Range(lo, hi, line) => {
+      walkExpr(mut s, mut ast, mut cx, lo)
+      walkExpr(mut s, mut ast, mut cx, hi)
+    }
+    Ast.Pattern.Variant(ps, pn, as0, an, line) => {
+      if pn > 1 { see(mut s, mut cx, ast.lists[ps]) }
+      for i in 0..an { walkPat(mut s, mut ast, mut cx, ast.lists[as0 + i]) }
+    }
+    Ast.Pattern.Or(as0, an, line) => {
+      for i in 0..an { walkPat(mut s, mut ast, mut cx, ast.lists[as0 + i]) }
+    }
+  }
+}
+
+fn walkExpr(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) {
+  match ast.exprs[id] {
+    Ast.Expr.Int(a, b, c, d, e, f, line) => {}
+    Ast.Expr.Float(a, b, c, line) => {}
+    Ast.Expr.Bool(v, line) => {}
+    Ast.Expr.Str(v, line) => {}
+    Ast.Expr.Path(start, n, line) => {
+      if n > 1 { see(mut s, mut cx, ast.lists[start]) }
+    }
+    Ast.Expr.Unary(op, arg, line) => { walkExpr(mut s, mut ast, mut cx, arg) }
+    Ast.Expr.Binary(op, l, r, line) => {
+      walkExpr(mut s, mut ast, mut cx, l)
+      walkExpr(mut s, mut ast, mut cx, r)
+    }
+    Ast.Expr.Call(callee, as0, an, line) => {
+      walkExpr(mut s, mut ast, mut cx, callee)
+      for i in 0..an { walkExpr(mut s, mut ast, mut cx, ast.args[as0 + i].value) }
+    }
+    Ast.Expr.Field(arg, name, line) => { walkExpr(mut s, mut ast, mut cx, arg) }
+    Ast.Expr.Index(arg, index, line) => {
+      walkExpr(mut s, mut ast, mut cx, arg)
+      walkExpr(mut s, mut ast, mut cx, index)
+    }
+    Ast.Expr.Slice(arg, lo, hi, line) => {
+      walkExpr(mut s, mut ast, mut cx, arg)
+      if lo != -1 { walkExpr(mut s, mut ast, mut cx, lo) }
+      if hi != -1 { walkExpr(mut s, mut ast, mut cx, hi) }
+    }
+    Ast.Expr.Struct(ps, pn, fs, fn0, line) => {
+      if pn > 1 { see(mut s, mut cx, ast.lists[ps]) }
+      for i in 0..fn0 { walkExpr(mut s, mut ast, mut cx, ast.inits[fs + i].value) }
+    }
+    Ast.Expr.Array(es, en, line) => {
+      for i in 0..en { walkExpr(mut s, mut ast, mut cx, ast.lists[es + i]) }
+    }
+    Ast.Expr.Repeat(value, count, line) => {
+      walkExpr(mut s, mut ast, mut cx, value)
+      walkExpr(mut s, mut ast, mut cx, count)
+    }
+    Ast.Expr.Par(name, lo, hi, body, line) => {
+      walkExpr(mut s, mut ast, mut cx, lo)
+      walkExpr(mut s, mut ast, mut cx, hi)
+      walkExpr(mut s, mut ast, mut cx, body)
+    }
+    Ast.Expr.Move(name, line) => {}
+    Ast.Expr.Try(arg, line) => { walkExpr(mut s, mut ast, mut cx, arg) }
+  }
+}
+
+fn walkStmts(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, start: i32, n: i32) {
+  for i in 0..n { walkStmt(mut s, mut ast, mut cx, ast.lists[start + i]) }
+}
+
+fn walkStmt(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) {
+  match ast.stmts[id] {
+    Ast.Stmt.Let(name, isMut, ty, init, line) => {
+      if ty != -1 { walkType(mut s, mut ast, mut cx, ty) }
+      walkExpr(mut s, mut ast, mut cx, init)
+    }
+    Ast.Stmt.Assign(op, target, value, line) => {
+      walkExpr(mut s, mut ast, mut cx, target)
+      walkExpr(mut s, mut ast, mut cx, value)
+    }
+    Ast.Stmt.Expr(expr, line) => { walkExpr(mut s, mut ast, mut cx, expr) }
+    Ast.Stmt.If(cond, ts0, tn, hasElse, es, en, line) => {
+      walkExpr(mut s, mut ast, mut cx, cond)
+      walkStmts(mut s, mut ast, mut cx, ts0, tn)
+      if hasElse { walkStmts(mut s, mut ast, mut cx, es, en) }
+    }
+    Ast.Stmt.While(cond, bs, bn, line) => {
+      walkExpr(mut s, mut ast, mut cx, cond)
+      walkStmts(mut s, mut ast, mut cx, bs, bn)
+    }
+    Ast.Stmt.For(name, lo, hi, bs, bn, line) => {
+      walkExpr(mut s, mut ast, mut cx, lo)
+      if hi != -1 { walkExpr(mut s, mut ast, mut cx, hi) }
+      walkStmts(mut s, mut ast, mut cx, bs, bn)
+    }
+    Ast.Stmt.Match(arg, as0, an, line) => {
+      walkExpr(mut s, mut ast, mut cx, arg)
+      for i in 0..an {
+        let a = ast.arms[as0 + i]
+        walkPat(mut s, mut ast, mut cx, a.pat)
+        walkStmts(mut s, mut ast, mut cx, a.body, a.n)
+      }
+    }
+    Ast.Stmt.Return(value, line) => {
+      if value != -1 { walkExpr(mut s, mut ast, mut cx, value) }
+    }
+    Ast.Stmt.Break(line) => {}
+    Ast.Stmt.Continue(line) => {}
+    Ast.Stmt.Block(bs, bn, line) => { walkStmts(mut s, mut ast, mut cx, bs, bn) }
+  }
+}
+
+fn walkItem(mut s: Strs.Strs, mut ast: Ast.Ast, mut cx: Ctx, id: i32) {
+  match ast.items[id] {
+    Ast.Item.Fn(fid) => {
+      let d = ast.fns[fid]
+      for i in 0..d.nparams { walkType(mut s, mut ast, mut cx, ast.params[d.params + i].ty) }
+      if d.ret != -1 { walkType(mut s, mut ast, mut cx, d.ret) }
+      if d.hasBody { walkStmts(mut s, mut ast, mut cx, d.body, d.nbody) }
+    }
+    Ast.Item.Struct(name, isPub, fstart, fn0, line) => {
+      for i in 0..fn0 { walkType(mut s, mut ast, mut cx, ast.fields[fstart + i].ty) }
+    }
+    Ast.Item.Enum(name, isPub, vstart, vn, line) => {
+      for i in 0..vn {
+        let v = ast.variants[vstart + i]
+        for j in 0..v.n { walkType(mut s, mut ast, mut cx, ast.lists[v.fields + j]) }
+      }
+    }
+    Ast.Item.Const(name, isPub, ty, value, line) => {
+      if ty != -1 { walkType(mut s, mut ast, mut cx, ty) }
+      walkExpr(mut s, mut ast, mut cx, value)
+    }
+    Ast.Item.Var(name, isPub, ty, value, line) => {
+      if ty != -1 { walkType(mut s, mut ast, mut cx, ty) }
+      walkExpr(mut s, mut ast, mut cx, value)
+    }
+    Ast.Item.Use(name, tpl, line, hasArgs, as0, an) => {}
+  }
+}
+
+// ---------------------------------------------------------------- 依赖图
+
+pub struct Deps {
+  // 正常输出：每个模块一行 `模块 -> 依赖, 依赖`；json 为真时是一个 JSON 对象
+  out: [*]u8,
+  // 环，一行一个：`cycle: a -> b -> a`（json 模式下也是这样写，参考实现不输出）
+  err: [*]u8,
+  cycles: i32,
+}
+
+struct Graph {
+  names: [*]i32,
+  // 每个模块依赖的模块（模块下标），按名字的字节序
+  adj: [*][*]i32,
+  state: [*]i32,
+  stack: [*]i32,
+  cycles: [*][*]i32,
+}
+
+// 按模块名的字节序排好的模块下标
+fn sortedByName(mut s: Strs.Strs, names: []i32) [*]i32 {
+  var idx: [*]i32 = []
+  for i in 0..len(names) { vec.push(mut idx, i) }
+  var i = 1
+  while i < len(idx) {
+    let v = idx[i]
+    var j = i
+    while j > 0 && Strs.compare(mut s, names[v], names[idx[j - 1]]) < 0 {
+      idx[j] = idx[j - 1]
+      j -= 1
+    }
+    idx[j] = v
+    i += 1
+  }
+  return idx
+}
+
+fn sortTargets(mut s: Strs.Strs, mut ids: [*]i32) {
+  var i = 1
+  while i < len(ids) {
+    let v = ids[i]
+    var j = i
+    while j > 0 && Strs.compare(mut s, v, ids[j - 1]) < 0 {
+      ids[j] = ids[j - 1]
+      j -= 1
+    }
+    ids[j] = v
+    i += 1
+  }
+}
+
+// 深度优先；每个环只报一次，以环里文件顺序最靠前的模块开头
+fn visit(mut g: Graph, n: i32) {
+  g.state[n] = 1
+  vec.push(mut g.stack, n)
+  for q in 0..len(g.adj[n]) {
+    let d = g.adj[n][q]
+    if g.state[d] == 1 {
+      var at = 0
+      for k in 0..len(g.stack) { if g.stack[k] == d { at = k } }
+      var cyc: [*]i32 = []
+      for k in at..len(g.stack) { vec.push(mut cyc, g.stack[k]) }
+      var start = 0
+      for k in 0..len(cyc) { if cyc[k] < cyc[start] { start = k } }
+      var rot: [*]i32 = []
+      for k in 0..len(cyc) { vec.push(mut rot, cyc[(start + k) % len(cyc)]) }
+      var dup = false
+      for c in 0..len(g.cycles) {
+        if len(g.cycles[c]) == len(rot) + 1 {
+          var same = true
+          for k in 0..len(rot) { if g.cycles[c][k] != rot[k] { same = false } }
+          if same { dup = true }
+        }
+      }
+      if !dup {
+        vec.push(mut rot, rot[0])
+        vec.push(mut g.cycles, move rot)
+      }
+    } else if g.state[d] == 0 {
+      visit(mut g, d)
+    }
+  }
+  let x = vec.pop(mut g.stack)
+  g.state[n] = 2
+}
+
+fn append(mut s: Strs.Strs, sym: i32, mut out: [*]u8) {
+  Strs.append(mut s, sym, mut out)
+}
+
+pub fn deps(mut p: Parsed, json: bool) Deps {
+  let n = len(p.ast.modules)
+  var paths = Names.new(-1)
+  var index = Names.new(-1)
+  for k in 0..n {
+    Names.put(mut paths, p.ast.modules[k].name, 1)
+    Names.put(mut index, p.ast.modules[k].name, k)
+  }
+  var g = Graph{names: [], adj: [], state: [], stack: [], cycles: []}
+  var cx = Ctx{dir: -1, me: -1, aliases: Names.new(-1), paths: move paths, found: []}
+  for k in 0..n {
+    let m = p.ast.modules[k]
+    cx.dir = Path.dirOf(mut p.strs, m.name)
+    cx.me = m.name
+    cx.aliases = Names.new(-1)
+    cx.found = []
+    for i in 0..m.nitems {
+      let id = p.ast.lists[m.items + i]
+      match p.ast.items[id] {
+        Ast.Item.Use(name, tpl, line, hasArgs, as0, an) => {
+          if !hasArgs { Names.put(mut cx.aliases, name, tpl) }
+          var target = tpl
+          let tplText = Strs.copy(mut p.strs, tpl)
+          if hasArgs && Text.find(tplText, "/") < 0 { target = Path.joinPath(mut p.strs, cx.dir, tpl) }
+          if Names.has(mut cx.paths, target) { addFound(mut cx, target) }
+        }
+        _ => {}
+      }
+    }
+    for i in 0..m.nitems {
+      walkItem(mut p.strs, mut p.ast, mut cx, p.ast.lists[m.items + i])
+    }
+    sortTargets(mut p.strs, mut cx.found)
+    var targets: [*]i32 = []
+    for t in cx.found {
+      let ix = Names.get(mut index, t)
+      vec.push(mut targets, ix.value)
+    }
+    vec.push(mut g.names, m.name)
+    vec.push(mut g.adj, move targets)
+    vec.push(mut g.state, 0)
+  }
+  // 目标按模块名排序后换成下标：上面是按名字排的符号，下标顺序与之一致（同名不会重复）
+  let order = sortedByName(mut p.strs, g.names)
+  for q in 0..len(order) {
+    if g.state[order[q]] == 0 { visit(mut g, order[q]) }
+  }
+  var out: [*]u8 = []
+  var err: [*]u8 = []
+  if json {
+    Text.append(mut out, "{\"edges\":{")
+    for q in 0..len(order) {
+      if q > 0 { Text.append(mut out, ",") }
+      let k = order[q]
+      var nm: [*]u8 = []
+      append(mut p.strs, g.names[k], mut nm)
+      Json.quote(mut out, nm)
+      Text.append(mut out, ":[")
+      for t in 0..len(g.adj[k]) {
+        if t > 0 { Text.append(mut out, ",") }
+        var tn: [*]u8 = []
+        append(mut p.strs, g.names[g.adj[k][t]], mut tn)
+        Json.quote(mut out, tn)
+      }
+      Text.append(mut out, "]")
+    }
+    Text.append(mut out, "},\"cycles\":[")
+    for c in 0..len(g.cycles) {
+      if c > 0 { Text.append(mut out, ",") }
+      Text.append(mut out, "[")
+      for t in 0..len(g.cycles[c]) {
+        if t > 0 { Text.append(mut out, ",") }
+        var tn: [*]u8 = []
+        append(mut p.strs, g.names[g.cycles[c][t]], mut tn)
+        Json.quote(mut out, tn)
+      }
+      Text.append(mut out, "]")
+    }
+    Text.append(mut out, "]}")
+  } else {
+    for q in 0..len(order) {
+      if q > 0 { Text.append(mut out, "\n") }
+      let k = order[q]
+      append(mut p.strs, g.names[k], mut out)
+      Text.append(mut out, " -> ")
+      if len(g.adj[k]) == 0 { Text.append(mut out, "(none)") }
+      for t in 0..len(g.adj[k]) {
+        if t > 0 { Text.append(mut out, ", ") }
+        append(mut p.strs, g.names[g.adj[k][t]], mut out)
+      }
+    }
+  }
+  for c in 0..len(g.cycles) {
+    if c > 0 { Text.append(mut err, "\n") }
+    Text.append(mut err, "cycle: ")
+    for t in 0..len(g.cycles[c]) {
+      if t > 0 { Text.append(mut err, " -> ") }
+      append(mut p.strs, g.names[g.cycles[c][t]], mut err)
+    }
+  }
+  return Deps{out: move out, err: move err, cycles: len(g.cycles)}
+}
+
+// ---------------------------------------------------------------- phx doc
+
+fn isSpace(c: u8) bool {
+  return c == 32 || c == 9 || c == 13 || c == 10
+}
+
+fn trim(s: []u8) [*]u8 {
+  var a = 0
+  var b = len(s)
+  while a < b && isSpace(s[a]) { a += 1 }
+  while b > a && isSpace(s[b - 1]) { b -= 1 }
+  return vec.copy(s[a:b])
+}
+
+fn isComment(t: []u8) bool {
+  return len(t) >= 2 && t[0] == '/' && t[1] == '/'
+}
+
+// 去掉开头的 // 和紧跟的一个空格
+fn commentText(t: []u8) [*]u8 {
+  var from = 2
+  if len(t) > 2 && t[2] == ' ' { from = 3 }
+  return vec.copy(t[from:len(t)])
+}
+
+// 文件头是块注释：第一行以 /* 开头
+fn startsBlock(t: []u8) bool {
+  return len(t) >= 2 && t[0] == '/' && t[1] == '*'
+}
+
+// t 里 */ 的位置，没有返回 -1
+fn closeAt(t: []u8) i32 {
+  var i = 0
+  while i + 1 < len(t) {
+    if t[i] == '*' && t[i + 1] == '/' { return i }
+    i += 1
+  }
+  return -1
+}
+
+// 块注释的模块说明（和 参考实现/graph.ts 的 headComment 同一套规则）：每行去掉两边空白，再去掉行首的 * 和紧跟的一个空格；
+// 只有 /* 或 */ 的行不算内容，中间只有一个 * 的行是空行；到第一个 */ 为止
+fn headBlock(mut out: [*]u8, lines: []Line) {
+  var i = 0
+  var done = false
+  while i < len(lines) && !done {
+    var t = trim(lines[i].text)
+    if i == 0 {
+      let rest = trim(t[2:len(t)])
+      t = vec.copy(rest)
+    }
+    let end = closeAt(t)
+    let last = end >= 0
+    if last {
+      let cut = trim(t[0:end])
+      t = vec.copy(cut)
+    } else if i > 0 && len(t) > 0 && t[0] == '*' {
+      var from = 1
+      if len(t) > 1 && t[1] == ' ' { from = 2 }
+      t = vec.copy(t[from:len(t)])
+    }
+    if len(t) > 0 || (!last && i > 0) {
+      Text.append(mut out, "\n   ")
+      Text.append(mut out, t)
+    }
+    if last { done = true }
+    i += 1
+  }
+}
+
+// 声明所在的行，不是 pub 的（或 test 块、use）返回 0
+fn pubLine(mut ast: Ast.Ast, id: i32) i32 {
+  match ast.items[id] {
+    Ast.Item.Fn(fid) => {
+      let d = ast.fns[fid]
+      if d.isPub && !d.isTest { return d.line }
+      return 0
+    }
+    Ast.Item.Struct(name, isPub, a, b, line) => {
+      if isPub { return line }
+      return 0
+    }
+    Ast.Item.Enum(name, isPub, a, b, line) => {
+      if isPub { return line }
+      return 0
+    }
+    Ast.Item.Const(name, isPub, ty, value, line) => {
+      if isPub { return line }
+      return 0
+    }
+    Ast.Item.Var(name, isPub, ty, value, line) => {
+      if isPub { return line }
+      return 0
+    }
+    Ast.Item.Use(name, tpl, line, hasArgs, as0, an) => { return 0 }
+  }
+}
+
+fn isFn(mut ast: Ast.Ast, id: i32) bool {
+  match ast.items[id] {
+    Ast.Item.Fn(fid) => { return true }
+    _ => { return false }
+  }
+}
+
+fn isExtern(mut ast: Ast.Ast, id: i32) bool {
+  match ast.items[id] {
+    Ast.Item.Fn(fid) => { return ast.fns[fid].isExtern }
+    _ => { return false }
+  }
+}
+
+// 声明的签名：fn 取到函数体的 {（不含），extern fn 取到那一行结束；struct、enum、const 取声明那一行
+fn signature(lines: []Line, line: i32, fnItem: bool, externFn: bool) [*]u8 {
+  if !fnItem { return trim(lines[line - 1].text) }
+  var text: [*]u8 = []
+  var i = line - 1
+  while i < len(lines) {
+    var cut = -1
+    for q in 0..len(lines[i].text) {
+      if cut < 0 && lines[i].text[q] == '{' { cut = q }
+    }
+    var piece: [*]u8 = []
+    if cut >= 0 {
+      piece = trim(lines[i].text[0:cut])
+    } else {
+      piece = trim(lines[i].text)
+    }
+    if len(text) > 0 { vec.push(mut text, ' ') }
+    Text.append(mut text, piece)
+    if cut >= 0 || externFn { return trim(text) }
+    i += 1
+  }
+  return trim(text)
+}
+
+pub struct Line { text: [*]u8 }
+
+fn splitLines(src: []u8) [*]Line {
+  var out: [*]Line = []
+  var start = 0
+  for i in 0..len(src) {
+    if src[i] == 10 {
+      vec.push(mut out, Line{text: vec.copy(src[start:i])})
+      start = i + 1
+    }
+  }
+  vec.push(mut out, Line{text: vec.copy(src[start:len(src)])})
+  return out
+}
+
+pub fn doc(mut p: Parsed, mut f: Source.Files) [*]u8 {
+  var out: [*]u8 = []
+  var first = true
+  for k in 0..len(p.ast.modules) {
+    let m = p.ast.modules[k]
+    let lines = splitLines(f.src[k])
+    var pubs: [*]i32 = []
+    for i in 0..m.nitems {
+      let id = p.ast.lists[m.items + i]
+      if pubLine(mut p.ast, id) > 0 { vec.push(mut pubs, id) }
+    }
+    if len(pubs) == 0 { continue }
+    if !first { Text.append(mut out, "\n\n") }
+    first = false
+    Text.append(mut out, "## ")
+    Strs.append(mut p.strs, m.name, mut out)
+    if m.isTemplate {
+      Text.append(mut out, " (module ")
+      let short = Path.shortOf(mut p.strs, m.name)
+      Strs.append(mut p.strs, short, mut out)
+      Text.append(mut out, "(")
+      for j in 0..m.nparams {
+        if j > 0 { Text.append(mut out, ", ") }
+        Strs.append(mut p.strs, p.ast.modParams[m.params + j].name, mut out)
+      }
+      Text.append(mut out, "))")
+    }
+    // 文件开头的模块说明：一个块注释，或者连续的 // 注释
+    var block = false
+    if len(lines) > 0 {
+      let first = trim(lines[0].text)
+      block = startsBlock(first)
+    }
+    if block {
+      headBlock(mut out, lines)
+    } else {
+      var i = 0
+      var more = true
+      while i < len(lines) && more {
+        let t = trim(lines[i].text)
+        if isComment(t) {
+          Text.append(mut out, "\n   ")
+          let c = commentText(t)
+          Text.append(mut out, c)
+          i += 1
+        } else {
+          more = false
+        }
+      }
+    }
+    for q in 0..len(pubs) {
+      let line = pubLine(mut p.ast, pubs[q])
+      // 声明上方紧挨着的 // 注释（空行截断）
+      var above: [*]i32 = []
+      var j = line - 2
+      var go = true
+      while j >= 0 && go {
+        let t = trim(lines[j].text)
+        if isComment(t) {
+          vec.push(mut above, j)
+          j -= 1
+        } else {
+          go = false
+        }
+      }
+      var a = len(above)
+      while a > 0 {
+        a -= 1
+        let t = trim(lines[above[a]].text)
+        Text.append(mut out, "\n   ")
+        let c = commentText(t)
+        Text.append(mut out, c)
+      }
+      Text.append(mut out, "\n  ")
+      let sig = signature(lines, line, isFn(mut p.ast, pubs[q]), isExtern(mut p.ast, pubs[q]))
+      Text.append(mut out, sig)
+    }
+  }
+  return out
+}

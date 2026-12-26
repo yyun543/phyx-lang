@@ -1,0 +1,85 @@
+/*
+ * Bare：RV64 没有操作系统的运行环境（QEMU `virt` riscv64，`-bios none`，机器模式，宿主调用走 semihosting）。
+ * 和 a64/Bare 回答同一组问题（分派在 rv64/Os）：
+ *   prologue   开浮点单元（mstatus.FS = Initial）。机器模式没有分页，所以不需要页表
+ *   exit       semihosting 的 SYS_EXIT_EXTENDED，退出块 {EXIT_REASON, 退出码} 放在栈上，字段是 64 位
+ *   call       Sys.call 的函数体
+ *
+ * Sys.call 的特殊处理和 AArch64 一样：RISC-V 64 位的 semihosting 参数块每个字段是 64 位，而 sys/Sys.phx 按 32 位字搭块。
+ * 所以 call 把块里的 n = len / 4 个 32 位字零扩展成 n 个 64 位字放在栈上，用栈上的块调用宿主，回来再把每个字的低 32 位写回
+ * （GET_CMDLINE 会把命令行长度写回字段 1）。最多 8 个字段（栈上 64 字节）；Sys 用到的块最长 3 个字段。
+ * 函数体位置无关、以 ret 结束；只破坏 a0..a5、t0..t2。
+ */
+use Emit = rv32/Emit
+use Buf = codegen/Buf
+use Isa = rv32/Isa
+use Cg = codegen/State
+use Semihost = base/Semihost
+
+const T0: i32 = Isa.T0
+const T1: i32 = Isa.T1
+const T2: i32 = Isa.T2
+
+// 开浮点单元：mstatus.FS（第 13、14 位）= 01，浮点指令才不会是非法指令
+pub fn prologue(mut g: Cg.G, base: i32, sh: i32) {
+  Buf.li(mut g.e, T0, 0x2000)
+  Buf.ins(mut g.e, Isa.csrs(Isa.CSR_MSTATUS, T0))
+}
+
+// 用半主机退出，退出码在 code 寄存器里，再加 extra。之后不会回来，补一条死循环兜底
+pub fn exit(mut g: Cg.G, code: i32, extra: i32) {
+  Buf.ins(mut g.e, Isa.addi(Isa.SP, Isa.SP, -16))
+  Buf.li(mut g.e, T2, Semihost.EXIT_REASON)
+  Buf.ins(mut g.e, Isa.sd(T2, 0, Isa.SP))
+  if extra != 0 { Buf.ins(mut g.e, Isa.addiw(code, code, extra)) }
+  Buf.ins(mut g.e, Isa.sd(code, 8, Isa.SP))
+  Buf.li(mut g.e, Isa.A0, Semihost.EXIT_EXTENDED)
+  Buf.ins(mut g.e, Isa.mv(Isa.A1, Isa.SP))
+  let sh = Isa.semihost()
+  for q in 0..len(sh) { Buf.ins(mut g.e, sh[q]) }
+  Buf.ins(mut g.e, Isa.halt())
+}
+
+// Sys.call 的函数体：a0 = 操作号，a1 = 块在线性内存里的偏移，a2 = 块的字节数
+pub fn call() [*]i32 {
+  var e = Buf.new()
+  let up = Buf.newLabel(mut e)
+  let upEnd = Buf.newLabel(mut e)
+  let down = Buf.newLabel(mut e)
+  let downEnd = Buf.newLabel(mut e)
+  Buf.ins(mut e, Isa.addi(Isa.SP, Isa.SP, -64))
+  // a3 = 块的绝对地址，a4 = 字段数，a5 = 下标
+  Buf.ins(mut e, Isa.addUw(Isa.A3, Isa.A1, Isa.S11))
+  Buf.ins(mut e, Isa.srli(Isa.A4, Isa.A2, 2))
+  Buf.ins(mut e, Isa.mv(Isa.A5, Isa.ZERO))
+  Buf.place(mut e, up)
+  Emit.bgeu(mut e, Isa.A5, Isa.A4, upEnd)
+  Buf.ins(mut e, Isa.slli(T0, Isa.A5, 2))
+  Buf.ins(mut e, Isa.add(T0, T0, Isa.A3))
+  Buf.ins(mut e, Isa.lwu(T1, 0, T0))
+  Buf.ins(mut e, Isa.slli(T2, Isa.A5, 3))
+  Buf.ins(mut e, Isa.add(T2, T2, Isa.SP))
+  Buf.ins(mut e, Isa.sd(T1, 0, T2))
+  Buf.ins(mut e, Isa.addi(Isa.A5, Isa.A5, 1))
+  Emit.j(mut e, up)
+  Buf.place(mut e, upEnd)
+  // 用栈上的块调用宿主，结果在 a0
+  Buf.ins(mut e, Isa.mv(Isa.A1, Isa.SP))
+  let sh = Isa.semihost()
+  for q in 0..len(sh) { Buf.ins(mut e, sh[q]) }
+  Buf.ins(mut e, Isa.mv(Isa.A5, Isa.ZERO))
+  Buf.place(mut e, down)
+  Emit.bgeu(mut e, Isa.A5, Isa.A4, downEnd)
+  Buf.ins(mut e, Isa.slli(T2, Isa.A5, 3))
+  Buf.ins(mut e, Isa.add(T2, T2, Isa.SP))
+  Buf.ins(mut e, Isa.ld(T1, 0, T2))
+  Buf.ins(mut e, Isa.slli(T0, Isa.A5, 2))
+  Buf.ins(mut e, Isa.add(T0, T0, Isa.A3))
+  Buf.ins(mut e, Isa.sw(T1, 0, T0))
+  Buf.ins(mut e, Isa.addi(Isa.A5, Isa.A5, 1))
+  Emit.j(mut e, down)
+  Buf.place(mut e, downEnd)
+  Buf.ins(mut e, Isa.addi(Isa.SP, Isa.SP, 64))
+  Buf.ins(mut e, Isa.ret())
+  return Emit.code64(mut e)
+}

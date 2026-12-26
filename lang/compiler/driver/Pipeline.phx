@@ -1,0 +1,51 @@
+/*
+ * Pipeline：源码 → .wasm 的整条流水线（解析 → 模块展开 → 检查 → 代码生成），输入是内存里的一批文件。
+ * 编译服务（Main.phx，经 Host 收文件）和命令行（cli/，经 Sys 读文件）共用这一份，所以两处产出相同的字节。
+ *
+ *   var st = State.new(opts)
+ *   var wasm: [*]u8 = []
+ *   let r = Pipeline.compile(mut st, mut files, mut wasm)       // files.rel 是带 .phx 的相对路径
+ *   match move r { R.R.Ok(v) => ..., R.R.Err(list) => Pipeline.show(mut st, list) }
+ */
+use Strs = base/Strs
+use Diag = base/Diag
+use R = base/R
+use Parse = syntax/Parse
+use Expand = module/Expand
+use State = sema/State
+use Decls = sema/Decls
+use Gen = gen/Gen
+use Source = tool/Source
+
+// 解析全部文件，每个文件的语法错误各收一条（解析器遇到第一个错误就停，文件之间互不影响）
+fn parseAll(mut st: State.State, mut files: Source.Files) R.R {
+  var errs: [*]Diag.Err = []
+  for k in 0..len(files.rel) {
+    let file = Strs.intern(mut st.strs, files.rel[k])
+    let r = Parse.parse(files.src[k], file, files.rel[k], mut st.strs, mut st.ast)
+    match move r {
+      R.R.Ok(v) => {}
+      R.R.Err(list) => {
+        var got = move list
+        Diag.collect(mut errs, mut got)
+      }
+    }
+  }
+  if len(errs) > 0 { return R.R.Err(Diag.Errs{list: move errs}) }
+  return Diag.ok(0)
+}
+
+// 只到类型检查：成功后 st.tir / st.tys 是检查完的程序（参考解释器 ref/ 直接在上面跑）
+pub fn check(mut st: State.State, mut files: Source.Files) R.R {
+  try parseAll(mut st, mut files)
+  try Expand.expand(mut st.strs, mut st.ast, 0, len(files.rel))
+  try Decls.check(mut st)
+  return Diag.ok(0)
+}
+
+// 整条流水线。成功时 .wasm 的字节追加进 out（第一个字节由调用者决定要不要先放一个状态字节）
+pub fn compile(mut st: State.State, mut files: Source.Files, mut out: [*]u8) R.R {
+  try check(mut st, mut files)
+  try Gen.gen(mut st.tir, mut st.tys, mut st.strs, st.opts.lines, mut out)
+  return Diag.ok(0)
+}

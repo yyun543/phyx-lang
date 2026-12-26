@@ -1,0 +1,127 @@
+/*
+ * Common：run、test、prof 共用的几步（对应 参考实现/phx.ts 的 entryOf、checkEntry、backendOf、compileOrReport）。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Strs = base/Strs
+use Path = module/Path
+use Args = cli/Args
+use Project = cli/Project
+use Compile = cli/Compile
+use Exec = cli/Exec
+use State = sema/State
+
+// 位置参数的第一个是项目目录（缺省 "."）。打开失败时返回的 Project.kind 不是 OK，调用者用 Report.opened 收尾
+pub fn open(mut a: Args.Args, verify: bool) Project.Project {
+  var dir: [*]u8 = []
+  if len(a.rest) > 0 { dir = vec.copy(a.rest[0]) }
+  return Project.open(dir, verify)
+}
+
+// 编译；失败时按 --json 与否把全部诊断写出来，返回的 ok 为假（诊断已经写过了）。
+// lines：带行号段（陷阱和剖析的位置要用）
+pub fn compile(mut a: Args.Args, mut p: Project.Project, tests: bool, lines: bool) Compile.Built {
+  var b = Compile.compile(mut p, tests, lines)
+  if !b.ok {
+    if Args.has(mut a, "--json") {
+      Sys.line(b.json)
+    } else {
+      Sys.errLine(b.text)
+    }
+  }
+  return b
+}
+
+// --backend 的值（缺省 fallback）；不认识返回 -1，说明放进 msg
+pub struct Chosen { backend: i32, msg: [*]u8 }
+
+pub fn backend(mut a: Args.Args, fallback: i32) Chosen {
+  let v = Args.value(mut a, "--backend")
+  if !v.ok { return Chosen{backend: fallback, msg: []} }
+  let b = Exec.backendOf(v.text)
+  if b >= 0 { return Chosen{backend: b, msg: []} }
+  var t = vec.copy("unknown backend ")
+  Text.append(mut t, v.text)
+  Text.append(mut t, " (backends: phyx, interp, engine, rv32)")
+  return Chosen{backend: -1, msg: move t}
+}
+
+// 入口函数名和整数参数。err 非空是用法错误
+pub struct Entry { err: [*]u8, name: [*]u8, args: [*]i32 }
+
+// 十进制整数，可以有前导 -；按 32 位回绕（参考实现是 Number(x) | 0）；不是整数返回 false
+fn wrapInt(s: []u8, mut out: [*]i32) bool {
+  var i = 0
+  var neg = false
+  if len(s) > 0 && s[0] == '-' {
+    neg = true
+    i = 1
+  }
+  if i >= len(s) { return false }
+  var acc: u32 = 0
+  while i < len(s) {
+    if s[i] < '0' || s[i] > '9' { return false }
+    acc = acc * 10 + u32(i32(s[i]) - 48)
+    i += 1
+  }
+  if neg { acc = 0 - acc }
+  vec.push(mut out, i32(acc))
+  return true
+}
+
+pub fn entryOf(mut p: Project.Project, mut a: Args.Args) Entry {
+  var e = Entry{err: [], name: [], args: []}
+  let given = Args.value(mut a, "--entry")
+  if given.ok {
+    e.name = vec.copy(given.text)
+  } else if p.manifest.hasEntry {
+    e.name = vec.copy(p.manifest.entry)
+  } else {
+    e.err = vec.copy("no entry function: write --entry app/Main.main or set \"entry\" in phx.json")
+    return e
+  }
+  for i in 1..len(a.rest) {
+    if !wrapInt(a.rest[i], mut e.args) {
+      var t = vec.copy("argument ")
+      Text.append(mut t, a.rest[i])
+      Text.append(mut t, " is not an integer")
+      e.err = move t
+      return e
+    }
+  }
+  return e
+}
+
+// 入口必须是模块导出的函数；不是的话说明相近的名字和全部可用的入口。空串表示没问题
+pub fn checkEntry(mut st: State.State, name: []u8) [*]u8 {
+  var names: [*][*]u8 = []
+  var syms: [*]i32 = []
+  for i in 0..len(st.tir.fns) {
+    if st.tir.fns[i].exported && !st.tir.fns[i].isExtern {
+      let n = Strs.copy(mut st.strs, st.tir.fns[i].name)
+      vec.push(mut syms, Strs.intern(mut st.strs, n))
+      vec.push(mut names, vec.copy(n))
+    }
+  }
+  for i in 0..len(names) {
+    if Text.eq(names[i], name) { return [] }
+  }
+  let want = Strs.intern(mut st.strs, name)
+  let near = Path.nearest(mut st.strs, want, syms)
+  var t = vec.copy("no entry function ")
+  Text.append(mut t, name)
+  if near >= 0 {
+    Text.append(mut t, " (did you mean ")
+    let nn = Strs.copy(mut st.strs, near)
+    Text.append(mut t, nn)
+    Text.append(mut t, "?)")
+  }
+  Text.append(mut t, "; exported functions: ")
+  if len(names) == 0 { Text.append(mut t, "none") }
+  for i in 0..len(names) {
+    if i > 0 { Text.append(mut t, ", ") }
+    Text.append(mut t, names[i])
+  }
+  Text.append(mut t, ". An entry is a pub fn whose parameters and result are numbers, written Module.name with the module path")
+  return t
+}

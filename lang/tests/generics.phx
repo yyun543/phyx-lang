@@ -1,0 +1,13 @@
+// Parameterized modules.
+use IntCell = Cell(i32)
+
+test "module parameter T" {
+  let w = IntCell.make(7)
+  assert(IntCell.get(w) == 7)
+}
+
+test "two instances are independent" {
+  let a = IntCell.make(3)
+  let b = IntCell.make(4)
+  assert(IntCell.get(a) + IntCell.get(b) == 7)
+}

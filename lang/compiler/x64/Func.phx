@@ -1,0 +1,387 @@
+/*
+ * Func：一个 Wasm 函数的 x86-64 代码生成（控制骨架在 codegen/Ctl，和别的处理器后端共用；这里是 x86-64 的指令选择）。
+ *
+ * 和 RISC 系后端的差别：
+ *   - 返回地址由 call 压栈，不在翻译器管的帧里，所以第 6 个以后的实参在被调用者的 rsp + F + 8 + 4*(j-6)（越过返回地址）；
+ *   - 条件分支是 test/cmp 加 jcc，指令长度不定，由 x64/Emit 在布局时松弛；
+ *   - 栈下限在宿主页里（x64/Abi.stackLimit(g.pic)），序言里 `cmp rsp, [r15 + 位移]` 一条指令检查；
+ *   - 间接调用的目标放在 rcx（T1），实参搬运只用 rax，所以 rcx 保留到 call。
+ */
+use Ctl = codegen/Ctl
+use Emit = x64/Emit
+use Buf = codegen/Buf
+use Trap = wasm/Trap
+use St = x64/State
+use Cg = codegen/State
+use Num = x64/Num
+use Isa = x64/Isa
+use Code = wasm/Code
+use Frame = x64/Frame
+use Abi = x64/Abi
+
+const T0: i32 = Frame.T0
+const T1: i32 = Frame.T1
+const T2: i32 = Frame.T2
+
+// 跳到标号前把要带的值搬到标号的栈高度上
+fn branchMove(mut g: Cg.G, at: i32) {
+  if g.lblA[at] != 0 { St.move(mut g, g.h - 1, g.lblH[at]) }
+}
+
+// 调用：n 个实参在栈顶。viaReg 为真时用 call rcx（间接调用），否则 call target
+fn callSeq(mut g: Cg.G, ty: i32, viaReg: bool, target: i32) {
+  let n = g.typeNP[ty]
+  let h0 = g.h - n
+  var live = h0
+  if live > Frame.N_SLOT_REGS { live = Frame.N_SLOT_REGS }
+  for i in 0..live {
+    St.frameSw(mut g, Frame.slotReg(i), Cg.slotOff(mut g, i))
+  }
+  for j in 0..n {
+    let s = h0 + j
+    if j < Frame.N_SLOT_REGS {
+      St.move(mut g, s, j)
+    } else {
+      let r = St.get(mut g, s, T0)
+      Emit.ins(mut g.e, Isa.str32(r, Isa.RSP, -1, 1, 4 * (j - Frame.N_SLOT_REGS)))
+    }
+  }
+  if n - Frame.N_SLOT_REGS > g.maxOut { g.maxOut = n - Frame.N_SLOT_REGS }
+  if viaReg {
+    Emit.ins(mut g.e, Isa.callR(T1))
+  } else {
+    Emit.call(mut g.e, target)
+  }
+  g.h = h0
+  if g.typeNR[ty] > 0 {
+    St.put(mut g, h0, Frame.A0)
+    Cg.push(mut g)
+  }
+  for i in 0..live {
+    St.frameLw(mut g, Frame.slotReg(i), Cg.slotOff(mut g, i))
+  }
+}
+
+fn opElse(mut g: Cg.G) {
+  let at = len(g.lbl) - 1
+  Emit.jmp(mut g.e, g.lbl[at])
+  Ctl.opElse(mut g)
+}
+
+fn opBrIf(mut g: Cg.G, depth: i32) {
+  let c = St.get(mut g, g.h - 1, T0)
+  g.h -= 1
+  let at = Ctl.labelAt(mut g, depth)
+  Emit.ins(mut g.e, Isa.testRR(c, c))
+  if g.lblA[at] != 0 && g.h - 1 != g.lblH[at] {
+    let skip = Buf.newLabel(mut g.e)
+    Emit.jcc(mut g.e, Isa.CC_E, skip)
+    branchMove(mut g, at)
+    Emit.jmp(mut g.e, g.lbl[at])
+    Buf.place(mut g.e, skip)
+  } else {
+    Emit.jcc(mut g.e, Isa.CC_NE, g.lbl[at])
+  }
+}
+
+// br_table：每个不同的深度一个跳板，先搬值再跳到标号。imm 从 body[pos+1] 起：n、n 个深度、默认深度。
+// 表项是 32 位绝对地址（镜像装在 4 GiB 以下），零扩展地读出来再 jmp
+fn opBrTable(mut g: Cg.G, body: []i32, pos: i32) {
+  let idx = St.get(mut g, g.h - 1, T0)
+  g.h -= 1
+  let n = body[pos + 1]
+  var padDepth: [*]i32 = []
+  var padLab: [*]i32 = []
+  var table: [*]i32 = []
+  let dflt = Ctl.padFor(mut g, mut padDepth, mut padLab, body[pos + 2 + n])
+  for k in 0..n {
+    let p = Ctl.padFor(mut g, mut padDepth, mut padLab, body[pos + 2 + k])
+    vec.push(mut table, p)
+  }
+  if n > 0 {
+    let jt = Buf.newLabel(mut g.e)
+    vec.push(mut g.jt, jt)
+    vec.push(mut g.jt, n)
+    for p in table { vec.push(mut g.jt, p) }
+    Emit.ins(mut g.e, Isa.cmpRI(idx, n))
+    Emit.jcc(mut g.e, Isa.CC_AE, dflt)
+    Buf.la(mut g.e, T1, jt)
+    if g.pic {
+      // 位置无关：表项是“离表头的有符号距离”
+      Emit.ins(mut g.e, Isa.ldsxd(T2, T1, idx, 4, 0))
+      Emit.ins(mut g.e, Isa.add64(T1, T2))
+    } else {
+      Emit.ins(mut g.e, Isa.ldr32(T1, T1, idx, 4, 0))
+    }
+    Emit.ins(mut g.e, Isa.jmpR(T1))
+  } else {
+    Emit.jmp(mut g.e, dflt)
+  }
+  for q in 0..len(padDepth) {
+    Buf.place(mut g.e, padLab[q])
+    let at = Ctl.labelAt(mut g, padDepth[q])
+    branchMove(mut g, at)
+    Emit.jmp(mut g.e, g.lbl[at])
+  }
+}
+
+// 函数表每项 8 个字节：目标地址（0 = 空）和类型号（-1 = 空）。表在全局变量区之后（r14 + tableOffset）
+fn opCallIndirect(mut g: Cg.G, ty: i32) {
+  let idx = St.get(mut g, g.h - 1, T0)
+  g.h -= 1
+  let off = g.tableOffset
+  Emit.ins(mut g.e, Isa.cmpRI(idx, g.tableLen))
+  Emit.jcc(mut g.e, Isa.CC_AE, Cg.trapLabel(mut g, Trap.UNDEF_ELEM))
+  Emit.ins(mut g.e, Isa.ldr32(T2, Frame.GLOBALS, idx, 8, off + 4))
+  Emit.ins(mut g.e, Isa.ldr32(T1, Frame.GLOBALS, idx, 8, off))
+  Emit.ins(mut g.e, Isa.testRR(T1, T1))
+  Emit.jcc(mut g.e, Isa.CC_E, Cg.trapLabel(mut g, Trap.UNDEF_ELEM))
+  Emit.ins(mut g.e, Isa.cmpRI(T2, g.typeIds[ty]))
+  Emit.jcc(mut g.e, Isa.CC_NE, Cg.trapLabel(mut g, Trap.INDIRECT_TYPE))
+  if g.pic {
+    // 表项是“离镜像起点的距离”，加上镜像起点（运行时的实际地址）才是目标；idx 已经用完，rax 可以当临时寄存器
+    Buf.la(mut g.e, T0, g.baseLab)
+    Emit.ins(mut g.e, Isa.add64(T1, T0))
+  }
+  callSeq(mut g, ty, true, 0)
+}
+
+// select：c 为 0 取 b，否则取 a。a 的栈槽就是结果的栈槽（寄存器或临时寄存器 T2），所以只需要一条条件传送
+fn opSelect(mut g: Cg.G) {
+  let c = St.get(mut g, g.h - 1, T1)
+  let b = St.get(mut g, g.h - 2, T0)
+  let a = St.get(mut g, g.h - 3, T2)
+  Emit.ins(mut g.e, Isa.testRR(c, c))
+  Emit.ins(mut g.e, Isa.cmov(Isa.CC_E, a, b))
+  St.put(mut g, g.h - 3, a)
+  g.h -= 2
+}
+
+fn opLocalGet(mut g: Cg.G, index: i32) {
+  let r = St.localReg(index)
+  let d = St.dest(g.h, T0)
+  if r >= 0 {
+    St.put(mut g, g.h, r)
+  } else {
+    St.frameLw(mut g, d, St.localOff(mut g, index))
+    St.put(mut g, g.h, d)
+  }
+  Cg.push(mut g)
+}
+
+fn opLocalSet(mut g: Cg.G, index: i32, isSet: bool) {
+  let v = St.get(mut g, g.h - 1, T0)
+  let r = St.localReg(index)
+  if r >= 0 {
+    Emit.ins(mut g.e, Isa.movRR(r, v))
+  } else {
+    St.frameSw(mut g, v, St.localOff(mut g, index))
+  }
+  if isSet { g.h -= 1 }
+}
+
+fn opConst(mut g: Cg.G, v: i32) {
+  let d = St.dest(g.h, T0)
+  Buf.li(mut g.e, d, v)
+  St.put(mut g, g.h, d)
+  Cg.push(mut g)
+}
+
+fn opGlobalGet(mut g: Cg.G, index: i32) {
+  let d = St.dest(g.h, T0)
+  Emit.ins(mut g.e, Isa.ldr32(d, Frame.GLOBALS, -1, 1, 4 * index))
+  St.put(mut g, g.h, d)
+  Cg.push(mut g)
+}
+
+fn opGlobalSet(mut g: Cg.G, index: i32) {
+  let v = St.get(mut g, g.h - 1, T0)
+  Emit.ins(mut g.e, Isa.str32(v, Frame.GLOBALS, -1, 1, 4 * index))
+  g.h -= 1
+}
+
+// 生成一条指令（位置 pos）；返回 false 表示后面不可达
+fn instr(mut g: Cg.G, body: []i32, pos: i32) bool {
+  let op = body[pos]
+  if op == 0x01 { return true }
+  if op == 0x00 {
+    Emit.jmp(mut g.e, Cg.trapLabel(mut g, Trap.UNREACHABLE))
+    return false
+  }
+  if op == 0x02 || op == 0x03 {
+    Ctl.opBlock(mut g, op, body[pos + 1], -1)
+    return true
+  }
+  if op == 0x04 {
+    let c = St.get(mut g, g.h - 1, T0)
+    g.h -= 1
+    let els = Buf.newLabel(mut g.e)
+    Emit.ins(mut g.e, Isa.testRR(c, c))
+    Emit.jcc(mut g.e, Isa.CC_E, els)
+    Ctl.opBlock(mut g, op, body[pos + 1], els)
+    return true
+  }
+  if op == 0x0c {
+    let at = Ctl.labelAt(mut g, body[pos + 1])
+    branchMove(mut g, at)
+    Emit.jmp(mut g.e, g.lbl[at])
+    return false
+  }
+  if op == 0x0d {
+    opBrIf(mut g, body[pos + 1])
+    return true
+  }
+  if op == 0x0e {
+    opBrTable(mut g, body, pos)
+    return false
+  }
+  if op == 0x0f {
+    branchMove(mut g, 0)
+    Emit.jmp(mut g.e, g.lbl[0])
+    return false
+  }
+  if op == 0x10 {
+    let f = body[pos + 1]
+    callSeq(mut g, g.funcTy[f], false, g.funcLab[f])
+    return true
+  }
+  if op == 0x11 {
+    opCallIndirect(mut g, body[pos + 1])
+    return true
+  }
+  if op == 0x1a {
+    g.h -= 1
+    return true
+  }
+  if op == 0x1b {
+    opSelect(mut g)
+    return true
+  }
+  if op == 0x20 {
+    opLocalGet(mut g, body[pos + 1])
+    return true
+  }
+  if op == 0x21 || op == 0x22 {
+    opLocalSet(mut g, body[pos + 1], op == 0x21)
+    return true
+  }
+  if op == 0x23 {
+    opGlobalGet(mut g, body[pos + 1])
+    return true
+  }
+  if op == 0x24 {
+    opGlobalSet(mut g, body[pos + 1])
+    return true
+  }
+  if op == 0x41 || op == 0x43 {
+    opConst(mut g, body[pos + 1])
+    return true
+  }
+  if op == 0x3f {
+    Num.size(mut g)
+    return true
+  }
+  if op == 0x40 {
+    Num.grow(mut g)
+    return true
+  }
+  if Code.isMemOp(op) {
+    Num.memory(mut g, op, body[pos + 2])
+    return true
+  }
+  if op == 0xfc {
+    Num.numeric(mut g, 0xfc00 | body[pos + 1])
+    return true
+  }
+  Num.numeric(mut g, op)
+  return true
+}
+
+// 生成函数 index 的全部代码。nExtra 是函数体声明的局部变量个数（参数之外）。
+// known 为真时 kH/kO 是第一遍量出的 maxH/maxOut。结果留在 g.maxH、g.maxOut、g.frame。
+pub fn generate(mut g: Cg.G, index: i32, body: []i32, lines: []i32, nExtra: i32, known: bool, kH: i32, kO: i32) {
+  Ctl.begin(mut g, index, nExtra)
+  // 返回地址不在翻译器管的帧里（call 压的），所以 retBytes 只是占位的 4 字节
+  Ctl.layoutFrame(mut g, known, kH, kO, Frame.N_LOCAL_REGS, 4)
+  // 帧大小 ≡ 8（模 16）：call 压的返回地址加上帧正好是 16 的整数倍，函数体里 rsp 一直 16 字节对齐，
+  // 调 libSystem（macOS 要求调用时 rsp 对齐）和 SSE 的对齐访问才安全
+  g.frame += 8
+  let F = g.frame
+  Buf.place(mut g.e, g.funcLab[index])
+  // 序言也属于这个函数的第一行：栈溢出的陷阱就出在序言里
+  if len(lines) > 0 { Buf.loc(mut g.e, lines[1]) }
+  St.addSp(mut g, 0 - F)
+  Emit.ins(mut g.e, Isa.cmp64M(Isa.RSP, Frame.MEMBASE, Abi.stackLimit(g.pic)))
+  Emit.jcc(mut g.e, Isa.CC_B, Cg.trapLabel(mut g, Trap.STACK))
+  var nSaved = g.nLocals
+  if nSaved > Frame.N_LOCAL_REGS { nSaved = Frame.N_LOCAL_REGS }
+  for j in 0..nSaved {
+    St.frameSw(mut g, Frame.localReg(j), g.saveArea + 4 * j)
+  }
+  for j in 0..g.nLocals {
+    let r = St.localReg(j)
+    if j < g.nParams {
+      var src = Frame.slotReg(j)
+      if j >= Frame.N_SLOT_REGS {
+        St.frameLw(mut g, T0, F + 8 + 4 * (j - Frame.N_SLOT_REGS))
+        src = T0
+      }
+      if r >= 0 {
+        Emit.ins(mut g.e, Isa.movRR(r, src))
+      } else {
+        St.frameSw(mut g, src, St.localOff(mut g, j))
+      }
+    } else if r >= 0 {
+      Emit.ins(mut g.e, Isa.xorRR(r, r))
+    } else {
+      Emit.ins(mut g.e, Isa.xorRR(T0, T0))
+      St.frameSw(mut g, T0, St.localOff(mut g, j))
+    }
+  }
+  let ret = Buf.newLabel(mut g.e)
+  Ctl.pushLabel(mut g, ret, 0, g.nResults, Ctl.K_BLOCK, g.nResults, -1)
+  var i = 0
+  var li = 0
+  while i < len(body) {
+    let op = body[i]
+    li = Ctl.lineStep(mut g, lines, li, i)
+    if op == 0x0b {
+      Ctl.opEnd(mut g)
+      i += 1
+    } else if op == 0x05 {
+      opElse(mut g)
+      i += 1
+    } else {
+      let live = instr(mut g, body, i)
+      i += 1 + Code.immWords(body, i, op)
+      if !live { i = Ctl.skipDead(body, i) }
+    }
+  }
+  Ctl.popLabel(mut g)
+  Buf.loc(mut g.e, 0)
+  Buf.place(mut g.e, ret)
+  for j in 0..nSaved {
+    St.frameLw(mut g, Frame.localReg(j), g.saveArea + 4 * j)
+  }
+  St.addSp(mut g, F)
+  Emit.ins(mut g.e, Isa.ret())
+  for code in 1..9 {
+    if g.fnTrap[code] >= 0 {
+      Buf.place(mut g.e, g.fnTrap[code])
+      Emit.jmp(mut g.e, g.trapLab[code])
+    }
+  }
+}
+
+// 先量后发：第一遍的代码丢掉，只留 maxH/maxOut；第二遍按它们定帧
+pub fn emitFunc(mut g: Cg.G, index: i32, body: []i32, lines: []i32, nExtra: i32) i32 {
+  let mark = Buf.mark(mut g.e)
+  let jtN = len(g.jt)
+  generate(mut g, index, body, lines, nExtra, false, 0, 0)
+  let kH = g.maxH
+  let kO = g.maxOut
+  Buf.rewind(mut g.e, mark)
+  while len(g.jt) > jtN { let x = vec.pop(mut g.jt) }
+  generate(mut g, index, body, lines, nExtra, true, kH, kO)
+  return g.frame
+}

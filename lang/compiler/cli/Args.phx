@@ -1,0 +1,111 @@
+/*
+ * Args：命令行参数的解析（对应 参考实现/phx.ts 的 parseArgs）。规则与参考实现相同：
+ *   --backend X、--entry X、-o X 带一个值；--json、--check 是开关；其余以 - 开头的（负数除外）是未知选项；
+ *   不是选项的都放进 rest（第一个是目录，run 和 prof 的其余是入口函数的整数参数）。
+ *
+ *   let a = Args.parse(argv)             // argv 是命令之后的参数
+ *   if len(a.err) > 0 { ... }            // 用法错误，退出码 2
+ *   Args.has(a, "--json")  Args.value(a, "--entry")
+ */
+use Text = std/Text
+
+pub struct Args {
+  // 非空：参数本身有错（用法错误），内容是 phx: 之后的那句话
+  err: [*]u8,
+  // 出现过的选项和它的值（开关的值是空串）
+  names: [*][*]u8,
+  vals: [*][*]u8,
+  rest: [*][*]u8,
+}
+
+fn takesValue(a: []u8) bool {
+  return Text.eq(a, "--backend") || Text.eq(a, "--entry") || Text.eq(a, "-o") || Text.eq(a, "--target") || Text.eq(a, "--ram")
+}
+
+fn isSwitch(a: []u8) bool {
+  return Text.eq(a, "--json") || Text.eq(a, "--check")
+}
+
+// -3 这样的负数是参数，不是选项
+fn isNegative(a: []u8) bool {
+  return len(a) >= 2 && a[0] == '-' && a[1] >= '0' && a[1] <= '9'
+}
+
+pub fn parse(mut argv: [*][*]u8) Args {
+  var a = Args{err: [], names: [], vals: [], rest: []}
+  var i = 0
+  while i < len(argv) && len(a.err) == 0 {
+    if takesValue(argv[i]) {
+      if i + 1 >= len(argv) {
+        a.err = Text.concat(argv[i], " needs a value")
+      } else {
+        vec.push(mut a.names, vec.copy(argv[i]))
+        vec.push(mut a.vals, vec.copy(argv[i + 1]))
+        i += 1
+      }
+    } else if isSwitch(argv[i]) {
+      vec.push(mut a.names, vec.copy(argv[i]))
+      vec.push(mut a.vals, [])
+    } else if len(argv[i]) > 0 && argv[i][0] == '-' && !isNegative(argv[i]) {
+      a.err = Text.concat("unknown option ", argv[i])
+    } else {
+      vec.push(mut a.rest, vec.copy(argv[i]))
+    }
+    i += 1
+  }
+  return a
+}
+
+// 命令 cmd 只接受 allowed（空格分隔的选项名）里的选项；多出来的按出现顺序报第一个，并说明这个命令接受哪些。空串表示没问题
+pub fn allow(mut a: Args, cmd: []u8, allowed: []u8) [*]u8 {
+  var names: [*][*]u8 = []
+  var at = 0
+  while at < len(allowed) {
+    var end = at
+    while end < len(allowed) && allowed[end] != 32 { end += 1 }
+    vec.push(mut names, vec.copy(allowed[at:end]))
+    at = end + 1
+  }
+  for i in 0..len(a.names) {
+    var found = false
+    for q in 0..len(names) {
+      if Text.eq(names[q], a.names[i]) { found = true }
+    }
+    if found { continue }
+    var t = Text.concat(cmd, " does not take ")
+    Text.append(mut t, a.names[i])
+    if len(names) == 0 {
+      Text.append(mut t, " (it takes no options)")
+    } else {
+      Text.append(mut t, " (options: ")
+      for q in 0..len(names) {
+        if q > 0 { Text.append(mut t, ", ") }
+        Text.append(mut t, names[q])
+      }
+      Text.append(mut t, ")")
+    }
+    return t
+  }
+  return []
+}
+
+pub fn has(mut a: Args, name: []u8) bool {
+  for i in 0..len(a.names) {
+    if Text.eq(a.names[i], name) { return true }
+  }
+  return false
+}
+
+// 选项的值，同一个选项写了几次取最后一次；没写返回 false
+pub struct Value { ok: bool, text: [*]u8 }
+
+pub fn value(mut a: Args, name: []u8) Value {
+  var v = Value{ok: false, text: []}
+  for i in 0..len(a.names) {
+    if Text.eq(a.names[i], name) {
+      v.ok = true
+      v.text = vec.copy(a.vals[i])
+    }
+  }
+  return v
+}

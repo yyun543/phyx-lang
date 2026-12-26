@@ -1,0 +1,111 @@
+// Standard library tests: Text, Result, maps, Json, Bytes, Blake2s, Sha256.
+use Text = std/Text
+use Num = std/Result(i32, i32)
+use IntMap = std/IntMap(i32)
+use StrMap = std/StrMap(i32)
+use Json = std/Json
+use Bytes = std/Bytes
+use Blake2s = std/Blake2s
+use Sha256 = std/Sha256
+
+test "Text concatenation and comparison" {
+  var t = Text.concat("ab", "cd")
+  assert(len(t) == 4)
+  assert(Text.eq(t, "abcd"))
+  assert(Text.startsWith(t, "ab"))
+  assert(Text.valid("héllo"))
+}
+
+test "Text number parsing and formatting" {
+  let p = Text.parseInt("123")
+  assert(p.ok)
+  assert(p.value == 123)
+  let n = Text.fromInt(-45)
+  assert(Text.eq(n, "-45"))
+}
+
+test "Text split and find" {
+  let parts = Text.split("a,b,c", ',')
+  assert(len(parts) == 3)
+  assert(Text.eq(parts[2], "c"))
+  assert(Text.find("hello world", "world") == 6)
+}
+
+fn mkResult(which: i32) Num.R {
+  if which == 0 { return Num.R.Err(7) }
+  return Num.R.Ok(10)
+}
+
+fn useTry(which: i32) Num.R {
+  let x = try mkResult(which)
+  return Num.R.Ok(x + 1)
+}
+
+test "Result and try" {
+  match useTry(1) {
+    Num.R.Ok(v) => assert(v == 11)
+    Num.R.Err(e) => assert(false)
+  }
+  match useTry(0) {
+    Num.R.Ok(v) => assert(false)
+    Num.R.Err(e) => assert(e == 7)
+  }
+}
+
+test "IntMap put, get, remove" {
+  var m = IntMap.new(-1)
+  IntMap.put(mut m, 42, 7)
+  assert(IntMap.has(mut m, 42))
+  assert(IntMap.get(mut m, 42).value == 7)
+  assert(IntMap.get(mut m, 5).value == -1)
+  assert(IntMap.remove(mut m, 42))
+  assert(!IntMap.has(mut m, 42))
+}
+
+test "StrMap put, get, remove" {
+  var m = StrMap.new(-1, 0)
+  StrMap.put(mut m, "alice", 3)
+  assert(StrMap.get(mut m, "alice").value == 3)
+  assert(!StrMap.has(mut m, "bob"))
+}
+
+test "Json flat token array" {
+  let src = JsonSrc()
+  let doc = Json.parse(src[0:len(src)], 8, 100)
+  assert(doc.err == 0)
+  let v = Json.field(src[0:len(src)], doc.toks, 0, "a")
+  assert(Json.int(src[0:len(src)], doc.toks, v).value == 1)
+  assert(Json.int(src[0:len(src)], doc.toks, v).ok)
+}
+
+fn JsonSrc() [*]u8 {
+  return vec.copy("{\"a\": 1}")
+}
+
+test "Bytes little-endian and hex" {
+  var out: [*]u8 = []
+  Bytes.put32(mut out, 0x01020304)
+  assert(len(out) == 4)
+  assert(i32(out[0]) == 4)
+  assert(i32(out[3]) == 1)
+  var be: [*]u8 = []
+  Bytes.put32be(mut be, 0x01020304)
+  assert(i32(be[0]) == 1)
+  var p = 0
+  assert(Bytes.read32(out[0:len(out)], mut p) == 0x01020304)
+  assert(p == 4)
+  let h = Bytes.hex(255)
+  assert(Text.eq(h, "ff"))
+}
+
+test "Blake2s and Sha256 reference vectors" {
+  let abc = vec.copy("abc")
+  let b = Blake2s.hash(abc[0:len(abc)])
+  assert(i32(b[0]) == 0x50)
+  assert(i32(b[1]) == 0x8c)
+  assert(i32(b[31]) == 0x82)
+  let s = Sha256.hash(abc, 0, len(abc))
+  assert(i32(s[0]) == 0xba)
+  assert(i32(s[1]) == 0x78)
+  assert(i32(s[31]) == 0xad)
+}

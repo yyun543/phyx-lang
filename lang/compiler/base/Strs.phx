@@ -1,0 +1,73 @@
+/*
+ * Strs：字符串驻留表（自举编译器的基础设施，见 README.md）。
+ *
+ * Phyx 没有递归类型，也不能把拥有缓冲区的字符串放进节点里复制来复制去，所以编译器里所有名字和字符串字面量
+ * 都是一个 i32 的“符号”：同样的字节只存一份，符号相同当且仅当字节相同。比较名字就是比较整数。
+ *
+ *   var s = Strs.new()
+ *   let a = Strs.intern(mut s, "len")        // 第一次出现：新符号；以后同样的字节返回同一个
+ *   Strs.eq(mut s, a, "len")                 // 符号对应的字节是否等于一段文本
+ *   Strs.append(mut s, a, mut out)           // 把符号对应的字节追加到 out（拼报错信息、输出名字）
+ *
+ * 符号从 0 开始按第一次出现的顺序编号。编译器的输出不依赖编号，所以各阶段可以随时驻留自己要用的名字。
+ * 读操作也要写 mut：表里拥有缓冲区，拥有缓冲区的参数必须是 mut。
+ */
+use Text = std/Text
+use Idx = std/StrMap(i32)
+
+pub struct Strs { texts: [*][*]u8, index: Idx.Map }
+
+pub fn new() Strs {
+  return Strs{texts: [], index: Idx.new(-1, 0)}
+}
+
+pub fn intern(mut s: Strs, text: []u8) i32 {
+  let f = Idx.get(mut s.index, text)
+  if f.ok { return f.value }
+  let id = len(s.texts)
+  vec.push(mut s.texts, vec.copy(text))
+  Idx.put(mut s.index, text, id)
+  return id
+}
+
+pub fn length(mut s: Strs, sym: i32) i32 { return len(s.texts[sym]) }
+
+pub fn byteAt(mut s: Strs, sym: i32, i: i32) u8 { return s.texts[sym][i] }
+
+pub fn eq(mut s: Strs, sym: i32, text: []u8) bool {
+  return Text.eq(s.texts[sym], text)
+}
+
+// 把符号对应的字节追加到 out
+pub fn append(mut s: Strs, sym: i32, mut out: [*]u8) {
+  Text.append(mut out, s.texts[sym])
+}
+
+// 符号对应字节的一份拥有的副本
+pub fn copy(mut s: Strs, sym: i32) [*]u8 {
+  return vec.copy(s.texts[sym])
+}
+
+// a 开头是不是 prefix
+pub fn startsWith(mut s: Strs, sym: i32, prefix: []u8) bool {
+  return Text.startsWith(s.texts[sym], prefix)
+}
+
+// 两个符号对应的字节按字典序（逐字节、无符号）比较：<0, 0, >0
+pub fn compare(mut s: Strs, a: i32, b: i32) i32 {
+  let n = len(s.texts[a])
+  let m = len(s.texts[b])
+  var k = n
+  if m < k { k = m }
+  for i in 0..k {
+    let x = s.texts[a][i]
+    let y = s.texts[b][i]
+    if x != y {
+      if x < y { return -1 }
+      return 1
+    }
+  }
+  if n < m { return -1 }
+  if n > m { return 1 }
+  return 0
+}

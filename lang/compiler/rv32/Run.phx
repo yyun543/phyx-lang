@@ -1,0 +1,79 @@
+/*
+ * Run：在 Phyx 写的 RV32 仿真器上运行 backend/Translate 翻出的镜像，读出结果或陷阱
+ * 。
+ *
+ *   var c = Run.load(image, ramBytes, zfinx, args)     // 装镜像、写入口参数
+ *   let r = Run.go(mut c, 100000000)                    // 跑到停机；r.kind 说明怎么结束的
+ *   if r.kind == Run.DONE { ... r.value ... }
+ *   if r.kind == Run.TRAP { ... Trap.name(r.trap) ... }     // 位置还原见 observe/Symbols.trapSite
+ *
+ * 翻译器的约定（rv32/Abi）：邮箱字 0 是状态（1 = 正常结束，2 = 陷阱），字 1 是返回值，字 2 是陷阱码。
+ * 镜像用 exitEcall 选项翻译时，结束时再执行 ecall：a7 = 93（a0 是返回值）或 94（a0 是陷阱码）；
+ * go 两种结束方式都认。
+ */
+use Cpu = rv32/Cpu
+use Bus = rv32/Bus
+use Abi = rv32/Abi
+
+// 怎么结束的
+pub const DONE: i32 = 0
+pub const TRAP: i32 = 1
+// 走满步数还没停
+pub const TIMEOUT: i32 = 2
+// 仿真器出错（访问不存在的地址、非法指令且没有 mtvec）：说明在 cpu.err
+pub const FAULT: i32 = 3
+// 停机了，但邮箱里没有状态（镜像不是翻译器产出的）
+pub const NO_STATUS: i32 = 4
+// 执行了翻译器不会产出的 ecall（调用号不是 93 / 94）：交给宿主，见 sys/Sys.phx
+pub const HOST_CALL: i32 = 5
+
+pub struct Result {
+  kind: i32,
+  value: i32,
+  // 陷阱码 1..8（wasm/Trap），不是陷阱时为 0
+  trap: i32,
+  // 这次 go 执行的指令数
+  steps: i32,
+}
+
+// 新机器：镜像装在地址 0，args 是入口函数的参数（写进参数区），pc 从 0 开始
+pub fn load(image: []u8, ramBytes: i32, zfinx: bool, args: []i32) Cpu.Cpu {
+  return loadAt(image, ramBytes, zfinx, args, 0)
+}
+
+// 大布局的镜像：shift 是 Layout.shift(codeBytes)
+pub fn loadAt(image: []u8, ramBytes: i32, zfinx: bool, args: []i32, shift: i32) Cpu.Cpu {
+  var c = Cpu.new(ramBytes, zfinx)
+  Bus.loadBytes(mut c.mem, 0, image)
+  for i in 0..len(args) { Bus.store(mut c.mem, Abi.ARGS + shift + 4 * i, 4, args[i]) }
+  return c
+}
+
+// 平坦镜像：装在 origin（QEMU virt 的 RAM 起点 0x80000000），pc 从 origin 开始；宿主调用走 semihosting（见 cli/CmdVm）
+pub fn loadFlat(image: []u8, ramBytes: i32, origin: i32) Cpu.Cpu {
+  var c = Cpu.new(ramBytes, false)
+  c.origin = origin
+  c.pc = origin
+  Bus.loadBytes(mut c.mem, 0, image)
+  return c
+}
+
+pub fn go(mut c: Cpu.Cpu, maxSteps: i32) Result {
+  return goAt(mut c, maxSteps, 0)
+}
+
+pub fn goAt(mut c: Cpu.Cpu, maxSteps: i32, shift: i32) Result {
+  let steps = Cpu.run(mut c, maxSteps)
+  if c.status == Cpu.RUNNING { return Result{kind: TIMEOUT, value: 0, trap: 0, steps: steps} }
+  if c.status == Cpu.ERROR { return Result{kind: FAULT, value: 0, trap: 0, steps: steps} }
+  if c.status == Cpu.ECALL {
+    let call = c.x[17]
+    if call == 93 { return Result{kind: DONE, value: c.x[10], trap: 0, steps: steps} }
+    if call == 94 { return Result{kind: TRAP, value: 0, trap: c.x[10], steps: steps} }
+    return Result{kind: HOST_CALL, value: 0, trap: 0, steps: steps}
+  }
+  let status = Bus.word(c.mem, Abi.MAILBOX + shift)
+  if status == 1 { return Result{kind: DONE, value: Bus.word(c.mem, Abi.MAILBOX + shift + 4), trap: 0, steps: steps} }
+  if status == 2 { return Result{kind: TRAP, value: 0, trap: Bus.word(c.mem, Abi.MAILBOX + shift + 8), steps: steps} }
+  return Result{kind: NO_STATUS, value: 0, trap: 0, steps: steps}
+}

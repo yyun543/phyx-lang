@@ -1,0 +1,224 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Phyx",
+  "scopeName": "source.phyx",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#module-header" },
+    { "include": "#use-decl" },
+    { "include": "#declarations" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#contextual" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#calls" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.phyx",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.phyx",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "module-header": {
+      "comment": "文件第一行的 module Name(T: type, E: type)：模块名和类型参数",
+      "match": "^\\s*(module)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "keyword.other.module.phyx" },
+        "2": { "name": "entity.name.namespace.phyx" }
+      }
+    },
+    "use-decl": {
+      "comment": "use 短名 = 路径(实参…)；路径里的 / 是目录分隔",
+      "match": "^\\s*(use)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(=)\\s*([A-Za-z_][A-Za-z0-9_/]*)",
+      "captures": {
+        "1": { "name": "keyword.other.use.phyx" },
+        "2": { "name": "entity.name.namespace.phyx" },
+        "3": { "name": "keyword.operator.assignment.phyx" },
+        "4": { "name": "entity.name.type.module.phyx" }
+      }
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "comment": "fn 名字",
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.phyx" },
+            "2": { "name": "entity.name.function.phyx" }
+          }
+        },
+        {
+          "comment": "struct / enum 名字",
+          "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.phyx" },
+            "2": { "name": "entity.name.type.phyx" }
+          }
+        },
+        {
+          "comment": "const 名字",
+          "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.phyx" },
+            "2": { "name": "variable.other.constant.phyx" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.phyx",
+      "begin": "\"",
+      "end": "\"|$",
+      "patterns": [{ "include": "#escapes" }]
+    },
+    "chars": {
+      "comment": "字符字面量是整数（Unicode 码点）：'a'、'\\n'、'\\u{3b1}'",
+      "name": "string.quoted.single.phyx",
+      "match": "'(?:\\\\(?:u\\{[0-9A-Fa-f]+\\}|[ntr0\\\\'\"])|[^'\\\\\\n])'",
+      "captures": {
+        "0": { "patterns": [{ "include": "#escapes" }] }
+      }
+    },
+    "escapes": {
+      "name": "constant.character.escape.phyx",
+      "match": "\\\\(?:u\\{[0-9A-Fa-f]+\\}|[ntr0\\\\'\"])"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.phyx",
+          "match": "\\b0x[0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.phyx",
+          "match": "\\b0b[01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.phyx",
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)"
+        },
+        {
+          "name": "constant.numeric.integer.phyx",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.phyx",
+          "match": "\\b(if|else|match|while|for|in|break|continue|return)\\b"
+        },
+        {
+          "name": "constant.language.boolean.phyx",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "storage.modifier.phyx",
+          "match": "\\b(pub|pure|extern|mut)\\b"
+        },
+        {
+          "name": "storage.type.phyx",
+          "match": "\\b(fn|let|var|const|struct|enum)\\b"
+        }
+      ]
+    },
+    "contextual": {
+      "comment": "try / move 只在后面紧跟名字时才是关键字（见 parser.ts），否则是普通名字",
+      "match": "\\b(try|move)(?=\\s+[A-Za-z_])",
+      "name": "keyword.other.phyx"
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.phyx",
+          "match": "\\b(i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|bool|char|str|int|usize)\\b"
+        },
+        {
+          "comment": "[*]T、[]T、[N]T 的方括号前缀；[*] 是拥有的缓冲区",
+          "name": "storage.type.slice.phyx",
+          "match": "\\[\\*\\]"
+        },
+        {
+          "comment": "两个字符以上的全大写名字是常量（BAD_ARG、STRING）；单个大写字母是类型参数（T、V），归下一条",
+          "name": "variable.other.constant.phyx",
+          "match": "\\b[A-Z][A-Z0-9_]+\\b"
+        },
+        {
+          "comment": "大写开头的名字：结构体、枚举、模块别名（Vec.V、Num.R）",
+          "name": "entity.name.type.phyx",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "name": "support.function.builtin.phyx",
+      "match": "\\b(len|trap|assert)(?=\\s*\\()"
+    },
+    "calls": {
+      "name": "entity.name.function.call.phyx",
+      "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*\\()"
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.range.phyx",
+          "match": "\\.\\.=|\\.\\."
+        },
+        {
+          "name": "keyword.operator.arrow.phyx",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.assignment.compound.phyx",
+          "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^="
+        },
+        {
+          "name": "keyword.operator.comparison.phyx",
+          "match": "==|!=|<=|>="
+        },
+        {
+          "name": "keyword.operator.logical.phyx",
+          "match": "&&|\\|\\||!"
+        },
+        {
+          "name": "keyword.operator.arithmetic.phyx",
+          "match": "<<|>>|[-+*/%&|^]"
+        },
+        {
+          "name": "keyword.operator.comparison.phyx",
+          "match": "[<>]"
+        },
+        {
+          "name": "keyword.operator.assignment.phyx",
+          "match": "="
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.phyx",
+          "match": "[,;:]"
+        },
+        {
+          "name": "punctuation.accessor.phyx",
+          "match": "\\."
+        }
+      ]
+    }
+  }
+}

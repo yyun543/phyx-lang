@@ -1,0 +1,167 @@
+/*
+ * Path：模块路径。
+ *
+ * 模块名是相对项目根的路径，去掉 .phx，例如 `net/Frame`；根目录的模块没有目录部分（`Main`）。
+ * 每一段必须是标识符，所以模块名里不会有 `.`，函数的完整名字 `net/Frame.send` 仍然以第一个 `.` 分成模块和名字。
+ * 代码里的 `Frame.f()` 怎么找 Frame：先找本文件的 use 别名，再找同一目录下的模块，都没有就是未知名字。
+ * `use` 里的路径永远从项目根算起。以 `/` 开头的名字是编译器内部用的绝对路径，用户写不出来。
+ *
+ * 名字都是 Strs 的符号；没有目录写成 -1（参考实现 里的空串 ''）。查找要传“路径集合/别名表”，
+ * 它们是 std/IntMap(i32)（键是符号）：Phyx 没有闭包，不能像 参考实现 那样传一个 has(path) 谓词。
+ * 读符号的字节要写 mut s（表里拥有缓冲区）；要固化一段字节（截取子串再 intern）先 Strs.copy 出来，
+ * 因为 Strs.intern 会改 s，同一个表达式里再借 s 的缓冲区是独占访问错误。
+ */
+use Strs = base/Strs
+use Names = std/IntMap(i32)
+
+// 符号 sym 的 [from, to) 字节，intern 成新符号（通常是已有的）
+pub fn sub(mut s: Strs.Strs, sym: i32, from: i32, to: i32) i32 {
+  var tmp = Strs.copy(mut s, sym)
+  return Strs.intern(mut s, tmp[from:to])
+}
+
+// 路径里最后一段之前的部分；没有 '/' 返回 -1
+pub fn dirOf(mut s: Strs.Strs, path: i32) i32 {
+  var at = -1
+  for i in 0..Strs.length(mut s, path) {
+    if Strs.byteAt(mut s, path, i) == '/' { at = i }
+  }
+  // 根目录的模块（没有 '/'）的目录是空字符串，不是“没有”：参考实现的 dirOf 返回 ''，
+  // 实例模块的 dir 字段要写成“有，空串”，和 参考实现的 wire 逐字节一致
+  if at < 0 { return sub(mut s, path, 0, 0) }
+  return sub(mut s, path, 0, at)
+}
+
+// 路径里最后一段；没有 '/' 就是整个路径
+pub fn shortOf(mut s: Strs.Strs, path: i32) i32 {
+  var at = -1
+  for i in 0..Strs.length(mut s, path) {
+    if Strs.byteAt(mut s, path, i) == '/' { at = i }
+  }
+  return sub(mut s, path, at + 1, Strs.length(mut s, path))
+}
+
+// dir 为 -1（或空串）时就是 name，否则 dir + "/" + name
+pub fn joinPath(mut s: Strs.Strs, dir: i32, name: i32) i32 {
+  if dir == -1 { return name }
+  if Strs.length(mut s, dir) == 0 { return name }
+  var out: [*]u8 = []
+  Strs.append(mut s, dir, mut out)
+  vec.push(mut out, '/')
+  Strs.append(mut s, name, mut out)
+  return Strs.intern(mut s, out)
+}
+
+fn isAlpha(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn isAlnum(c: u8) bool {
+  return isAlpha(c) || (c >= '0' && c <= '9')
+}
+
+// 一段（不含 '/'）是不是标识符
+fn segmentOk(mut s: Strs.Strs, path: i32, start: i32, stop: i32) bool {
+  if stop <= start { return false }
+  if !isAlpha(Strs.byteAt(mut s, path, start)) { return false }
+  for j in start + 1..stop {
+    if !isAlnum(Strs.byteAt(mut s, path, j)) { return false }
+  }
+  return true
+}
+
+// 模块路径的每一段都必须是标识符；返回第一个不合格的段（符号），全合格返回 -1
+pub fn badSegment(mut s: Strs.Strs, path: i32) i32 {
+  let n = Strs.length(mut s, path)
+  var start = 0
+  var i = 0
+  while i <= n {
+    if i == n || Strs.byteAt(mut s, path, i) == '/' {
+      if !segmentOk(mut s, path, start, i) { return sub(mut s, path, start, i) }
+      start = i + 1
+    }
+    i += 1
+  }
+  return -1
+}
+
+// 编辑距离（插入、删除、替换各算 1），按字节算；模块路径都是 ASCII，和 参考实现 按字符算相同
+pub fn editDistance(mut s: Strs.Strs, a: i32, b: i32) i32 {
+  let bn = Strs.length(mut s, b)
+  var prev: [*]i32 = []
+  for j in 0..bn + 1 {
+    vec.push(mut prev, j)
+  }
+  for i in 1..Strs.length(mut s, a) + 1 {
+    var diag = prev[0]
+    prev[0] = i
+    for j in 1..bn + 1 {
+      let up = prev[j]
+      var best = up + 1
+      let left = prev[j - 1] + 1
+      if left < best { best = left }
+      var sub0 = diag
+      if Strs.byteAt(mut s, a, i - 1) != Strs.byteAt(mut s, b, j - 1) { sub0 = diag + 1 }
+      if sub0 < best { best = sub0 }
+      prev[j] = best
+      diag = up
+    }
+  }
+  return prev[bn]
+}
+
+// 最接近 name 的候选（距离不超过名字长度的三分之一，至少容许 1），按候选顺序取第一个最小的；没有返回 -1
+pub fn nearest(mut s: Strs.Strs, name: i32, cands: []i32) i32 {
+  let nl = Strs.length(mut s, name)
+  var best = -1
+  var bestD = 0
+  for c in cands {
+    let d = editDistance(mut s, c, name)
+    var lim = Strs.length(mut s, c)
+    if nl < lim { lim = nl }
+    var maxd = 1
+    if nl / 3 > maxd { maxd = nl / 3 }
+    if d < lim && d <= maxd {
+      if best == -1 || d < bestD {
+        best = c
+        bestD = d
+      }
+    }
+  }
+  return best
+}
+
+// path 是不是在路径集合里
+fn has(mut paths: Names.Map, path: i32) bool {
+  return Names.get(mut paths, path).ok
+}
+
+// 代码里写的模块短名 → 完整路径；找不到返回 -1。
+// 顺序：以 `/` 开头的是编译器内部的绝对路径（返回去掉 `/` 的路径）；然后本文件的 use 别名；然后同一目录下的模块。
+// 别名和同目录模块重名是编译错误（Expand 检查），所以顺序不改变结果。
+pub fn resolveModule(
+  mut s: Strs.Strs,
+  dir: i32,
+  mut aliases: Names.Map,
+  name: i32,
+  mut paths: Names.Map,
+) i32 {
+  if Strs.startsWith(mut s, name, "/") {
+    let rest = sub(mut s, name, 1, Strs.length(mut s, name))
+    if has(mut paths, rest) { return rest }
+    return -1
+  }
+  let al = Names.get(mut aliases, name)
+  if al.ok { return al.value }
+  let path = joinPath(mut s, dir, name)
+  if has(mut paths, path) { return path }
+  return -1
+}
+
+// 报错里不显示内部的绝对路径记号：去掉开头的 `/`
+pub fn shown(mut s: Strs.Strs, name: i32) i32 {
+  if Strs.startsWith(mut s, name, "/") {
+    return sub(mut s, name, 1, Strs.length(mut s, name))
+  }
+  return name
+}

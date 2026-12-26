@@ -1,0 +1,167 @@
+/*
+ * Fmt：Phyx 格式化器。零配置，只做四件事：
+ *   1. 缩进：每进一层 { 缩进 2 个空格；( 和 [ 没闭合时，续行再多缩进 2 个空格
+ *   2. 去掉行尾空白
+ *   3. 连续的空行压成一行，文件开头的空行去掉
+ *   4. 文件以一个换行结尾
+ * 不动行内的空格，也不增删、移动换行：换行决定自动补分号的位置，所以格式化不会改变程序的含义。
+ * 注释和字符串里的内容原样保留，块注释内部的行不重新缩进。
+ *
+ *   let text = Fmt.format(src)        // 已经格式化好的源码，format 是幂等的
+ *
+ * 只有 ASCII 的结构字符（花括号、圆括号、方括号、引号、斜杠、星号、空格、制表符、换行）有含义，
+ * 所以直接按字节处理；其余字节（UTF-8 的中文注释等）原样通过。
+ */
+
+const LF: u8 = 10
+const CR: u8 = 13
+const SP: u8 = 32
+const TAB: u8 = 9
+const DQUOTE: u8 = 34
+const SQUOTE: u8 = 39
+const STAR: u8 = 42
+const SLASH: u8 = 47
+const BACKSLASH: u8 = 92
+const LBRACE: u8 = 123
+const RBRACE: u8 = 125
+const LPAREN: u8 = 40
+const RPAREN: u8 = 41
+const LBRACKET: u8 = 91
+const RBRACKET: u8 = 93
+
+struct Depth { brace: i32, paren: i32, inBlock: bool }
+
+fn isBlank(c: u8) bool {
+  return c == SP || c == TAB
+}
+
+// 扫 b[from..to)（跳过字符串、字符字面量和注释），更新花括号和圆/方括号的深度
+fn scan(b: []u8, from: i32, to: i32, mut d: Depth) {
+  var i = from
+  d.inBlock = false
+  while i < to {
+    let c = b[i]
+    if c == SLASH && i + 1 < to && b[i + 1] == SLASH { return }
+    if c == SLASH && i + 1 < to && b[i + 1] == STAR {
+      var end = -1
+      var k = i + 2
+      while k + 1 < to && end < 0 {
+        if b[k] == STAR && b[k + 1] == SLASH { end = k }
+        k += 1
+      }
+      if end < 0 {
+        d.inBlock = true
+        return
+      }
+      i = end + 2
+      continue
+    }
+    if c == DQUOTE || c == SQUOTE {
+      i += 1
+      while i < to && b[i] != c {
+        if b[i] == BACKSLASH {
+          i += 2
+        } else {
+          i += 1
+        }
+      }
+      i += 1
+      continue
+    }
+    if c == LBRACE {
+      d.brace += 1
+    } else if c == RBRACE {
+      if d.brace > 0 { d.brace -= 1 }
+    } else if c == LPAREN || c == LBRACKET {
+      d.paren += 1
+    } else if c == RPAREN || c == RBRACKET {
+      if d.paren > 0 { d.paren -= 1 }
+    }
+    i += 1
+  }
+}
+
+// 换行统一成 \n（\r\n 和单独的 \r 都算一个换行）
+fn normalize(src: []u8) [*]u8 {
+  var b: [*]u8 = []
+  var k = 0
+  while k < len(src) {
+    if src[k] == CR {
+      vec.push(mut b, LF)
+      if k + 1 < len(src) && src[k + 1] == LF { k += 1 }
+    } else {
+      vec.push(mut b, src[k])
+    }
+    k += 1
+  }
+  return b
+}
+
+// 一行（已去掉行尾空白）写进 out：先补上前面攒着的空行，再写缩进和内容
+fn emit(mut out: [*]u8, pending: i32, b: []u8, from: i32, to: i32, indent: i32) {
+  for i in 0..pending { vec.push(mut out, LF) }
+  for i in 0..indent { vec.push(mut out, SP) }
+  for i in from..to { vec.push(mut out, b[i]) }
+  vec.push(mut out, LF)
+}
+
+pub fn format(src: []u8) [*]u8 {
+  let b = normalize(src)
+  var out: [*]u8 = []
+  var d = Depth{brace: 0, paren: 0, inBlock: false}
+  // 空行不立刻写：后面还有内容才写，所以末尾的空行自然消失
+  var pending = 0
+  // 到目前为止“推进去”的行数（含空行），对应 参考实现 里 out.length
+  var nlines = 0
+  var blank = false
+  var ls = 0
+  while ls <= len(b) {
+    var le = ls
+    while le < len(b) && b[le] != LF { le += 1 }
+    var te = le
+    while te > ls && isBlank(b[te - 1]) { te -= 1 }
+    if d.inBlock {
+      if te == ls {
+        pending += 1
+      } else {
+        emit(mut out, pending, b, ls, te, 0)
+        pending = 0
+        var k = ls
+        var end = -1
+        while k + 1 < te && end < 0 {
+          if b[k] == STAR && b[k + 1] == SLASH { end = k }
+          k += 1
+        }
+        if end >= 0 { scan(b, end + 2, te, mut d) }
+      }
+      nlines += 1
+      blank = false
+    } else {
+      var bs = ls
+      while bs < te && isBlank(b[bs]) { bs += 1 }
+      if bs == te {
+        if !blank && nlines > 0 {
+          pending += 1
+          nlines += 1
+        }
+        blank = true
+      } else {
+        blank = false
+        var lead = 0
+        while bs + lead < te && (b[bs + lead] == RBRACE || b[bs + lead] == RPAREN || b[bs + lead] == RBRACKET) { lead += 1 }
+        var closesBraces = 0
+        for q in 0..lead { if b[bs + q] == RBRACE { closesBraces += 1 } }
+        let closesParens = lead - closesBraces
+        var depth = 0
+        if d.brace > closesBraces { depth += d.brace - closesBraces }
+        if d.paren > closesParens { depth += d.paren - closesParens }
+        emit(mut out, pending, b, bs, te, 2 * depth)
+        pending = 0
+        nlines += 1
+        scan(b, bs, te, mut d)
+      }
+    }
+    ls = le + 1
+  }
+  return out
+}

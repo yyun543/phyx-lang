@@ -1,0 +1,443 @@
+/*
+ * Manifest：项目清单 phx.json（对应 参考实现/参考实现 和 phx.ts 里的 lock）。目录就是包，清单放在项目根：
+ *
+ *   {
+ *     "entry": "app/Main.main",            // phx run 默认运行的函数（完整名字）
+ *     "stackBytes": 65536,                 // 栈区字节数
+ *     "maxPages": 256,                     // 堆最多长到多少个 64 KiB 页
+ *     "deps": { "vendor/json": "blake2s:3f2a…" },   // 目录 → 该目录下全部 .phx 的 BLAKE2s-256
+ *     "note": "随便写，工具不读"
+ *   }
+ *
+ * 全部字段可选，未知字段是错误。依赖的哈希不符就拒绝编译：升级依赖就是改清单里的一个哈希。
+ *
+ *   var m = Manifest.parse(text, "phx.json")           // m.err 非空就是出错说明（不含换行）
+ *   let bad = Manifest.verify(mut m, mut files)         // 依赖哈希核对；空串表示通过
+ *   let r = Manifest.relock(text, mut files)            // phx lock：重算哈希，写回清单
+ *
+ * 与参考实现的差别（都是边角）：数字只认十进制 i32 整数，写成 1024.0 或 1e3 的 stackBytes 算“不是整数”；
+ * “not valid JSON”后面括号里的原因是 std/Json 自己的说明，不是 V8 的。
+ */
+use Json = std/Json
+use Text = std/Text
+use Blake2s = std/Blake2s
+use Source = tool/Source
+
+pub struct Manifest {
+  err: [*]u8,
+  hasEntry: bool,
+  entry: [*]u8,
+  // 0 = 没写
+  stackBytes: i32,
+  maxPages: i32,
+  depDir: [*][*]u8,
+  depHash: [*][*]u8,
+}
+
+fn isWord(c: u8) bool {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+// /^[\w/]+\.\w+$/
+fn entryOk(s: []u8) bool {
+  var dot = -1
+  for i in 0..len(s) {
+    let c = s[i]
+    if c == '.' {
+      if dot >= 0 { return false }
+      dot = i
+    } else if !(isWord(c) || c == '/') {
+      return false
+    }
+  }
+  if dot < 1 || dot == len(s) - 1 { return false }
+  for i in dot + 1..len(s) {
+    if s[i] == '/' { return false }
+  }
+  return true
+}
+
+// /^[\w/]+$/，且不以 / 开头或结尾
+fn depDirOk(s: []u8) bool {
+  if len(s) == 0 || s[0] == '/' || s[len(s) - 1] == '/' { return false }
+  for c in s {
+    if !(isWord(c) || c == '/') { return false }
+  }
+  return true
+}
+
+// /^blake2s:[0-9a-f]{64}$/
+fn hashOk(s: []u8) bool {
+  if len(s) != 72 || !Text.startsWith(s, "blake2s:") { return false }
+  for i in 8..72 {
+    let c = s[i]
+    if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+  }
+  return true
+}
+
+// ---------------------------------------------------------------- 把 JSON 值写成文字（JSON.stringify 的写法）
+
+fn indent(mut out: [*]u8, level: i32) {
+  for i in 0..2 * level { vec.push(mut out, ' ') }
+}
+
+fn numberText(mut out: [*]u8, s: []u8) {
+  if len(s) == 2 && s[0] == '-' && s[1] == '0' {
+    vec.push(mut out, '0')
+  } else {
+    Text.append(mut out, s)
+  }
+}
+
+// pretty：缩进 2 个空格、一项一行；否则全部挤在一行、没有空格
+fn emit(mut out: [*]u8, src: []u8, toks: []Json.Tok, i: i32, pretty: bool, level: i32) {
+  let k = toks[i].kind
+  if k == Json.STRING {
+    let s = Json.unescape(src, toks, i)
+    Json.quote(mut out, s)
+  } else if k == Json.NUMBER {
+    numberText(mut out, src[toks[i].start:toks[i].end])
+  } else if k == Json.ARRAY || k == Json.OBJECT {
+    var open: u8 = '['
+    var close: u8 = ']'
+    if k == Json.OBJECT {
+      open = '{'
+      close = '}'
+    }
+    vec.push(mut out, open)
+    var j = i + 1
+    for n in 0..toks[i].size {
+      if n > 0 { vec.push(mut out, ',') }
+      if pretty {
+        vec.push(mut out, '\n')
+        indent(mut out, level + 1)
+      }
+      if k == Json.OBJECT {
+        let key = Json.unescape(src, toks, j)
+        Json.quote(mut out, key)
+        vec.push(mut out, ':')
+        if pretty { vec.push(mut out, ' ') }
+        j += 1
+      }
+      emit(mut out, src, toks, j, pretty, level + 1)
+      j = toks[j].next
+    }
+    if pretty && toks[i].size > 0 {
+      vec.push(mut out, '\n')
+      indent(mut out, level)
+    }
+    vec.push(mut out, close)
+  } else {
+    Text.append(mut out, src[toks[i].start:toks[i].end])
+  }
+}
+
+fn show(src: []u8, toks: []Json.Tok, i: i32) [*]u8 {
+  var out: [*]u8 = []
+  emit(mut out, src, toks, i, false, 0)
+  return out
+}
+
+fn say(file: []u8, msg: []u8) [*]u8 {
+  var t = vec.copy(file)
+  Text.append(mut t, ": ")
+  Text.append(mut t, msg)
+  return t
+}
+
+fn jsonProblem(code: i32) [*]u8 {
+  if code == Json.ERR_DEPTH { return vec.copy("nested too deeply") }
+  if code == Json.ERR_TOKENS { return vec.copy("too many values") }
+  if code == Json.ERR_TRAILING { return vec.copy("unexpected content after the value") }
+  if code == Json.ERR_UTF8 { return vec.copy("invalid UTF-8") }
+  return vec.copy("syntax error")
+}
+
+// 对象 obj 里 key 对应的值（重复的键取最后一个，和 JSON.parse 一样）；没有返回 -1
+fn last(src: []u8, toks: []Json.Tok, obj: i32, key: []u8) i32 {
+  var found = -1
+  var j = obj + 1
+  for n in 0..toks[obj].size {
+    if Json.is(src, toks, j, key) { found = j + 1 }
+    j = toks[j + 1].next
+  }
+  return found
+}
+
+fn knownKey(src: []u8, toks: []Json.Tok, j: i32) bool {
+  return Json.is(src, toks, j, "entry") || Json.is(src, toks, j, "stackBytes") || Json.is(src, toks, j, "maxPages") || Json.is(src, toks, j, "deps") || Json.is(src, toks, j, "note")
+}
+
+fn bad(file: []u8, msg: []u8) Manifest {
+  return Manifest{err: say(file, msg), hasEntry: false, entry: [], stackBytes: 0, maxPages: 0, depDir: [], depHash: []}
+}
+
+pub fn parse(src: []u8, file: []u8) Manifest {
+  let doc = Json.parse(src, 64, 100000)
+  if doc.err != 0 {
+    var t = vec.copy("not valid JSON (")
+    let why = jsonProblem(doc.err)
+    Text.append(mut t, why)
+    Text.append(mut t, " at byte ")
+    let at = Text.fromInt(doc.pos)
+    Text.append(mut t, at)
+    Text.append(mut t, ")")
+    return bad(file, t)
+  }
+  let toks = vec.copy(doc.toks)
+  if toks[0].kind != Json.OBJECT {
+    return bad(file, "the top level must be an object like {\"entry\": \"app/Main.main\"}")
+  }
+  var j = 1
+  for n in 0..toks[0].size {
+    if !knownKey(src, toks, j) {
+      var t = vec.copy("unknown field \"")
+      let k = Json.unescape(src, toks, j)
+      Text.append(mut t, k)
+      Text.append(mut t, "\" (fields: entry, stackBytes, maxPages, deps, note)")
+      return bad(file, t)
+    }
+    j = toks[j + 1].next
+  }
+  var m = Manifest{err: [], hasEntry: false, entry: [], stackBytes: 0, maxPages: 0, depDir: [], depHash: []}
+  let e = last(src, toks, 0, "entry")
+  if e >= 0 {
+    var ok = false
+    var name: [*]u8 = []
+    if toks[e].kind == Json.STRING {
+      name = Json.unescape(src, toks, e)
+      ok = entryOk(name)
+    }
+    if !ok {
+      var t = vec.copy("\"entry\" must be a full function name such as \"app/Main.main\", got ")
+      let shown = show(src, toks, e)
+      Text.append(mut t, shown)
+      return bad(file, t)
+    }
+    m.hasEntry = true
+    m.entry = move name
+  }
+  let sb = last(src, toks, 0, "stackBytes")
+  if sb >= 0 {
+    var ok = false
+    if toks[sb].kind == Json.NUMBER {
+      let v = Json.int(src, toks, sb)
+      if v.ok && v.value >= 1024 && v.value % 4 == 0 {
+        ok = true
+        m.stackBytes = v.value
+      }
+    }
+    if !ok {
+      var t = vec.copy("\"stackBytes\" must be an integer multiple of 4, at least 1024, got ")
+      let shown = show(src, toks, sb)
+      Text.append(mut t, shown)
+      return bad(file, t)
+    }
+  }
+  let mp = last(src, toks, 0, "maxPages")
+  if mp >= 0 {
+    var ok = false
+    if toks[mp].kind == Json.NUMBER {
+      let v = Json.int(src, toks, mp)
+      if v.ok && v.value >= 1 && v.value <= 65535 {
+        ok = true
+        m.maxPages = v.value
+      }
+    }
+    if !ok {
+      var t = vec.copy("\"maxPages\" must be an integer from 1 to 65535, got ")
+      let shown = show(src, toks, mp)
+      Text.append(mut t, shown)
+      return bad(file, t)
+    }
+  }
+  let d = last(src, toks, 0, "deps")
+  if d >= 0 {
+    if toks[d].kind != Json.OBJECT {
+      return bad(file, "\"deps\" must map a directory to its hash: {\"vendor/json\": \"blake2s:…\"}")
+    }
+    var q = d + 1
+    for n in 0..toks[d].size {
+      let dir = Json.unescape(src, toks, q)
+      if !depDirOk(dir) {
+        var t = vec.copy("dependency directory \"")
+        Text.append(mut t, dir)
+        Text.append(mut t, "\" must be a relative path such as vendor/json")
+        return bad(file, t)
+      }
+      var hash: [*]u8 = []
+      var ok = false
+      if toks[q + 1].kind == Json.STRING {
+        hash = Json.unescape(src, toks, q + 1)
+        ok = hashOk(hash)
+      }
+      if !ok {
+        var t = vec.copy("dependency ")
+        Text.append(mut t, dir)
+        Text.append(mut t, " needs a hash written blake2s:<64 hex digits>; run phx lock to fill it in")
+        return bad(file, t)
+      }
+      vec.push(mut m.depDir, move dir)
+      vec.push(mut m.depHash, move hash)
+      q = toks[q + 1].next
+    }
+  }
+  return m
+}
+
+// ---------------------------------------------------------------- 依赖的哈希
+
+// path 以 dir/ 开头
+fn under(path: []u8, dir: []u8) bool {
+  if len(path) <= len(dir) || !Text.startsWith(path, dir) { return false }
+  return path[len(dir)] == '/'
+}
+
+// 字节序比较：a 排在 b 前面
+fn lessBytes(a: []u8, b: []u8) bool {
+  var i = 0
+  while i < len(a) && i < len(b) {
+    if a[i] != b[i] { return a[i] < b[i] }
+    i += 1
+  }
+  return len(a) < len(b)
+}
+
+// dir 下的文件（下标），按相对 dir 的路径排序
+fn sortedUnder(mut f: Source.Files, dir: []u8) [*]i32 {
+  var idx: [*]i32 = []
+  for i in 0..len(f.rel) {
+    if under(f.rel[i], dir) { vec.push(mut idx, i) }
+  }
+  var i = 1
+  while i < len(idx) {
+    let v = idx[i]
+    var j = i
+    while j > 0 && lessBytes(f.rel[v][len(dir) + 1:len(f.rel[v])], f.rel[idx[j - 1]][len(dir) + 1:len(f.rel[idx[j - 1]])]) {
+      idx[j] = idx[j - 1]
+      j -= 1
+    }
+    idx[j] = v
+    i += 1
+  }
+  return idx
+}
+
+pub fn countUnder(mut f: Source.Files, dir: []u8) i32 {
+  var n = 0
+  for i in 0..len(f.rel) {
+    if under(f.rel[i], dir) { n += 1 }
+  }
+  return n
+}
+
+// dir 下全部 .phx 的内容哈希：相对路径（排序）和内容依次喂进去，路径之后、内容之后各一个 NUL
+pub fn hashDir(mut f: Source.Files, dir: []u8) [*]u8 {
+  let idx = sortedUnder(mut f, dir)
+  var h = Blake2s.init(32)
+  var nul: [*]u8 = []
+  vec.push(mut nul, 0)
+  for q in 0..len(idx) {
+    let at = idx[q]
+    Blake2s.update(mut h, f.rel[at][len(dir) + 1:len(f.rel[at])])
+    Blake2s.update(mut h, nul)
+    Blake2s.update(mut h, f.src[at])
+    Blake2s.update(mut h, nul)
+  }
+  let digest = Blake2s.final(mut h)
+  var out = vec.copy("blake2s:")
+  let hexd = vec.copy("0123456789abcdef")
+  for i in 0..32 {
+    vec.push(mut out, hexd[i32(digest[i] >> 4)])
+    vec.push(mut out, hexd[i32(digest[i] & 15)])
+  }
+  return out
+}
+
+// 核对依赖：哈希不符返回出错说明（旧哈希和新哈希都写出来），都符合返回空
+pub fn verify(mut m: Manifest, mut f: Source.Files) [*]u8 {
+  for k in 0..len(m.depDir) {
+    if countUnder(mut f, m.depDir[k]) == 0 {
+      var t = vec.copy("dependency ")
+      Text.append(mut t, m.depDir[k])
+      Text.append(mut t, ": no .phx files found under ")
+      Text.append(mut t, m.depDir[k])
+      Text.append(mut t, "/ (is the source checked in?)")
+      return t
+    }
+    let got = hashDir(mut f, m.depDir[k])
+    if !Text.eq(got, m.depHash[k]) {
+      var t = vec.copy("dependency ")
+      Text.append(mut t, m.depDir[k])
+      Text.append(mut t, " changed: phx.json has ")
+      Text.append(mut t, m.depHash[k])
+      Text.append(mut t, ", the files hash to ")
+      Text.append(mut t, got)
+      Text.append(mut t, ". If you meant to update it, put the new hash in phx.json")
+      return t
+    }
+  }
+  return []
+}
+
+// ---------------------------------------------------------------- phx lock
+
+// err 非空：manifest 为真是清单本身有问题（退出码 1），否则是用法问题（退出码 2）。
+// 成功时 text 是新的 phx.json，lines 是每个依赖一行 `目录 哈希`
+pub struct Locked { err: [*]u8, manifest: bool, text: [*]u8, lines: [*][*]u8 }
+
+pub fn relock(src: []u8, mut f: Source.Files) Locked {
+  var m = parse(src, "phx.json")
+  if len(m.err) > 0 { return Locked{err: vec.copy(m.err), manifest: true, text: [], lines: []} }
+  if len(m.depDir) == 0 { return Locked{err: vec.copy("phx.json has no \"deps\" to lock"), manifest: false, text: [], lines: []} }
+  var next: [*][*]u8 = []
+  for k in 0..len(m.depDir) {
+    if countUnder(mut f, m.depDir[k]) == 0 {
+      var t = vec.copy("dependency ")
+      Text.append(mut t, m.depDir[k])
+      Text.append(mut t, ": no .phx files under ")
+      Text.append(mut t, m.depDir[k])
+      Text.append(mut t, "/")
+      return Locked{err: move t, manifest: false, text: [], lines: []}
+    }
+    var h = hashDir(mut f, m.depDir[k])
+    vec.push(mut next, move h)
+  }
+  // 重新写清单：别的字段原样，只换 deps 的内容（写法同 JSON.stringify(x, null, 2)）
+  let doc = Json.parse(src, 64, 100000)
+  let toks = vec.copy(doc.toks)
+  var out: [*]u8 = []
+  Text.append(mut out, "{")
+  var j = 1
+  for n in 0..toks[0].size {
+    if n > 0 { Text.append(mut out, ",") }
+    Text.append(mut out, "\n  ")
+    let key = Json.unescape(src, toks, j)
+    Json.quote(mut out, key)
+    Text.append(mut out, ": ")
+    if Text.eq(key, "deps") {
+      Text.append(mut out, "{")
+      for k in 0..len(m.depDir) {
+        if k > 0 { Text.append(mut out, ",") }
+        Text.append(mut out, "\n    ")
+        Json.quote(mut out, m.depDir[k])
+        Text.append(mut out, ": ")
+        Json.quote(mut out, next[k])
+      }
+      Text.append(mut out, "\n  }")
+    } else {
+      emit(mut out, src, toks, j + 1, true, 1)
+    }
+    j = toks[j + 1].next
+  }
+  Text.append(mut out, "\n}\n")
+  var lines: [*][*]u8 = []
+  for k in 0..len(m.depDir) {
+    var l = vec.copy(m.depDir[k])
+    Text.append(mut l, " ")
+    Text.append(mut l, next[k])
+    vec.push(mut lines, move l)
+  }
+  return Locked{err: [], manifest: false, text: move out, lines: move lines}
+}

@@ -1,0 +1,434 @@
+/*
+ * Json：JSON 的扁平 token 数组解析器和读取函数。
+ *
+ *   let doc = Json.parse(src, 64, 100000)      // 最大嵌套深度、最多多少个 token
+ *   if doc.err != 0 { ... }                    // 0 = 成功；其余见下面的 ERR_*，doc.pos 是出错位置
+ *   let root = 0                               // 根值永远是 0 号 token
+ *   let v = Json.field(src, doc.toks, root, "name")      // 对象里按键取值，返回 token 号，没有返回 -1
+ *
+ * 一个 token 指向 src 里的一段字节，不拷贝内容，也不递归：
+ *   kind  NULL FALSE TRUE NUMBER STRING ARRAY OBJECT
+ *   start/end  字节范围。字符串不含两边的引号，其余含全部字符；容器含 [ ] 或 { }
+ *   size  容器的直接子值个数（对象数的是键值对个数，不数键）
+ *   next  这个值（连同它的全部后代）之后的下一个 token 号。跳过一棵子树只需 j = toks[j].next
+ * 对象里键是紧挨在值前面的一个 STRING token，所以对象的 token 序列是 键 值 键 值……
+ *
+ * 为什么是扁平数组：Phyx 不允许递归类型，不用递归的解析和遍历也不会被一段恶意的 [[[[... 打穿固定大小的栈。
+ * 解析器用显式栈，深度超过 maxDepth 就报错；token 数超过 maxToks 报错。RFC 8259 第 9 节允许实现设这些上限。
+ *
+ * 数字不转成浮点，保留原文；整数用 int() 读。字符串里的转义保留原文，用 unescape() 才解开。
+ * 输入必须是合法 UTF-8（否则 ERR_UTF8）。
+ */
+
+pub const NULL: i32 = 0
+pub const FALSE: i32 = 1
+pub const TRUE: i32 = 2
+pub const NUMBER: i32 = 3
+pub const STRING: i32 = 4
+pub const ARRAY: i32 = 5
+pub const OBJECT: i32 = 6
+
+pub const ERR_SYNTAX: i32 = 1
+pub const ERR_DEPTH: i32 = 2
+pub const ERR_TOKENS: i32 = 3
+pub const ERR_TRAILING: i32 = 4
+pub const ERR_UTF8: i32 = 5
+
+pub struct Tok { kind: i32, start: i32, end: i32, size: i32, next: i32 }
+pub struct Doc { err: i32, pos: i32, toks: [*]Tok }
+
+pure fn digit(c: u8) bool { return c >= '0' && c <= '9' }
+
+pure fn hex(c: u8) bool {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// open 处是引号。返回收尾引号的位置；字符串不合法返回 -1
+pure fn scanString(src: []u8, open: i32) i32 {
+  var i = open + 1
+  while i < len(src) {
+    let c = src[i]
+    if c == '"' { return i }
+    if c < 32 { return -1 }
+    if c == '\\' {
+      i += 1
+      if i >= len(src) { return -1 }
+      let e = src[i]
+      if e == 'u' {
+        if i + 4 >= len(src) { return -1 }
+        for k in 1..5 {
+          if !hex(src[i + k]) { return -1 }
+        }
+        i += 4
+      } else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+        return -1
+      }
+    }
+    i += 1
+  }
+  return -1
+}
+
+// 返回数字之后的位置；不合法返回 -1
+pure fn scanNumber(src: []u8, from: i32) i32 {
+  var i = from
+  let n = len(src)
+  if i < n && src[i] == '-' { i += 1 }
+  if i >= n { return -1 }
+  if src[i] == '0' {
+    i += 1
+  } else if digit(src[i]) {
+    while i < n && digit(src[i]) { i += 1 }
+  } else {
+    return -1
+  }
+  if i < n && src[i] == '.' {
+    i += 1
+    if i >= n || !digit(src[i]) { return -1 }
+    while i < n && digit(src[i]) { i += 1 }
+  }
+  if i < n && (src[i] == 'e' || src[i] == 'E') {
+    i += 1
+    if i < n && (src[i] == '+' || src[i] == '-') { i += 1 }
+    if i >= n || !digit(src[i]) { return -1 }
+    while i < n && digit(src[i]) { i += 1 }
+  }
+  return i
+}
+
+pure fn word(src: []u8, at: i32, w: []u8) bool {
+  if at + len(w) > len(src) { return false }
+  return Text.eq(src[at:at + len(w)], w)
+}
+
+pub fn parse(src: []u8, maxDepth: i32, maxToks: i32) Doc {
+  var toks: [*]Tok = []
+  var stack: [*]i32 = []
+  var err = 0
+  var i = 0
+  // 状态 0 = 要一个值；1 = 一个值刚结束；2 = 刚读到 {；3 = 刚读到 [；4 = 对象里逗号之后要键；5 = 键之后要冒号
+  var st = 0
+  let n = len(src)
+  if !Text.valid(src) { err = ERR_UTF8 }
+  while err == 0 {
+    while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') { i += 1 }
+    if i >= n { break }
+    let c = src[i]
+    if st == 1 {
+      if len(stack) == 0 {
+        err = ERR_TRAILING
+        break
+      }
+      let top = stack[len(stack) - 1]
+      if c == ',' {
+        if toks[top].kind == ARRAY { st = 0 } else { st = 4 }
+        i += 1
+      } else if (c == ']' && toks[top].kind == ARRAY) || (c == '}' && toks[top].kind == OBJECT) {
+        toks[top].end = i + 1
+        toks[top].next = len(toks)
+        let gone = vec.pop(mut stack)
+        i += 1
+      } else {
+        err = ERR_SYNTAX
+      }
+      continue
+    }
+    if st == 5 {
+      if c == ':' { st = 0 } else { err = ERR_SYNTAX }
+      if err == 0 { i += 1 }
+      continue
+    }
+    if st == 2 || st == 4 {
+      if st == 2 && c == '}' {
+        let top = stack[len(stack) - 1]
+        toks[top].end = i + 1
+        toks[top].next = len(toks)
+        let gone = vec.pop(mut stack)
+        i += 1
+        st = 1
+        continue
+      }
+      if c != '"' {
+        err = ERR_SYNTAX
+        break
+      }
+      let close = scanString(src, i)
+      if close < 0 {
+        err = ERR_SYNTAX
+        break
+      }
+      if len(toks) >= maxToks {
+        err = ERR_TOKENS
+        break
+      }
+      vec.push(mut toks, Tok{kind: STRING, start: i + 1, end: close, size: 0, next: len(toks) + 1})
+      i = close + 1
+      st = 5
+      continue
+    }
+    if st == 3 {
+      if c == ']' {
+        let top = stack[len(stack) - 1]
+        toks[top].end = i + 1
+        toks[top].next = len(toks)
+        let gone = vec.pop(mut stack)
+        i += 1
+        st = 1
+        continue
+      }
+      st = 0
+    }
+    // 状态 0：一个值
+    if len(toks) >= maxToks {
+      err = ERR_TOKENS
+      break
+    }
+    if len(stack) > 0 {
+      let p = stack[len(stack) - 1]
+      toks[p].size += 1
+    }
+    if c == '{' || c == '[' {
+      if len(stack) >= maxDepth {
+        err = ERR_DEPTH
+        break
+      }
+      var k = ARRAY
+      st = 3
+      if c == '{' {
+        k = OBJECT
+        st = 2
+      }
+      vec.push(mut stack, len(toks))
+      vec.push(mut toks, Tok{kind: k, start: i, end: i, size: 0, next: 0})
+      i += 1
+      continue
+    }
+    var kind = -1
+    var stop = i
+    if c == '"' {
+      let close = scanString(src, i)
+      if close < 0 {
+        err = ERR_SYNTAX
+        break
+      }
+      vec.push(mut toks, Tok{kind: STRING, start: i + 1, end: close, size: 0, next: len(toks) + 1})
+      i = close + 1
+      st = 1
+      continue
+    } else if c == '-' || digit(c) {
+      kind = NUMBER
+      stop = scanNumber(src, i)
+    } else if c == 't' && word(src, i, "true") {
+      kind = TRUE
+      stop = i + 4
+    } else if c == 'f' && word(src, i, "false") {
+      kind = FALSE
+      stop = i + 5
+    } else if c == 'n' && word(src, i, "null") {
+      kind = NULL
+      stop = i + 4
+    }
+    if kind < 0 || stop < 0 {
+      err = ERR_SYNTAX
+      break
+    }
+    vec.push(mut toks, Tok{kind: kind, start: i, end: stop, size: 0, next: len(toks) + 1})
+    i = stop
+    st = 1
+  }
+  if err == 0 && (len(stack) > 0 || st != 1) { err = ERR_SYNTAX }
+  return Doc{err: err, pos: i, toks: move toks}
+}
+
+// ---- 读取 ----
+
+// 数组 arr 的第 k 个元素的 token 号；不是数组或越界返回 -1。O(k)
+pub pure fn item(toks: []Tok, arr: i32, k: i32) i32 {
+  if toks[arr].kind != ARRAY || k < 0 || k >= toks[arr].size { return -1 }
+  var j = arr + 1
+  var n = 0
+  while n < k {
+    j = toks[j].next
+    n += 1
+  }
+  return j
+}
+
+// 对象 obj 里键等于 key（按原文逐字节比较，不解转义）的值的 token 号；没有返回 -1
+pub pure fn field(src: []u8, toks: []Tok, obj: i32, key: []u8) i32 {
+  if toks[obj].kind != OBJECT { return -1 }
+  var j = obj + 1
+  for n in 0..toks[obj].size {
+    if Text.eq(src[toks[j].start:toks[j].end], key) { return j + 1 }
+    j = toks[j + 1].next
+  }
+  return -1
+}
+
+// 字符串 token 的内容（原文，不解转义）和 key 是否相等
+pub pure fn is(src: []u8, toks: []Tok, i: i32, text: []u8) bool {
+  return toks[i].kind == STRING && Text.eq(src[toks[i].start:toks[i].end], text)
+}
+
+// 整数 token 的值；不是十进制整数（带小数、指数，或超出 i32）ok 为 false
+pub pure fn int(src: []u8, toks: []Tok, i: i32) Text.Parsed {
+  if toks[i].kind != NUMBER { return Text.Parsed{ok: false, value: 0} }
+  return Text.parseInt(src[toks[i].start:toks[i].end])
+}
+
+fn hexval(c: u8) u32 {
+  if c >= '0' && c <= '9' { return u32(c) - 48 }
+  if c >= 'a' && c <= 'f' { return u32(c) - 87 }
+  return u32(c) - 55
+}
+
+fn put(mut out: [*]u8, cp: u32) {
+  if cp < 0x80 {
+    vec.push(mut out, u8(cp))
+  } else if cp < 0x800 {
+    vec.push(mut out, u8(0xC0 | (cp >> 6)))
+    vec.push(mut out, u8(0x80 | (cp & 0x3F)))
+  } else if cp < 0x10000 {
+    vec.push(mut out, u8(0xE0 | (cp >> 12)))
+    vec.push(mut out, u8(0x80 | ((cp >> 6) & 0x3F)))
+    vec.push(mut out, u8(0x80 | (cp & 0x3F)))
+  } else {
+    vec.push(mut out, u8(0xF0 | (cp >> 18)))
+    vec.push(mut out, u8(0x80 | ((cp >> 12) & 0x3F)))
+    vec.push(mut out, u8(0x80 | ((cp >> 6) & 0x3F)))
+    vec.push(mut out, u8(0x80 | (cp & 0x3F)))
+  }
+}
+
+fn hex4(s: []u8, at: i32) u32 {
+  return (hexval(s[at]) << 12) | (hexval(s[at + 1]) << 8) | (hexval(s[at + 2]) << 4) | hexval(s[at + 3])
+}
+
+// 字符串 token 的内容，转义已经解开，得到一份拥有的 UTF-8 字节串。
+// \uXXXX 里的代理对合成一个码点；落单的代理码点变成 U+FFFD。
+pub fn unescape(src: []u8, toks: []Tok, i: i32) [*]u8 {
+  var out: [*]u8 = []
+  var j = toks[i].start
+  let end = toks[i].end
+  while j < end {
+    let c = src[j]
+    if c != '\\' {
+      vec.push(mut out, c)
+      j += 1
+      continue
+    }
+    let e = src[j + 1]
+    j += 2
+    if e == 'n' {
+      vec.push(mut out, 10)
+    } else if e == 't' {
+      vec.push(mut out, 9)
+    } else if e == 'r' {
+      vec.push(mut out, 13)
+    } else if e == 'b' {
+      vec.push(mut out, 8)
+    } else if e == 'f' {
+      vec.push(mut out, 12)
+    } else if e == 'u' {
+      var cp = hex4(src, j)
+      j += 4
+      if cp >= 0xD800 && cp <= 0xDBFF {
+        if j + 5 < end && src[j] == '\\' && src[j + 1] == 'u' {
+          let lo = hex4(src, j + 2)
+          if lo >= 0xDC00 && lo <= 0xDFFF {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+            j += 6
+          } else {
+            cp = 0xFFFD
+          }
+        } else {
+          cp = 0xFFFD
+        }
+      } else if cp >= 0xDC00 && cp <= 0xDFFF {
+        cp = 0xFFFD
+      }
+      put(mut out, cp)
+    } else {
+      vec.push(mut out, e)
+    }
+  }
+  return out
+}
+
+// ---- 生成 ----
+
+// 把 s 当作 JSON 字符串追加到 out（带两边的引号；引号、反斜杠和控制字符转义，其余字节原样）
+pub fn quote(mut out: [*]u8, s: []u8) {
+  vec.push(mut out, '"')
+  for c in s {
+    if c == '"' {
+      vec.push(mut out, '\\')
+      vec.push(mut out, '"')
+    } else if c == '\\' {
+      vec.push(mut out, '\\')
+      vec.push(mut out, '\\')
+    } else if c == 10 {
+      vec.push(mut out, '\\')
+      vec.push(mut out, 'n')
+    } else if c == 13 {
+      vec.push(mut out, '\\')
+      vec.push(mut out, 'r')
+    } else if c == 9 {
+      vec.push(mut out, '\\')
+      vec.push(mut out, 't')
+    } else if c < 32 {
+      Text.append(mut out, "\\u00")
+      vec.push(mut out, u8(48 + (c >> 4)))
+      let lo = c & 15
+      if lo < 10 { vec.push(mut out, u8(48 + lo)) } else { vec.push(mut out, u8(87 + lo)) }
+    } else {
+      vec.push(mut out, c)
+    }
+  }
+  vec.push(mut out, '"')
+}
+
+// 去掉所有空白、按原文重新输出（字符串和数字原样）。迭代，不递归：用 open 记着当前打开的容器，
+// cnt 记着每个容器里已经输出了多少个 token（对象里键和值各算一个，奇偶决定该输出逗号还是冒号）。
+pub fn canon(src: []u8, toks: []Tok) [*]u8 {
+  var out: [*]u8 = []
+  var open: [*]i32 = []
+  var cnt: [*]i32 = []
+  for i in 0..len(toks) {
+    while len(open) > 0 && toks[open[len(open) - 1]].next <= i {
+      let c = vec.pop(mut open)
+      let g = vec.pop(mut cnt)
+      if toks[c].kind == ARRAY { vec.push(mut out, ']') } else { vec.push(mut out, '}') }
+    }
+    if len(open) > 0 {
+      let ci = len(cnt) - 1
+      let parent = open[len(open) - 1]
+      if toks[parent].kind == ARRAY {
+        if cnt[ci] > 0 { vec.push(mut out, ',') }
+      } else if cnt[ci] % 2 == 0 {
+        if cnt[ci] > 0 { vec.push(mut out, ',') }
+      } else {
+        vec.push(mut out, ':')
+      }
+      cnt[ci] += 1
+    }
+    let k = toks[i].kind
+    if k == ARRAY || k == OBJECT {
+      if k == ARRAY { vec.push(mut out, '[') } else { vec.push(mut out, '{') }
+      vec.push(mut open, i)
+      vec.push(mut cnt, 0)
+    } else if k == STRING {
+      vec.push(mut out, '"')
+      Text.append(mut out, src[toks[i].start:toks[i].end])
+      vec.push(mut out, '"')
+    } else {
+      Text.append(mut out, src[toks[i].start:toks[i].end])
+    }
+  }
+  while len(open) > 0 {
+    let c = vec.pop(mut open)
+    let g = vec.pop(mut cnt)
+    if toks[c].kind == ARRAY { vec.push(mut out, ']') } else { vec.push(mut out, '}') }
+  }
+  return out
+}

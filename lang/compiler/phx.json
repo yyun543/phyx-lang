@@ -1,0 +1,6 @@
+{
+  "entry": "Main.main",
+  "stackBytes": 1048576,
+  "maxPages": 2048,
+  "note": "编译器对嵌套的源码递归，栈开到 1 MiB；自举时堆会长到几十 MiB"
+}

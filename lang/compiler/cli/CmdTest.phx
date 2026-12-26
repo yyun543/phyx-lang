@@ -1,0 +1,72 @@
+/*
+ * phx test [目录] [--backend phyx|interp|engine|rv32]：运行每个 test 块，每个测试从干净的内存开始。
+ * 输出一行 `N passed, M failed`；失败的每个在 stderr 写 `FAIL 模块 名字: 位置和原因`，退出码 1。
+ * 失败时（不是参考解释器上）再在参考解释器上跑一次，只为拿到“哪一行、为什么”；通过的测试不付这笔钱。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Strs = base/Strs
+use Args = cli/Args
+use Project = cli/Project
+use Report = cli/Report
+use Common = cli/Common
+use Exec = cli/Exec
+
+// 函数名 `模块.test 名字`：返回 `.test ` 前面的点的下标，不是测试返回 -1（模块名里没有点）
+fn testDot(name: []u8) i32 {
+  var dot = -1
+  for i in 0..len(name) {
+    if dot < 0 && name[i] == '.' { dot = i }
+  }
+  if dot < 1 { return -1 }
+  if !Text.startsWith(name[dot:len(name)], ".test ") { return -1 }
+  return dot
+}
+
+pub fn run(mut a: Args.Args) i32 {
+  var p = Common.open(mut a, true)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  let ch = Common.backend(mut a, Exec.B_INTERP)
+  if ch.backend < 0 { return Report.usage(ch.msg) }
+  var b = Common.compile(mut a, mut p, true, true)
+  if !b.ok { return Report.PROBLEM }
+  var names: [*][*]u8 = []
+  for i in 0..len(b.st.tir.fns) {
+    let n = Strs.copy(mut b.st.strs, b.st.tir.fns[i].name)
+    if testDot(n) >= 0 && b.st.tir.fns[i].exported { vec.push(mut names, vec.copy(n)) }
+  }
+  var failed = 0
+  var noArgs: [*]i32 = []
+  for q in 0..len(names) {
+    var o = Exec.run(mut b.st, b.wasm, ch.backend, names[q], noArgs)
+    if len(o.err) > 0 {
+      Sys.errLine(o.err)
+      return Report.PROBLEM
+    }
+    if len(o.trap) > 0 {
+      failed += 1
+      var at = vec.copy(o.trapAt)
+      if ch.backend != Exec.B_PHYX {
+        let again = Exec.run(mut b.st, b.wasm, Exec.B_PHYX, names[q], noArgs)
+        if len(again.trapAt) > 0 { at = vec.copy(again.trapAt) }
+      }
+      if len(at) == 0 { at = vec.copy(o.trap) }
+      let dot = testDot(names[q])
+      var t = vec.copy("FAIL ")
+      Text.append(mut t, names[q][0:dot])
+      Text.append(mut t, " ")
+      Text.append(mut t, names[q][dot + 6:len(names[q])])
+      Text.append(mut t, ": ")
+      Text.append(mut t, at)
+      Sys.errLine(t)
+    }
+  }
+  var t = Text.fromInt(len(names) - failed)
+  Text.append(mut t, " passed, ")
+  let f = Text.fromInt(failed)
+  Text.append(mut t, f)
+  Text.append(mut t, " failed")
+  Sys.line(t)
+  if failed > 0 { return Report.PROBLEM }
+  return Report.OK
+}

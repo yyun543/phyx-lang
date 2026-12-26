@@ -1,0 +1,82 @@
+/*
+ * CodeSign：macOS arm64 的 ad-hoc 代码签名（没有证书，只证明“这些字节没变”）。
+ *
+ * arm64 的 macOS 内核只运行带签名的可执行文件（本机实测：缺签名的 Mach-O 被 SIGKILL，页哈希错一字节也被 SIGKILL）。
+ * ad-hoc 签名是一个 SuperBlob（魔数 0xfade0cc0）里放一个 CodeDirectory（魔数 0xfade0c02，版本 0x20400）：
+ * 文件开头到签名之前的每 4096 字节算一个 SHA-256，按顺序列在 CodeDirectory 里。不需要 requirements、entitlements、证书。
+ * 标志 0x20002 = ad-hoc + linker-signed；execSegLimit/execSegFlags 描述可执行段（__TEXT）；全部字段大端。
+ *
+ *   let n = CodeSign.size(limit)                    // 签名占多少字节：写 Mach-O 头时要先知道
+ *   let sig = CodeSign.sign(file, limit, textSize)  // file[0..limit] 是签名之前的全部内容，textSize 是 __TEXT 的文件大小
+ */
+use Bytes = std/Bytes
+use Sha256 = std/Sha256
+
+const PAGE: i32 = 4096
+// SuperBlob 头 12 字节 + 一项索引 8 字节
+const BLOB_HEAD: i32 = 20
+// 标志：arm64 用 ad-hoc + linker-signed（0x20002，链接器签名的样子）；x86_64 在 Rosetta 下必须是纯 ad-hoc（0x2），
+// 带 linker-signed 会被 taskgated 判为 Invalid Signature 而 SIGKILL（本机实测）
+pub const FLAGS_ARM64: i32 = 0x20002
+pub const FLAGS_ADHOC: i32 = 0x2
+
+// CodeDirectory 的定长部分（版本 0x20400）
+const DIR_HEAD: i32 = 88
+const IDENT: str = "phyx"
+const SHA256_SIZE: i32 = 32
+
+fn pages(limit: i32) i32 {
+  return (limit + PAGE - 1) / PAGE
+}
+
+fn dirSize(limit: i32) i32 {
+  return DIR_HEAD + len(IDENT) + 1 + SHA256_SIZE * pages(limit)
+}
+
+pub fn size(limit: i32) i32 {
+  return BLOB_HEAD + dirSize(limit)
+}
+
+// flags：FLAGS_ARM64（ad-hoc + linker-signed）或 FLAGS_ADHOC（只有 ad-hoc）
+pub fn sign(file: []u8, limit: i32, textSize: i32, flags: i32) [*]u8 {
+  var out: [*]u8 = []
+  let n = pages(limit)
+  let identOff = DIR_HEAD
+  let hashOff = identOff + len(IDENT) + 1
+  // SuperBlob：魔数、总长、1 项；索引项 = 类型 0（CodeDirectory）、偏移
+  Bytes.put32be(mut out, 0xfade0cc0)
+  Bytes.put32be(mut out, size(limit))
+  Bytes.put32be(mut out, 1)
+  Bytes.put32be(mut out, 0)
+  Bytes.put32be(mut out, BLOB_HEAD)
+  // CodeDirectory
+  Bytes.put32be(mut out, 0xfade0c02)
+  Bytes.put32be(mut out, dirSize(limit))
+  Bytes.put32be(mut out, 0x20400)
+  Bytes.put32be(mut out, flags)
+  Bytes.put32be(mut out, hashOff)
+  Bytes.put32be(mut out, identOff)
+  Bytes.put32be(mut out, 0)
+  Bytes.put32be(mut out, n)
+  Bytes.put32be(mut out, limit)
+  // hashSize、hashType（2 = SHA-256）、platform、pageSize（log2）
+  vec.push(mut out, u8(SHA256_SIZE))
+  vec.push(mut out, 2)
+  vec.push(mut out, 0)
+  vec.push(mut out, 12)
+  // spare2、scatterOffset、teamOffset、spare3、codeLimit64、execSegBase、execSegLimit、execSegFlags（1 = 主程序）
+  for i in 0..4 { Bytes.put32be(mut out, 0) }
+  Bytes.put64be(mut out, 0)
+  Bytes.put64be(mut out, 0)
+  Bytes.put64be(mut out, textSize)
+  Bytes.put64be(mut out, 1)
+  for c in IDENT { vec.push(mut out, u8(c)) }
+  vec.push(mut out, 0)
+  for p in 0..n {
+    var to = (p + 1) * PAGE
+    if to > limit { to = limit }
+    let h = Sha256.hash(file, p * PAGE, to)
+    for i in 0..SHA256_SIZE { vec.push(mut out, h[i]) }
+  }
+  return out
+}

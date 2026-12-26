@@ -1,0 +1,800 @@
+/*
+ * CheckCall：名字解析（resolvePath）、调用（call）、实参检查（args，独占规则）、
+ * 动态数组的内建（vecCall）。对应 参考实现的同名方法，逐分支、逐字移植。
+ *
+ * 为什么解析结果放在池里：一次解析的结果有 1～2 个字段（枚举变体是“枚举类型号 + 变体号”），
+ * 而 R.R 的 Ok 只能带一个 i32，所以结果推进 st.resolved，Ok 里返回它的下标（见 State.phx 的 Resolved）。
+ *
+ * 报错文本与参考实现逐字相同（相关测试 对拍）；拼信息时按片段接进 [*]u8，
+ * 不构造中间字符串。
+ *
+ * 依赖的别的实现者的函数（这里的调用形状就是接口）：
+ *   CheckExpr.expr/coerce/field/isPlace/isMutPlace/describe/rootName
+ *   Numeric.builtin、Decls.module/moduleHint/constant、Show.showTy
+ *   Flow.pathOf/overlaps/crossed/rootOf/mutatesVec、Layout.hasVec/scalarLike
+ */
+use Strs = base/Strs
+use Diag = base/Diag
+use R = base/R
+use Text = std/Text
+use Ast = syntax/Ast
+use Tys = ir/Tys
+use Tir = ir/Tir
+use Layout = ir/Layout
+use State = sema/State
+use Flow = sema/Flow
+use Names = sema/Names
+use CE = sema/CheckExpr
+use Num = sema/Numeric
+use Decls = sema/Decls
+use Show = sema/Show
+use P = module/Path
+
+// ---------------------------------------------------------------- 报错信息的片段
+
+// 一个符号
+fn sym(mut st: State.State, mut out: [*]u8, s: i32) {
+  Strs.append(mut st.strs, s, mut out)
+}
+
+// 一段文本
+fn lit(mut out: [*]u8, s: []u8) {
+  Text.append(mut out, s)
+}
+
+// 一个十进制整数
+fn num(mut out: [*]u8, n: i32) {
+  let t = Text.fromInt(n)
+  Text.append(mut out, t)
+}
+
+// 类型号的源码写法（参考实现的 showTy）
+fn tyText(mut st: State.State, mut out: [*]u8, ty: i32) {
+  Show.showTy(mut st.tys, mut st.strs, ty, mut out)
+}
+
+// 表达式的源码写法（参考实现的 showExpr：路径写全，字段、下标、切片写省略号）
+fn exprText(mut st: State.State, mut out: [*]u8, e: i32) {
+  Show.showExpr(mut st.ast, mut st.strs, e, mut out)
+}
+
+// 不能当 mut 用的位置的说明（参考实现的 describe）
+fn descText(mut st: State.State, c: i32, mut out: [*]u8, e: i32) {
+  let s = CE.describe(mut st, c, e)
+  Strs.append(mut st.strs, s, mut out)
+}
+
+// 根变量的名字（参考实现的 rootName）
+fn rootText(mut st: State.State, c: i32, mut out: [*]u8, r: Flow.Root) {
+  let s = CE.rootName(mut st, c, r)
+  Strs.append(mut st.strs, s, mut out)
+}
+
+// 路径的源码写法 a.b.c（参考实现的 path.join('.')）
+fn joinPath(mut st: State.State, mut out: [*]u8, path: i32, n: i32) {
+  for i in 0..n {
+    if i > 0 { Text.append(mut out, ".") }
+    Strs.append(mut st.strs, st.ast.lists[path + i], mut out)
+  }
+}
+
+// 报错里不显示内部的绝对路径记号：去掉开头的 "/"（参考实现的 shown）
+fn shownSym(mut st: State.State, mut out: [*]u8, s: i32) {
+  let sh = P.shown(mut st.strs, s)
+  Strs.append(mut st.strs, sh, mut out)
+}
+
+// "a.b" 的符号（内建名字 f32.bits、vec.push 之类）；驻留过就返回同一个符号
+fn dottedSym(mut st: State.State, a: i32, b: i32) i32 {
+  var out: [*]u8 = []
+  Strs.append(mut st.strs, a, mut out)
+  Text.append(mut out, ".")
+  Strs.append(mut st.strs, b, mut out)
+  return Strs.intern(mut st.strs, out)
+}
+
+// 把解析结果放进池，返回下标
+fn pushResolved(mut st: State.State, r: State.Resolved) i32 {
+  vec.push(mut st.resolved, r)
+  return len(st.resolved) - 1
+}
+
+// ---------------------------------------------------------------- 内建的名字
+
+// 一段路径是不是内建函数名（参考实现的 BUILTINS）
+fn isBuiltin(mut st: State.State, s: i32) bool {
+  if Strs.eq(mut st.strs, s, "len") { return true }
+  if Strs.eq(mut st.strs, s, "trap") { return true }
+  if Strs.eq(mut st.strs, s, "assert") { return true }
+  if Strs.eq(mut st.strs, s, "i32") { return true }
+  if Strs.eq(mut st.strs, s, "u32") { return true }
+  if Strs.eq(mut st.strs, s, "i8") { return true }
+  if Strs.eq(mut st.strs, s, "u8") { return true }
+  if Strs.eq(mut st.strs, s, "i16") { return true }
+  if Strs.eq(mut st.strs, s, "u16") { return true }
+  if Strs.eq(mut st.strs, s, "char") { return true }
+  if Strs.eq(mut st.strs, s, "f32") { return true }
+  if Strs.eq(mut st.strs, s, "f64") { return true }
+  if Strs.eq(mut st.strs, s, "i64") { return true }
+  if Strs.eq(mut st.strs, s, "u64") { return true }
+  return false
+}
+
+// INTRINSICS 里 f32.* 的部分
+fn isF32Op(mut st: State.State, b: i32) bool {
+  if Strs.eq(mut st.strs, b, "bits") { return true }
+  if Strs.eq(mut st.strs, b, "from_bits") { return true }
+  if Strs.eq(mut st.strs, b, "sqrt") { return true }
+  if Strs.eq(mut st.strs, b, "abs") { return true }
+  if Strs.eq(mut st.strs, b, "floor") { return true }
+  if Strs.eq(mut st.strs, b, "ceil") { return true }
+  if Strs.eq(mut st.strs, b, "trunc") { return true }
+  if Strs.eq(mut st.strs, b, "nearest") { return true }
+  if Strs.eq(mut st.strs, b, "min") { return true }
+  if Strs.eq(mut st.strs, b, "max") { return true }
+  if Strs.eq(mut st.strs, b, "copysign") { return true }
+  return false
+}
+
+// INTRINSICS 里 u32.* 的部分
+fn isU32Op(mut st: State.State, b: i32) bool {
+  if Strs.eq(mut st.strs, b, "rotl") { return true }
+  if Strs.eq(mut st.strs, b, "rotr") { return true }
+  if Strs.eq(mut st.strs, b, "clz") { return true }
+  if Strs.eq(mut st.strs, b, "ctz") { return true }
+  if Strs.eq(mut st.strs, b, "popcnt") { return true }
+  return false
+}
+
+// F64_INTRINSICS 的键（f64.*）
+fn isF64Op(mut st: State.State, b: i32) bool {
+  if Strs.eq(mut st.strs, b, "sqrt") { return true }
+  if Strs.eq(mut st.strs, b, "abs") { return true }
+  if Strs.eq(mut st.strs, b, "floor") { return true }
+  if Strs.eq(mut st.strs, b, "ceil") { return true }
+  if Strs.eq(mut st.strs, b, "trunc") { return true }
+  if Strs.eq(mut st.strs, b, "nearest") { return true }
+  if Strs.eq(mut st.strs, b, "min") { return true }
+  if Strs.eq(mut st.strs, b, "max") { return true }
+  if Strs.eq(mut st.strs, b, "copysign") { return true }
+  if Strs.eq(mut st.strs, b, "bits") { return true }
+  if Strs.eq(mut st.strs, b, "from_bits") { return true }
+  return false
+}
+
+// 两段路径是不是内建（INTRINSICS 或 F64_INTRINSICS 的键）
+fn isBuiltin2(mut st: State.State, a: i32, b: i32) bool {
+  if Strs.eq(mut st.strs, a, "f32") { return isF32Op(mut st, b) }
+  if Strs.eq(mut st.strs, a, "u32") { return isU32Op(mut st, b) }
+  if Strs.eq(mut st.strs, a, "f64") { return isF64Op(mut st, b) }
+  return false
+}
+
+// vec 的三个内建
+fn isVecOp(mut st: State.State, b: i32) bool {
+  if Strs.eq(mut st.strs, b, "push") { return true }
+  if Strs.eq(mut st.strs, b, "pop") { return true }
+  if Strs.eq(mut st.strs, b, "copy") { return true }
+  return false
+}
+
+// ---------------------------------------------------------------- “你是不是想写…”
+
+// “你是不是想写…”的候选：本模块的条目名（按声明顺序），路径只有一段时再加局部变量名。
+// 返回最接近的名字符号，没有返回 -1（参考实现的 nearest，候选顺序与参考实现相同）。
+fn nearestName(mut st: State.State, c: i32, mod: i32, name: i32, n: i32) i32 {
+  var cands: [*]i32 = []
+  for i in 0..len(st.mods[mod].order) {
+    vec.push(mut cands, st.items[st.mods[mod].order[i]].name)
+  }
+  if n == 1 {
+    for i in 0..len(st.ctxs[c].locals) {
+      vec.push(mut cands, st.ctxs[c].locals[i].name)
+    }
+  }
+  return P.nearest(mut st.strs, name, cands)
+}
+
+// “模块里没有这个公开名字”后面的清单：公开条目名，用 “, ” 隔开，一个都没有写 none
+fn publicNames(mut st: State.State, mut out: [*]u8, mod: i32) {
+  var any = false
+  for i in 0..len(st.mods[mod].order) {
+    let idx = st.mods[mod].order[i]
+    if st.items[idx].isPub {
+      if any { Text.append(mut out, ", ") }
+      Strs.append(mut st.strs, st.items[idx].name, mut out)
+      any = true
+    }
+  }
+  if !any { Text.append(mut out, "none") }
+}
+
+// ---------------------------------------------------------------- 名字解析
+
+// 从 base 出发，沿路径剩下的段取字段（参考实现 里 resolvePath 的 fields 闭包）。
+// path..path+n 是整条路径，从第 from 段开始是字段；Ok 里是 st.resolved 的下标。
+fn fieldPath(mut st: State.State, c: i32, base: i32, path: i32, from: i32, n: i32, line: i32) R.R {
+  var cur = base
+  for i in from..n {
+    let fname = st.ast.lists[path + i]
+    cur = try CE.field(mut st, c, cur, fname, line)
+  }
+  return Diag.ok(pushResolved(mut st, State.Resolved.Value(cur)))
+}
+
+// 名字解析（参考实现的 resolvePath）。path..path+n 是 Ast.lists 里路径的每一段（符号）。
+// c 是当前函数体（模块级表达式也有一个 Ctx）；Ok 里是 st.resolved 的下标。
+pub fn resolvePath(mut st: State.State, c: i32, path: i32, n: i32, line: i32) R.R {
+  let first = st.ast.lists[path]
+  // 1. 局部变量：从最内层往外找
+  let li = State.lookupLocal(mut st, c, first)
+  if li >= 0 {
+    let l = st.ctxs[c].locals[li]
+    if State.setHas(st.ctxs[c].moved, l.slot) {
+      var msg: [*]u8 = []
+      sym(mut st, mut msg, first)
+      lit(mut msg, " was moved (move ")
+      sym(mut st, mut msg, first)
+      lit(mut msg, "); assign it again before using it")
+      return State.err(mut st, c, line, msg)
+    }
+    let base = State.mk(mut st, Tir.Expr.Local(l.ty, l.slot))
+    return fieldPath(mut st, c, base, path, 1, n, line)
+  }
+  // 2. 内建：一段的 BUILTINS，两段的 INTRINSICS、F64_INTRINSICS、vec.*
+  if n == 1 && isBuiltin(mut st, first) {
+    return Diag.ok(pushResolved(mut st, State.Resolved.Builtin(first)))
+  }
+  if n == 2 {
+    let b = st.ast.lists[path + 1]
+    if isBuiltin2(mut st, first, b) {
+      let nm = dottedSym(mut st, first, b)
+      return Diag.ok(pushResolved(mut st, State.Resolved.Builtin(nm)))
+    }
+    if Strs.eq(mut st.strs, first, "vec") && isVecOp(mut st, b) {
+      let nm = dottedSym(mut st, first, b)
+      return Diag.ok(pushResolved(mut st, State.Resolved.Builtin(nm)))
+    }
+  }
+  // 3. 模块限定：本模块没有这个条目时，第一段可能是一个模块名
+  var mod = st.ctxs[c].mod
+  var at = 0
+  if !Names.has(mut st.mods[mod].index, first) {
+    let other = Decls.module(mut st, mod, first)
+    if other >= 0 {
+      mod = other
+      at = 1
+      if n == 1 {
+        var msg: [*]u8 = []
+        shownSym(mut st, mut msg, first)
+        lit(mut msg, " is a module, not a value")
+        return State.err(mut st, c, line, msg)
+      }
+    }
+  }
+  // 4. 条目
+  let name = st.ast.lists[path + at]
+  let found = Names.get(mut st.mods[mod].index, name)
+  let here = st.ctxs[c].mod
+  if !found.ok {
+    if n > 1 && mod == here {
+      var msg: [*]u8 = []
+      lit(mut msg, "unknown name ")
+      joinPath(mut st, mut msg, path, n)
+      lit(mut msg, ": there is no module ")
+      sym(mut st, mut msg, first)
+      lit(mut msg, " (")
+      Decls.moduleHint(mut st, here, first, mut msg)
+      lit(mut msg, ")")
+      return State.err(mut st, c, line, msg)
+    }
+    let near = nearestName(mut st, c, mod, name, n)
+    var msg2: [*]u8 = []
+    lit(mut msg2, "unknown name ")
+    joinPath(mut st, mut msg2, path, n)
+    if near >= 0 {
+      lit(mut msg2, " (did you mean ")
+      sym(mut st, mut msg2, near)
+      lit(mut msg2, "?)")
+    } else if mod == here {
+      lit(mut msg2, " (declare it with let or var before using it)")
+    } else {
+      lit(mut msg2, " (module ")
+      sym(mut st, mut msg2, st.mods[mod].name)
+      lit(mut msg2, " has no such name; its public names: ")
+      publicNames(mut st, mut msg2, mod)
+      lit(mut msg2, ")")
+    }
+    return State.err(mut st, c, line, msg2)
+  }
+  let info = found.value
+  let it = st.items[info]
+  let modName = st.mods[mod].name
+  if mod != here && !it.isPub {
+    var msg: [*]u8 = []
+    sym(mut st, mut msg, modName)
+    lit(mut msg, ".")
+    sym(mut st, mut msg, name)
+    lit(mut msg, " is not pub")
+    return State.err(mut st, c, line, msg)
+  }
+  // more = names.slice(1)：条目名之后剩下的段
+  let more = at + 1
+  if it.kind == State.IT_FN {
+    if more < n {
+      var msg: [*]u8 = []
+      sym(mut st, mut msg, modName)
+      lit(mut msg, ".")
+      sym(mut st, mut msg, name)
+      lit(mut msg, " is a function")
+      return State.err(mut st, c, line, msg)
+    }
+    return Diag.ok(pushResolved(mut st, State.Resolved.Fn(it.fnId)))
+  }
+  if it.kind == State.IT_TYPE {
+    // 只有枚举才有变体，而且条目名之后必须正好剩一段变体名
+    if n - more != 1 || Tys.kind(mut st.tys, it.ty) != Tys.K_ENUM {
+      var msg: [*]u8 = []
+      joinPath(mut st, mut msg, path, n)
+      lit(mut msg, " is not a value")
+      return State.err(mut st, c, line, msg)
+    }
+    let vname = st.ast.lists[path + more]
+    let tag = Tys.variantIndex(mut st.tys, it.ty, vname)
+    if tag < 0 {
+      var msg: [*]u8 = []
+      sym(mut st, mut msg, it.full)
+      lit(mut msg, " has no variant ")
+      sym(mut st, mut msg, vname)
+      return State.err(mut st, c, line, msg)
+    }
+    return Diag.ok(pushResolved(mut st, State.Resolved.Variant(it.ty, tag)))
+  }
+  if it.kind == State.IT_CONST {
+    let cok = try Decls.constant(mut st, mod, info)
+    let g = st.items[info].global
+    if g >= 0 {
+      let base = State.mk(mut st, Tir.Expr.Global(st.tir.globals[g].ty, g))
+      return fieldPath(mut st, c, base, path, more, n, line)
+    }
+    return fieldPath(mut st, c, st.items[info].value, path, more, n, line)
+  }
+  // 5. 模块变量：只能在函数体里按名字读，par 体和纯函数都不行
+  if st.ctxs[c].fnId < 0 {
+    var msg: [*]u8 = []
+    sym(mut st, mut msg, modName)
+    lit(mut msg, ".")
+    sym(mut st, mut msg, name)
+    lit(mut msg, " is a variable, not a constant")
+    return State.err(mut st, c, line, msg)
+  }
+  if st.ctxs[c].tab > 0 {
+    var msg: [*]u8 = []
+    lit(mut msg, "a par body cannot use module variable ")
+    sym(mut st, mut msg, name)
+    lit(mut msg, " (the body must be pure)")
+    return State.err(mut st, c, line, msg)
+  }
+  let fni = st.ctxs[c].fnId
+  if st.tir.fns[fni].isPure {
+    var msg: [*]u8 = []
+    let fname = st.tir.fns[fni].name
+    lit(mut msg, "pure fn ")
+    sym(mut st, mut msg, fname)
+    lit(mut msg, " cannot use module variable ")
+    sym(mut st, mut msg, name)
+    return State.err(mut st, c, line, msg)
+  }
+  let g = it.global
+  State.setAdd(mut st.ctxs[c].touched, g)
+  let base = State.mk(mut st, Tir.Expr.Global(st.tir.globals[g].ty, g))
+  return fieldPath(mut st, c, base, path, more, n, line)
+}
+
+// ---------------------------------------------------------------- 调用
+
+// 内建、变体、函数值都不接受 mut 实参
+fn noMut(mut st: State.State, c: i32, astart: i32, an: i32, line: i32) R.R {
+  for i in 0..an {
+    if st.ast.args[astart + i].isMut {
+      return State.err(mut st, c, line, "mut is only allowed for mut parameters")
+    }
+  }
+  return Diag.ok(0)
+}
+
+// 调用（参考实现的 call）。e 是 Ast.exprs 的下标（Call 节点）；want 是期望类型号，-1 表示没有。
+// Ok 里是 Tir 表达式号。
+pub fn call(mut st: State.State, c: i32, e: i32, want: i32) R.R {
+  var callee = 0
+  var astart = 0
+  var an = 0
+  var line = 0
+  match st.ast.exprs[e] {
+    Ast.Expr.Call(cl, s, k, ln) => {
+      callee = cl
+      astart = s
+      an = k
+      line = ln
+    }
+    _ => {}
+  }
+  // callee 是路径就做名字解析，否则先当表达式求值（函数值）
+  var rid = 0
+  var isPath = false
+  match st.ast.exprs[callee] {
+    Ast.Expr.Path(p, pn, _) => {
+      rid = try resolvePath(mut st, c, p, pn, line)
+      isPath = true
+    }
+    _ => {
+      let v = try CE.expr(mut st, c, callee, -1)
+      rid = pushResolved(mut st, State.Resolved.Value(v))
+    }
+  }
+  match st.resolved[rid] {
+    State.Resolved.Builtin(nm) => {
+      if Strs.startsWith(mut st.strs, nm, "vec.") {
+        return vecCall(mut st, c, nm, astart, an, line)
+      }
+      let ok1 = try noMut(mut st, c, astart, an, line)
+      return Num.builtin(mut st, c, nm, astart, an, line, want)
+    }
+    State.Resolved.Variant(ety, tag) => {
+      let ok2 = try noMut(mut st, c, astart, an, line)
+      let nf = Tys.variantFieldCount(mut st.tys, ety, tag)
+      if nf != an {
+        var msg: [*]u8 = []
+        if isPath {
+          match st.ast.exprs[callee] {
+            Ast.Expr.Path(p, pn, _) => { joinPath(mut st, mut msg, p, pn) }
+            _ => {}
+          }
+        } else {
+          lit(mut msg, "variant")
+        }
+        lit(mut msg, " needs ")
+        num(mut msg, nf)
+        lit(mut msg, " value(s)")
+        return State.err(mut st, c, line, msg)
+      }
+      var xs: [*]i32 = []
+      for i in 0..an {
+        let ft = Tys.variantFieldTy(mut st.tys, ety, tag, i)
+        let v = try CE.expr(mut st, c, st.ast.args[astart + i].value, ft)
+        let cv = try CE.coerce(mut st, c, v, ft, line)
+        vec.push(mut xs, cv)
+      }
+      for i in 0..an {
+        let a = xs[i]
+        let aty = State.tyOf(mut st, a)
+        if Layout.hasVec(mut st.tys, aty) {
+          let ok3 = try CE.ownedSource(mut st, c, a, line)
+        }
+      }
+      let start = State.pushList(mut st, xs)
+      return Diag.ok(State.mk(mut st, Tir.Expr.Variant(ety, tag, start, an)))
+    }
+    State.Resolved.Fn(id) => {
+      let fname = st.tir.fns[id].name
+      let fpure = st.tir.fns[id].isPure
+      let fext = st.tir.fns[id].isExtern
+      let fret = st.tir.fns[id].ret
+      let fpstart = st.tir.fns[id].params
+      let fnparams = st.tir.fns[id].nparams
+      let caller = st.ctxs[c].fnId
+      if st.ctxs[c].tab > 0 && !fpure {
+        var msg: [*]u8 = []
+        lit(mut msg, "a par body cannot call ")
+        if fext { lit(mut msg, "extern ") }
+        lit(mut msg, "fn ")
+        sym(mut st, mut msg, fname)
+        lit(mut msg, " (the body must be pure)")
+        return State.err(mut st, c, line, msg)
+      }
+      if caller >= 0 && st.tir.fns[caller].isPure && !fpure {
+        let cname = st.tir.fns[caller].name
+        var msg: [*]u8 = []
+        lit(mut msg, "pure fn ")
+        sym(mut st, mut msg, cname)
+        lit(mut msg, " cannot call ")
+        if fext { lit(mut msg, "extern ") }
+        lit(mut msg, "fn ")
+        sym(mut st, mut msg, fname)
+        if !fext {
+          lit(mut msg, " (if ")
+          sym(mut st, mut msg, fname)
+          lit(mut msg, " touches no module variable, mark it pure)")
+        }
+        return State.err(mut st, c, line, msg)
+      }
+      if caller < 0 {
+        return State.err(mut st, c, line, "a constant cannot call a function")
+      }
+      State.setAdd(mut st.ctxs[c].callees, id)
+      var ps: [*]Tir.Param = []
+      for i in 0..fnparams {
+        vec.push(mut ps, st.tir.params[fpstart + i])
+      }
+      // 纯函数和 extern fn 没有函数体，mut 参数不会按地址传出去，不登记 byAddr（参考实现 传 null）
+      var pass = id
+      if fpure || fext { pass = -1 }
+      let as = try args(mut st, c, astart, an, ps, fname, line, pass)
+      return Diag.ok(State.mk(mut st, Tir.Expr.Call(fret, id, as, fnparams)))
+    }
+    State.Resolved.Value(fv) => {
+      let fty = State.tyOf(mut st, fv)
+      if Tys.kind(mut st.tys, fty) != Tys.K_FN {
+        var msg: [*]u8 = []
+        tyText(mut st, mut msg, fty)
+        lit(mut msg, " is not a function")
+        return State.err(mut st, c, line, msg)
+      }
+      if st.ctxs[c].fnId < 0 {
+        return State.err(mut st, c, line, "a constant cannot call a function")
+      }
+      let np = Tys.fnParamCount(mut st.tys, fty)
+      var ps: [*]Tir.Param = []
+      for i in 0..np {
+        let pt = Tys.fnParam(mut st.tys, fty, i)
+        vec.push(mut ps, Tir.Param{slot: i, ty: pt, isMut: false})
+      }
+      let nm = Strs.intern(mut st.strs, "function value")
+      let as = try args(mut st, c, astart, an, ps, nm, line, -1)
+      let ret = Tys.fnRet(mut st.tys, fty)
+      return Diag.ok(State.mk(mut st, Tir.Expr.CallI(ret, fv, as, np)))
+    }
+  }
+  return Diag.ok(0)
+}
+
+// ---------------------------------------------------------------- 实参
+
+// 检查实参：类型、mut 标记、可变性、独占规则；记录按地址传出去的模块变量。
+// params 是形参（槽号、类型号、mut）；name 是被调用者的名字（符号）；callee 是函数号
+// （-1：函数值或没有函数体，不登记 byAddr）。Ok 里是 Tir.args 的起点，个数就是 len(params)。
+pub fn args(
+  mut st: State.State,
+  c: i32,
+  astart: i32,
+  an: i32,
+  params: []Tir.Param,
+  name: i32,
+  line: i32,
+  callee: i32,
+) R.R {
+  let np = len(params)
+  if an != np {
+    var msg: [*]u8 = []
+    sym(mut st, mut msg, name)
+    lit(mut msg, " takes ")
+    num(mut msg, np)
+    lit(mut msg, " argument(s) (")
+    for i in 0..np {
+      if i > 0 { lit(mut msg, ", ") }
+      if params[i].isMut { lit(mut msg, "mut ") }
+      let pt = params[i].ty
+      tyText(mut st, mut msg, pt)
+    }
+    if np == 0 { lit(mut msg, "none") }
+    lit(mut msg, "), got ")
+    num(mut msg, an)
+    return State.err(mut st, c, line, msg)
+  }
+  if st.ctxs[c].tab > 0 {
+    for i in 0..np {
+      if params[i].isMut {
+        var msg: [*]u8 = []
+        sym(mut st, mut msg, name)
+        lit(mut msg, " has mut parameters; a par body cannot write to anything")
+        return State.err(mut st, c, line, msg)
+      }
+    }
+  }
+  var out: [*]Tir.Arg = []
+  for i in 0..np {
+    let p = params[i]
+    let a = st.ast.args[astart + i]
+    let v = try CE.expr(mut st, c, a.value, p.ty)
+    let cv = try CE.coerce(mut st, c, v, p.ty, line)
+    if p.isMut && !a.isMut {
+      var msg: [*]u8 = []
+      lit(mut msg, "argument ")
+      num(mut msg, i + 1)
+      lit(mut msg, " of ")
+      sym(mut st, mut msg, name)
+      lit(mut msg, " is mut: write mut ")
+      exprText(mut st, mut msg, a.value)
+      return State.err(mut st, c, line, msg)
+    }
+    if !p.isMut && a.isMut {
+      var msg: [*]u8 = []
+      lit(mut msg, "argument ")
+      num(mut msg, i + 1)
+      lit(mut msg, " of ")
+      sym(mut st, mut msg, name)
+      lit(mut msg, " is not mut: remove mut")
+      return State.err(mut st, c, line, msg)
+    }
+    if p.isMut && !CE.isMutPlace(mut st, c, cv, true) {
+      var msg: [*]u8 = []
+      lit(mut msg, "cannot pass ")
+      descText(mut st, c, mut msg, cv)
+      lit(mut msg, " as mut")
+      return State.err(mut st, c, line, msg)
+    }
+    vec.push(mut out, Tir.Arg{isMut: p.isMut, e: cv})
+  }
+  // 按地址传出去的位置（动态数组的切片、元素、元素的字段）穿过某个动态数组 P：地址在调用前就取好了，
+  // 后面的实参如果让 P 扩容搬家或被替换，那个地址就失效。标量元素在调用前就复制好了，不受影响。
+  // 实参就是 P 本身（mut）的情形由下面的独占规则处理。
+  for i in 0..np {
+    let a = out[i]
+    let aty = State.tyOf(mut st, a.e)
+    if !a.isMut && Layout.scalarLike(mut st.tys, aty) { continue }
+    var ys: [*]i32 = []
+    Flow.crossed(mut st.tir, mut st.tys, a.e, mut ys)
+    for k in 0..len(ys) {
+      let pv = ys[k]
+      for j in i + 1..np {
+        let b = out[j]
+        if Flow.mutatesVec(mut st.tir, mut st.tys, b.e, pv) {
+          var msg: [*]u8 = []
+          lit(mut msg, "argument ")
+          num(mut msg, i + 1)
+          lit(mut msg, " is passed by address from ")
+          let r = Flow.rootOf(mut st.tir, pv)
+          rootText(mut st, c, mut msg, r)
+          lit(mut msg, ", which a later argument changes (copy the element into a variable first: let t = ...)")
+          return State.err(mut st, c, line, msg)
+        }
+      }
+    }
+  }
+  // 独占：mut 实参的位置不能和另一个按地址传的实参（聚合值、视图、mut）的位置重叠。
+  // 只读的标量实参在调用前就复制好了，不参与检查；临时值（调用结果、字面量）也是副本。
+  var arena: [*]i32 = []
+  for i in 0..np {
+    let a = out[i]
+    if !a.isMut { continue }
+    let pa = Flow.pathOf(mut st.tir, mut arena, a.e)
+    if !pa.ok { continue }
+    for j in 0..np {
+      if j == i { continue }
+      let b = out[j]
+      let bty = State.tyOf(mut st, b.e)
+      if !b.isMut && Layout.scalarLike(mut st.tys, bty) { continue }
+      let pb = Flow.pathOf(mut st.tir, mut arena, b.e)
+      if !pb.ok { continue }
+      if Flow.overlaps(mut arena, pa, pb) {
+        var msg: [*]u8 = []
+        lit(mut msg, "argument ")
+        num(mut msg, i + 1)
+        lit(mut msg, " is mut, so argument ")
+        num(mut msg, j + 1)
+        lit(mut msg, " cannot also use ")
+        let r = Flow.Root{ok: true, isGlobal: pa.isGlobal, id: pa.rootId}
+        rootText(mut st, c, mut msg, r)
+        if pa.n > 0 { lit(mut msg, " (or the same part of it)") }
+        lit(mut msg, " (exclusive access)")
+        return State.err(mut st, c, line, msg)
+      }
+    }
+  }
+  if callee >= 0 {
+    for i in 0..np {
+      let a = out[i]
+      let aty = State.tyOf(mut st, a.e)
+      let byAddress = a.isMut || !Layout.scalarLike(mut st.tys, aty)
+      if byAddress {
+        let r = Flow.rootOf(mut st.tir, a.e)
+        if r.ok && r.isGlobal && !st.globalReadonly[r.id] {
+          vec.push(mut st.ctxs[c].byAddr, State.ByAddr{global: r.id, callee: callee, line: line})
+        }
+      }
+    }
+  }
+  let start = len(st.tir.args)
+  for i in 0..np {
+    vec.push(mut st.tir.args, out[i])
+  }
+  return Diag.ok(start)
+}
+
+// ---------------------------------------------------------------- 动态数组的内建
+
+// vec.push / vec.pop / vec.copy（参考实现的 vecCall）。name 是 "vec.xxx" 的符号。
+// Ok 里是 Tir 表达式号。
+pub fn vecCall(mut st: State.State, c: i32, name: i32, astart: i32, an: i32, line: i32) R.R {
+  if st.ctxs[c].fnId < 0 {
+    var msg: [*]u8 = []
+    sym(mut st, mut msg, name)
+    lit(mut msg, " cannot be used in a constant")
+    return State.err(mut st, c, line, msg)
+  }
+  if st.ctxs[c].tab > 0 {
+    var msg: [*]u8 = []
+    lit(mut msg, "a par body cannot use ")
+    sym(mut st, mut msg, name)
+    return State.err(mut st, c, line, msg)
+  }
+  var need = 1
+  if Strs.eq(mut st.strs, name, "vec.push") { need = 2 }
+  if an != need {
+    var msg: [*]u8 = []
+    sym(mut st, mut msg, name)
+    lit(mut msg, " takes ")
+    num(mut msg, need)
+    lit(mut msg, " argument(s), got ")
+    num(mut msg, an)
+    return State.err(mut st, c, line, msg)
+  }
+  st.usesVec = true
+  st.tir.usesVec = true
+  if Strs.eq(mut st.strs, name, "vec.copy") {
+    if st.ast.args[astart].isMut {
+      return State.err(mut st, c, line, "vec.copy takes no mut argument")
+    }
+    let arg = try CE.expr(mut st, c, st.ast.args[astart].value, -1)
+    let aty = State.tyOf(mut st, arg)
+    var src = arg
+    if Tys.kind(mut st.tys, aty) == Tys.K_STR {
+      // str 是只读字节视图：vec.copy("abc") 得到拥有的 [*]u8（M1）
+      let u8s = Tys.slice(mut st.tys, Tys.U8)
+      src = try CE.coerce(mut st, c, arg, u8s, line)
+    } else {
+      var none: [*]i32 = []
+      src = try CE.seq(mut st, c, arg, line, none)
+    }
+    let elem = Tys.elem(mut st.tys, State.tyOf(mut st, src))
+    if Layout.hasVec(mut st.tys, elem) {
+      var msg: [*]u8 = []
+      lit(mut msg, "vec.copy cannot copy ")
+      tyText(mut st, mut msg, elem)
+      lit(mut msg, " elements: they own a [*]T (copy them one by one in a loop)")
+      return State.err(mut st, c, line, msg)
+    }
+    let vt = Tys.vecOf(mut st.tys, elem)
+    return Diag.ok(State.mk(mut st, Tir.Expr.VecCopy(vt, src)))
+  }
+  let mut0 = st.ast.args[astart].isMut
+  let a0 = st.ast.args[astart].value
+  if !mut0 {
+    var msg: [*]u8 = []
+    lit(mut msg, "argument 1 of ")
+    sym(mut st, mut msg, name)
+    lit(mut msg, " is mut: write mut ")
+    exprText(mut st, mut msg, a0)
+    return State.err(mut st, c, line, msg)
+  }
+  let v = try CE.expr(mut st, c, a0, -1)
+  let vty = State.tyOf(mut st, v)
+  if Tys.kind(mut st.tys, vty) != Tys.K_VEC {
+    var msg: [*]u8 = []
+    sym(mut st, mut msg, name)
+    lit(mut msg, " needs a [*]T, not ")
+    tyText(mut st, mut msg, vty)
+    return State.err(mut st, c, line, msg)
+  }
+  let r = Flow.rootOf(mut st.tir, v)
+  if !CE.isPlace(mut st, v) || !r.ok || r.isGlobal || !CE.isMutPlace(mut st, c, v, true) {
+    var msg: [*]u8 = []
+    lit(mut msg, "cannot pass ")
+    descText(mut st, c, mut msg, v)
+    lit(mut msg, " as mut")
+    return State.err(mut st, c, line, msg)
+  }
+  let elem = Tys.elem(mut st.tys, vty)
+  if Strs.eq(mut st.strs, name, "vec.pop") {
+    return Diag.ok(State.mk(mut st, Tir.Expr.VecPop(elem, v)))
+  }
+  if st.ast.args[astart + 1].isMut {
+    return State.err(mut st, c, line, "argument 2 of vec.push is not mut: remove mut")
+  }
+  let x0 = try CE.expr(mut st, c, st.ast.args[astart + 1].value, elem)
+  let x = try CE.coerce(mut st, c, x0, elem, line)
+  if Layout.hasVec(mut st.tys, elem) {
+    let ok4 = try CE.ownedSource(mut st, c, x, line)
+  }
+  return Diag.ok(State.mk(mut st, Tir.Expr.VecPush(Tys.UNIT, v, x)))
+}

@@ -1,0 +1,55 @@
+/*
+ * Abi：x86-64 目标的内存布局约定。平坦镜像的相对布局和 AArch64、RV64 完全一样（base/Layout），这里只加 x86-64 自己的东西。
+ *
+ * 宿主页（Layout.HOST_PAGE）上除了 Linux 的初始 sp，还放两个机器字：当前内存字节数和栈下限。x86 的指令能直接拿内存当操作数
+ * （cmp r, [内存]），所以这两个值不占寄存器；线性内存基址寄存器 r15 往回数 HOST_BELOW_MEM 就是宿主页，用 32 位位移访问：
+ *   [r15 + HOST_SP]       Linux：内核给的初始 sp（argc 在这里，argv 在 +8 起）
+ *   [r15 + MEM_BYTES]     当前内存字节数（8 字节，高 32 位恒为 0）
+ *   [r15 + STACK_LIMIT]   栈下限（8 字节，高 32 位恒为 0）
+ * 位移是负数，所以用 disp32；宿主页在镜像里是未初始化的零页，高 32 位天然为 0。
+ */
+use Layout = base/Layout
+use Darwin = base/Darwin
+
+pub const STACK_TOP: i32 = Layout.STACK_TOP
+pub const HOST_PAGE: i32 = Layout.HOST_PAGE
+pub const ARGS: i32 = Layout.ARGS
+pub const MEM_BASE: i32 = Layout.MEM_BASE
+pub const PAGE: i32 = Layout.PAGE
+pub const LINUX_BASE: i32 = Layout.LINUX_BASE
+pub const HOST_BELOW_MEM: i32 = Layout.HOST_BELOW_MEM
+
+pub const HOST_SP: i32 = 0 - Layout.HOST_BELOW_MEM
+pub const MEM_BYTES: i32 = 8 - Layout.HOST_BELOW_MEM
+pub const STACK_LIMIT: i32 = 16 - Layout.HOST_BELOW_MEM
+
+// macOS（位置无关，宿主页在可写的数据段里，布局见 base/Layout）：宿主页 +0 argv，+8 argc，+16 起是 libSystem 的函数指针
+// （Darwin.N_FUNCS 项），内存字节数和栈下限放在指针表之后。位移都相对线性内存基址寄存器 r15（宿主页在它下面 MAC_HOST_BELOW_MEM 字节）
+const MAC_PAGE: i32 = 0 - Layout.MAC_HOST_BELOW_MEM
+pub const MAC_ARGV: i32 = MAC_PAGE
+pub const MAC_ARGC: i32 = MAC_PAGE + 8
+pub const MAC_GOT: i32 = MAC_PAGE + Layout.MAC_GOT
+pub const MAC_MEM_BYTES: i32 = MAC_PAGE + Layout.MAC_GOT + 8 * Darwin.N_FUNCS
+pub const MAC_STACK_LIMIT: i32 = MAC_MEM_BYTES + 8
+
+// 当前内存字节数和栈下限在宿主页里的位移（相对线性内存基址寄存器 r15）：位置无关的镜像（macOS）和别的环境不同
+pub fn memBytes(pic: bool) i32 {
+  if pic { return MAC_MEM_BYTES }
+  return MEM_BYTES
+}
+
+pub fn stackLimit(pic: bool) i32 {
+  if pic { return MAC_STACK_LIMIT }
+  return STACK_LIMIT
+}
+
+// 裸机（QEMU 的 multiboot 加载器）：镜像装在 1 MiB。镜像开头是：Multiboot 头（32 字节）、32 位入口桩、GDT，
+// 然后在偏移 0x1000 放 PML4、0x2000 放 PDPT（静态数据，4 KiB 对齐，里面只有恒等映射低 4 GiB 的 1 GiB 大页项），
+// 64 位的 _start 从偏移 0x3000 起。这样入口桩不需要清零和写页表，只设控制寄存器。
+pub const BARE_BASE: i32 = 0x100000
+pub const BARE_PML4: i32 = 0x1000
+pub const BARE_PDPT: i32 = 0x2000
+pub const BARE_ENTRY64: i32 = 0x3000
+// 串口 COM1 的数据端口和 QEMU 的 isa-debug-exit 端口
+pub const COM1: i32 = 0x3f8
+pub const DEBUG_EXIT: i32 = 0xf4

@@ -1,0 +1,44 @@
+/*
+ * phx fmt [目录] [--check]：格式化；--check 只检查不改，有差异返回 1。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Args = cli/Args
+use Project = cli/Project
+use Report = cli/Report
+use Fmt = tool/Fmt
+use Common = cli/Common
+
+pub fn run(mut a: Args.Args) i32 {
+  var p = Common.open(mut a, true)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  let check = Args.has(mut a, "--check")
+  var changed = 0
+  for k in 0..len(p.files.rel) {
+    let f = Fmt.format(p.files.src[k])
+    if Text.eq(f, p.files.src[k]) { continue }
+    changed += 1
+    if check {
+      let t = Text.concat(p.files.rel[k], ": not formatted")
+      Sys.errLine(t)
+    } else {
+      let path = Sys.join(p.root, p.files.rel[k])
+      if Sys.writeFile(path, f) < 0 { return Report.ioError("write", path) }
+    }
+  }
+  if changed > 0 {
+    var t: [*]u8 = []
+    let n = Text.fromInt(changed)
+    if check {
+      Text.append(mut t, n)
+      Text.append(mut t, " file(s) differ")
+    } else {
+      Text.append(mut t, "formatted ")
+      Text.append(mut t, n)
+      Text.append(mut t, " file(s)")
+    }
+    Sys.line(t)
+  }
+  if check && changed > 0 { return Report.PROBLEM }
+  return Report.OK
+}

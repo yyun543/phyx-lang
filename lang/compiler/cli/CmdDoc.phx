@@ -1,0 +1,22 @@
+/*
+ * phx doc [目录]：列出每个模块 pub 的签名，加声明上方紧挨着的 // 注释。
+ */
+use Sys = sys/Sys
+use Args = cli/Args
+use Project = cli/Project
+use Report = cli/Report
+use Graph = tool/Graph
+use Common = cli/Common
+
+pub fn run(mut a: Args.Args) i32 {
+  var p = Common.open(mut a, true)
+  if p.kind != Project.OK { return Report.opened(mut p) }
+  var g = Graph.parseAll(mut p.files)
+  if len(g.err) > 0 {
+    Sys.errLine(g.err)
+    return Report.PROBLEM
+  }
+  let text = Graph.doc(mut g, mut p.files)
+  Sys.line(text)
+  return Report.OK
+}

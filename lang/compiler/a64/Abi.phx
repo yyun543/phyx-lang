@@ -1,0 +1,30 @@
+/*
+ * Abi：AArch64 目标的内存布局约定（和 rv32/Abi 同一套思路，数字不同）。
+ *
+ * 低地址起：代码区 → 栈（向下长，栈顶 STACK_TOP）→ 宿主页 HOST_PAGE（4 KiB）→ 入口参数 ARGS → 线性内存 MEM_BASE。
+ * 没有邮箱：入口返回或陷阱都退出进程（退出码 = 返回值的低 8 位；陷阱 = 128 + 陷阱码），怎么退出由 Boot 决定。
+ * 宿主页归运行环境（a64/Boot）使用：裸机上放页表（要 4 KiB 对齐），Linux 上放内核给的初始 sp（argc/argv 在那里）。
+ * 镜像装入地址（base）和 shift 都是 1 MiB 的整数倍，所以对齐自然成立。
+ * 代码区放不下固定区时整体后移的规则（limit/shift）在 base/CodeArea，各目标共用。
+ * 平坦镜像布局的数字在 base/Layout（与 RV64 共用），这里只加 AArch64 自己的装载地址和 macOS 的分段布局。
+ */
+use Layout = base/Layout
+
+pub const STACK_TOP: i32 = Layout.STACK_TOP
+pub const HOST_PAGE: i32 = Layout.HOST_PAGE
+pub const ARGS: i32 = Layout.ARGS
+pub const MEM_BASE: i32 = Layout.MEM_BASE
+pub const PAGE: i32 = Layout.PAGE
+pub const LINUX_BASE: i32 = Layout.LINUX_BASE
+pub const HOST_BELOW_MEM: i32 = Layout.HOST_BELOW_MEM
+// QEMU virt（aarch64）的 RAM 从 0x40000000 起，最前面的 1 MiB 放设备树；镜像装在设备树之后
+pub const RAM_BASE: i32 = 0x40200000
+
+// macOS 用户态的分段布局（说明在 base/Layout）
+pub const MAC_HEADER: i32 = Layout.MAC_HEADER
+pub const MAC_STACK_TOP: i32 = Layout.MAC_STACK_TOP
+pub const MAC_HOST: i32 = Layout.MAC_HOST
+pub const MAC_ARGS: i32 = Layout.MAC_ARGS
+pub const MAC_GLOBALS: i32 = Layout.MAC_GLOBALS
+pub const MAC_HOST_BELOW_MEM: i32 = Layout.MAC_HOST_BELOW_MEM
+pub const MAC_GOT: i32 = Layout.MAC_GOT

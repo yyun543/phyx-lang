@@ -1,0 +1,183 @@
+/*
+ * Project：打开一个项目目录（对应 参考实现/phx.ts 的 openProject）：读清单 phx.json、递归读全部 .phx、核对依赖哈希。
+ *
+ *   var p = Project.open(dir, true)           // dir 为空串表示当前目录；第二个参数 false 只给 phx lock 用
+ *   if p.kind != Project.OK { ... p.err ... } // USAGE：退出码 2，错误信息要加 "phx: " 前缀；PROBLEM：退出码 1，原样输出
+ *
+ * 目录里以 . 开头的名字和 node_modules 跳过；文件按相对路径的字节序排好；模块名是相对路径去掉 .phx。
+ */
+use Sys = sys/Sys
+use Text = std/Text
+use Manifest = tool/Manifest
+use Source = tool/Source
+
+pub const OK: i32 = 0
+pub const PROBLEM: i32 = 1
+pub const USAGE: i32 = 2
+
+pub struct Project {
+  kind: i32,
+  err: [*]u8,
+  // 命令行里写的目录（报错用），和读文件用的根路径
+  shown: [*]u8,
+  root: [*]u8,
+  manifest: Manifest.Manifest,
+  // phx.json 的原文（没有这个文件是空串）：phx lock 要在它的基础上改写
+  manifestText: [*]u8,
+  files: Source.Files,
+}
+
+fn endsWith(s: []u8, suffix: []u8) bool {
+  if len(s) < len(suffix) { return false }
+  return Text.eq(s[len(s) - len(suffix):len(s)], suffix)
+}
+
+fn lessBytes(a: []u8, b: []u8) bool {
+  var i = 0
+  while i < len(a) && i < len(b) {
+    if a[i] != b[i] { return a[i] < b[i] }
+    i += 1
+  }
+  return len(a) < len(b)
+}
+
+// 递归读 root/rel 下的 .phx，rel 为空表示项目根
+fn walk(mut files: Source.Files, root: []u8, rel: []u8) {
+  let here = Sys.join(root, rel)
+  let names = Sys.names(here)
+  for q in 0..len(names) {
+    if len(names[q]) == 0 || names[q][0] == '.' { continue }
+    var isDir = false
+    var name = vec.copy(names[q])
+    if names[q][len(names[q]) - 1] == '/' {
+      isDir = true
+      name = vec.copy(names[q][0:len(names[q]) - 1])
+    }
+    if Text.eq(name, "node_modules") { continue }
+    let r = Sys.join(rel, name)
+    if isDir {
+      walk(mut files, root, r)
+    } else if endsWith(name, ".phx") {
+      let full = Sys.join(root, r)
+      var src = Sys.readAll(full)
+      vec.push(mut files.rel, vec.copy(r))
+      vec.push(mut files.src, move src)
+    }
+  }
+}
+
+// 清单 phx.files：每行一个相对路径（相对项目根，带 .phx，用 / 分隔），空行和 # 开头的行跳过。
+// 宿主不能列目录时（QEMU 的 semihosting）靠它找到项目的文件；有清单就只读清单里列的，不列目录。
+// 清单里的路径读不了是问题（PROBLEM），在 open 里报告
+fn readList(mut files: Source.Files, root: []u8, list: []u8) [*]u8 {
+  let lines = Text.split(list, 10)
+  for q in 0..len(lines) {
+    var line = vec.copy(lines[q])
+    if len(line) > 0 && line[len(line) - 1] == 13 { line = vec.copy(line[0:len(line) - 1]) }
+    if len(line) == 0 || line[0] == '#' { continue }
+    let full = Sys.join(root, line)
+    if Sys.fileSize(full) < 0 {
+      var e = vec.copy("phx.files lists ")
+      Text.append(mut e, line)
+      Text.append(mut e, ", which cannot be read; run phx files to regenerate the list")
+      return e
+    }
+    var src = Sys.readAll(full)
+    vec.push(mut files.rel, vec.copy(line))
+    vec.push(mut files.src, move src)
+  }
+  return []
+}
+
+// 清单的全文：每个文件一行，已按字节序排好（walk 加 sortFiles 之后的顺序）
+pub fn listing(mut files: Source.Files) [*]u8 {
+  var t: [*]u8 = []
+  for i in 0..len(files.rel) {
+    Text.append(mut t, files.rel[i])
+    vec.push(mut t, 10)
+  }
+  return t
+}
+
+fn sortFiles(mut files: Source.Files) {
+  var idx: [*]i32 = []
+  for i in 0..len(files.rel) { vec.push(mut idx, i) }
+  var i = 1
+  while i < len(idx) {
+    let v = idx[i]
+    var j = i
+    while j > 0 && lessBytes(files.rel[v], files.rel[idx[j - 1]]) {
+      idx[j] = idx[j - 1]
+      j -= 1
+    }
+    idx[j] = v
+    i += 1
+  }
+  var rel: [*][*]u8 = []
+  var src: [*][*]u8 = []
+  for q in 0..len(idx) {
+    vec.push(mut rel, vec.copy(files.rel[idx[q]]))
+    vec.push(mut src, vec.copy(files.src[idx[q]]))
+  }
+  files.rel = move rel
+  files.src = move src
+}
+
+fn empty(kind: i32, err: []u8, shown: []u8, root: []u8) Project {
+  return Project{
+    kind: kind, err: vec.copy(err), shown: vec.copy(shown), root: vec.copy(root),
+    manifest: Manifest.parse("{}", "phx.json"), manifestText: [], files: Source.Files{rel: [], src: []},
+  }
+}
+
+// 列目录收集全部 .phx 并排好序（phx files 用，不读清单）
+pub fn collect(mut files: Source.Files, root: []u8) {
+  walk(mut files, root, "")
+  sortFiles(mut files)
+}
+
+pub fn open(dir: []u8, verify: bool) Project {
+  var root = vec.copy(dir)
+  var shown = vec.copy(dir)
+  if len(dir) == 0 {
+    root = vec.copy(".")
+    shown = vec.copy(".")
+  }
+  let lpath = Sys.join(root, "phx.files")
+  let hasList = Sys.fileSize(lpath) >= 0
+  if !hasList && !Sys.isDir(root) {
+    // 能列目录的宿主上，这里就是目录不存在；列不了目录的宿主（QEMU 的 semihosting）要在项目根放一份 phx.files
+    var t = Text.concat(shown, " is not a directory")
+    if !Sys.canList() {
+      t = Text.concat(shown, " has no phx.files, and this host cannot list directories: run phx files on a host that can, or write the list by hand (one .phx path per line)")
+    }
+    return empty(USAGE, t, shown, root)
+  }
+  let mpath = Sys.join(root, "phx.json")
+  var mtext: [*]u8 = []
+  if Sys.fileSize(mpath) >= 0 { mtext = Sys.readAll(mpath) } else { mtext = vec.copy("{}") }
+  var manifestText = vec.copy(mtext)
+  var manifest = Manifest.parse(mtext, "phx.json")
+  if len(manifest.err) > 0 {
+    let e = vec.copy(manifest.err)
+    return empty(PROBLEM, e, shown, root)
+  }
+  var files = Source.Files{rel: [], src: []}
+  if hasList {
+    let text = Sys.readAll(lpath)
+    let bad = readList(mut files, root, text)
+    if len(bad) > 0 { return empty(PROBLEM, bad, shown, root) }
+  } else {
+    walk(mut files, root, "")
+  }
+  sortFiles(mut files)
+  if len(files.rel) == 0 {
+    let t = Text.concat("no .phx files under ", shown)
+    return empty(USAGE, t, shown, root)
+  }
+  if verify && len(manifest.depDir) > 0 {
+    let bad = Manifest.verify(mut manifest, mut files)
+    if len(bad) > 0 { return empty(PROBLEM, bad, shown, root) }
+  }
+  return Project{kind: OK, err: [], shown: move shown, root: move root, manifest: move manifest, manifestText: move manifestText, files: move files}
+}

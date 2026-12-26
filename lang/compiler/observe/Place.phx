@@ -1,0 +1,79 @@
+/*
+ * Place：把一串栈帧说成一句话。全书只有这一种写法：
+ *
+ *   Main.g line 2 (called from Main.f line 6 <- Main.h line 3)
+ *
+ * 最里层的帧在前。以 $ 开头的是运行库的内部帧，只要还有用户函数的帧就省掉它们；连续相同的帧合并成 `X ×N`
+ * （递归爆栈时不写上万条同样的话），合并后最多写 8 段，其余写成 `… +K frames`。
+ */
+use Text = std/Text
+
+const MAX_RUNS: i32 = 8
+
+fn same(a: []u8, b: []u8) bool {
+  if len(a) != len(b) { return false }
+  for i in 0..len(a) { if a[i] != b[i] { return false } }
+  return true
+}
+
+// 一段连续相同的帧写成文字：重复一次以上时加 ` ×N`
+fn runText(mut frames: [*][*]u8, at: i32, n: i32) [*]u8 {
+  var t = vec.copy(frames[at])
+  if n > 1 {
+    let x = vec.copy(" ×")
+    Text.append(mut t, x)
+    let k = Text.fromInt(n)
+    Text.append(mut t, k)
+  }
+  return t
+}
+
+pub fn format(mut frames: [*][*]u8) [*]u8 {
+  var shown: [*]i32 = []
+  for i in 0..len(frames) {
+    if len(frames[i]) == 0 || frames[i][0] != 36 { vec.push(mut shown, i) }
+  }
+  if len(shown) == 0 {
+    for i in 0..len(frames) { vec.push(mut shown, i) }
+  }
+  // 连续相同的合并成一段：runAt 是这段第一帧的下标，runN 是重复次数
+  var runAt: [*]i32 = []
+  var runN: [*]i32 = []
+  for q in 0..len(shown) {
+    let last = len(runAt) - 1
+    if last >= 0 && same(frames[runAt[last]], frames[shown[q]]) {
+      runN[last] += 1
+    } else {
+      vec.push(mut runAt, shown[q])
+      vec.push(mut runN, 1)
+    }
+  }
+  if len(runAt) == 0 { return [] }
+  var rest = 0
+  for r in MAX_RUNS..len(runAt) { rest += runN[r] }
+  var out = runText(mut frames, runAt[0], runN[0])
+  var shownRuns = len(runAt)
+  if shownRuns > MAX_RUNS { shownRuns = MAX_RUNS }
+  if shownRuns == 1 && rest == 0 { return out }
+  let open = vec.copy(" (called from ")
+  Text.append(mut out, open)
+  for r in 1..shownRuns {
+    if r > 1 {
+      let sep = vec.copy(" <- ")
+      Text.append(mut out, sep)
+    }
+    let t = runText(mut frames, runAt[r], runN[r])
+    Text.append(mut out, t)
+  }
+  if rest > 0 {
+    let more = vec.copy(" <- … +")
+    Text.append(mut out, more)
+    let k = Text.fromInt(rest)
+    Text.append(mut out, k)
+    let fr = vec.copy(" frames")
+    Text.append(mut out, fr)
+  }
+  let close = vec.copy(")")
+  Text.append(mut out, close)
+  return out
+}

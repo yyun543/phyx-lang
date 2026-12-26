@@ -1,0 +1,232 @@
+/*
+ * Lower：把 Wasm 模块里的 f32 运算换成对软件浮点库（projects/06/F32.phx 编出的 Wasm）的调用
+ * 。换完的模块里不再有浮点运算，只剩整数运算和按位搬运，
+ * 所以可以在只有 RV32IM 的机器上运行。keepHard 为真时 + − × ÷ √ 和比较留给硬件（Zfinx），其余仍用软件。
+ *
+ *   let err = Lower.lower(mut m, mut s, mut lib, mut ls, keepHard)     // 就地改 m；lib 是库模块（ls 是它的符号表）
+ *
+ * 库函数的选取、顺序和包装函数的写法与参考实现相同，所以结果逐字节相同：并入的库函数按库里的下标升序排在
+ * 用户函数之后，接着是每种用到的运算一个包装函数（名字 soft.f32.add 之类）。没有要换的运算时 m 原样不动。
+ */
+use Wasm = wasm/Model
+use Strs = base/Strs
+use Code = wasm/Code
+use Text = std/Text
+
+// 软件库负责的运算的编号 k（与参考实现的 F32_OPS 同序）：0 add 1 sub 2 mul 3 div 4 min 5 max 6 sqrt 7 ceil 8 floor 9 trunc
+// 10 nearest 11 eq 12 ne 13 lt 14 gt 15 le 16 ge 17 fromInt 18 fromUint
+pub const N_OPS: i32 = 19
+
+// 操作码 → 编号，不是软件库负责的运算为 -1
+fn kOf(op: i32) i32 {
+  if op >= 0x92 && op <= 0x97 { return op - 0x92 }
+  if op == 0x91 { return 6 }
+  if op >= 0x8d && op <= 0x90 { return 7 + op - 0x8d }
+  if op >= 0x5b && op <= 0x60 { return 11 + op - 0x5b }
+  if op == 0xb2 { return 17 }
+  if op == 0xb3 { return 18 }
+  return -1
+}
+
+fn nParams(k: i32) i32 {
+  if k == 6 || (k >= 7 && k <= 10) || k >= 17 { return 1 }
+  return 2
+}
+
+fn paramType(k: i32) i32 {
+  if k >= 17 { return Wasm.I32 }
+  return Wasm.F32
+}
+
+fn resultType(k: i32) i32 {
+  if k >= 11 && k <= 16 { return Wasm.I32 }
+  return Wasm.F32
+}
+
+// Zfinx 直接实现的：add sub mul div sqrt 和六个比较
+fn isHard(k: i32) bool {
+  return k <= 3 || k == 6 || (k >= 11 && k <= 16)
+}
+
+fn softName(k: i32) [*]u8 {
+  if k == 0 { return vec.copy("add") }
+  if k == 1 { return vec.copy("sub") }
+  if k == 2 { return vec.copy("mul") }
+  if k == 3 { return vec.copy("div") }
+  if k == 4 { return vec.copy("min") }
+  if k == 5 { return vec.copy("max") }
+  if k == 6 { return vec.copy("sqrt") }
+  if k == 7 { return vec.copy("ceil") }
+  if k == 8 { return vec.copy("floor") }
+  if k == 9 { return vec.copy("trunc") }
+  if k == 10 { return vec.copy("nearest") }
+  if k == 11 { return vec.copy("eq") }
+  if k == 12 { return vec.copy("ne") }
+  if k == 13 { return vec.copy("lt") }
+  if k == 14 { return vec.copy("gt") }
+  if k == 15 { return vec.copy("le") }
+  if k == 16 { return vec.copy("ge") }
+  if k == 17 { return vec.copy("fromInt") }
+  return vec.copy("fromUint")
+}
+
+fn opName(k: i32) [*]u8 {
+  if k == 17 { return vec.copy("f32.convert_i32_s") }
+  if k == 18 { return vec.copy("f32.convert_i32_u") }
+  let n = softName(k)
+  return Text.concat("f32.", n)
+}
+
+// body 里每条指令的操作码位置依次调用 f 的替代：这里直接统计用到的编号
+fn markUsed(body: []i32, mut used: [*]i32) {
+  var p = 0
+  while p < len(body) {
+    let op = body[p]
+    let k = kOf(op)
+    if k >= 0 { used[k] = 1 }
+    p += 1 + Code.immWords(body, p, op)
+  }
+}
+
+// 模块里有没有要换成软件浮点库调用的运算（keepHard 的含义同 lower）；没有就不必准备库
+pub fn uses(mut m: Wasm.Module, keepHard: bool) bool {
+  var used: [*]i32 = []
+  for k in 0..N_OPS { vec.push(mut used, 0) }
+  for fi in 0..len(m.funcs) { markUsed(m.funcs[fi].body, mut used) }
+  for k in 0..N_OPS {
+    if used[k] != 0 && !(keepHard && isHard(k)) { return true }
+  }
+  return false
+}
+
+pub fn lower(mut m: Wasm.Module, mut s: Strs.Strs, mut lib: Wasm.Module, mut ls: Strs.Strs, keepHard: bool) [*]u8 {
+  var used: [*]i32 = []
+  for k in 0..N_OPS { vec.push(mut used, 0) }
+  for fi in 0..len(m.funcs) { markUsed(m.funcs[fi].body, mut used) }
+  var ops: [*]i32 = []
+  for k in 0..N_OPS {
+    if used[k] != 0 && !(keepHard && isHard(k)) { vec.push(mut ops, k) }
+  }
+  if len(ops) == 0 { return [] }
+  let libBase = len(lib.imports)
+  // 库函数在库里的下标
+  var libIdx: [*]i32 = []
+  for q in 0..N_OPS { vec.push(mut libIdx, -1) }
+  for q in 0..len(ops) {
+    let k = ops[q]
+    let nm = softName(k)
+    let full = Text.concat("F32.", nm)
+    let idx = Wasm.findExport(mut lib, mut ls, full, 0)
+    if idx < libBase {
+      var e = vec.copy("the software float library has no function F32.")
+      Text.append(mut e, nm)
+      return e
+    }
+    libIdx[k] = idx
+  }
+  // 从用到的入口出发，沿 call 找出需要的库函数
+  var need: [*]i32 = []
+  for q in 0..len(lib.funcs) { vec.push(mut need, 0) }
+  var stack: [*]i32 = []
+  for q in 0..len(ops) { vec.push(mut stack, libIdx[ops[q]] - libBase) }
+  while len(stack) > 0 {
+    let k = vec.pop(mut stack)
+    if need[k] == 0 {
+      need[k] = 1
+      var p = 0
+      while p < len(lib.funcs[k].body) {
+        let op = lib.funcs[k].body[p]
+        if op == 0x10 { vec.push(mut stack, lib.funcs[k].body[p + 1] - libBase) }
+        p += 1 + Code.immWords(lib.funcs[k].body, p, op)
+      }
+    }
+  }
+  let base = len(m.imports) + len(m.funcs)
+  var place: [*]i32 = []
+  var rank = 0
+  for q in 0..len(lib.funcs) {
+    if need[q] != 0 {
+      vec.push(mut place, base + rank)
+      rank += 1
+    } else {
+      vec.push(mut place, -1)
+    }
+  }
+  let userFuncs = len(m.funcs)
+  for q in 0..len(lib.funcs) {
+    if need[q] != 0 {
+      let ty = Wasm.typeIndex(mut m, lib.types[lib.funcs[q].ty].params, lib.types[lib.funcs[q].ty].results)
+      var body: [*]i32 = []
+      var p = 0
+      while p < len(lib.funcs[q].body) {
+        let op = lib.funcs[q].body[p]
+        let n = Code.immWords(lib.funcs[q].body, p, op)
+        for t in 0..1 + n { vec.push(mut body, lib.funcs[q].body[p + t]) }
+        if op == 0x10 { body[len(body) - 1] = place[lib.funcs[q].body[p + 1] - libBase] }
+        p += 1 + n
+      }
+      var name = -1
+      if lib.funcs[q].name >= 0 {
+        let text = Strs.copy(mut ls, lib.funcs[q].name)
+        name = Strs.intern(mut s, text)
+      }
+      vec.push(mut m.funcs, Wasm.Func{ty: ty, locals: vec.copy(lib.funcs[q].locals), name: name, body: move body, lines: vec.copy(lib.funcs[q].lines)})
+    }
+  }
+  // 每种要换的运算一个包装函数：参数和结果仍是 f32，内部按位转成 i32 再调库函数
+  var wrapper: [*]i32 = []
+  for q in 0..N_OPS { vec.push(mut wrapper, -1) }
+  for q in 0..len(ops) {
+    let k = ops[q]
+    var body: [*]i32 = []
+    var params: [*]i32 = []
+    for j in 0..nParams(k) {
+      vec.push(mut params, paramType(k))
+      vec.push(mut body, 0x20)
+      vec.push(mut body, j)
+      if paramType(k) == Wasm.F32 { vec.push(mut body, 0xbc) }
+    }
+    vec.push(mut body, 0x10)
+    vec.push(mut body, place[libIdx[k] - libBase])
+    if resultType(k) == Wasm.F32 { vec.push(mut body, 0xbe) }
+    var results: [*]i32 = []
+    vec.push(mut results, resultType(k))
+    let ty = Wasm.typeIndex(mut m, params, results)
+    wrapper[k] = len(m.imports) + len(m.funcs)
+    let on = opName(k)
+    let nm = Text.concat("soft.", on)
+    let sym = Strs.intern(mut s, nm)
+    vec.push(mut m.funcs, Wasm.Func{ty: ty, locals: [], name: sym, body: move body, lines: []})
+  }
+  for fi in 0..userFuncs {
+    var nb: [*]i32 = []
+    var nl: [*]i32 = []
+    var li = 0
+    var p = 0
+    while p < len(m.funcs[fi].body) {
+      let op = m.funcs[fi].body[p]
+      let n = Code.immWords(m.funcs[fi].body, p, op)
+      let k = kOf(op)
+      let swap = k >= 0 && wrapper[k] >= 0
+      // 行号记录跟着指令走；被换成 call 的指令没有行号（和 参考实现的 lowerF32 一样，之后沿用前一条的行）
+      while li < len(m.funcs[fi].lines) && m.funcs[fi].lines[li] < p { li += 2 }
+      if li < len(m.funcs[fi].lines) && m.funcs[fi].lines[li] == p {
+        if !swap {
+          vec.push(mut nl, len(nb))
+          vec.push(mut nl, m.funcs[fi].lines[li + 1])
+        }
+        li += 2
+      }
+      if swap {
+        vec.push(mut nb, 0x10)
+        vec.push(mut nb, wrapper[k])
+      } else {
+        for t in 0..1 + n { vec.push(mut nb, m.funcs[fi].body[p + t]) }
+      }
+      p += 1 + n
+    }
+    m.funcs[fi].body = move nb
+    m.funcs[fi].lines = move nl
+  }
+  return []
+}

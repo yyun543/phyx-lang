@@ -1,0 +1,112 @@
+/*
+ * State：RV32 的栈槽、帧和局部变量的取放（对应 toRv32.ts 的 FuncGen 的 get/dest/put/move；状态 G 本身在 codegen/State）。
+ * 运行库例程的编号（RT_*）也在这里：只有 RV32 需要它们。
+ */
+use Cg = codegen/State
+use Emit = rv32/Emit
+use Buf = codegen/Buf
+use Isa = rv32/Isa
+use Frame = backend/Frame
+
+// 运行库例程的编号（按名字排序，尾部按这个顺序输出）：clz ctz popcnt sat_s sat_u trunc_s trunc_u
+pub const RT_CLZ: i32 = 0
+pub const RT_CTZ: i32 = 1
+pub const RT_POPCNT: i32 = 2
+pub const RT_SAT_S: i32 = 3
+pub const RT_SAT_U: i32 = 4
+pub const RT_TRUNC_S: i32 = 5
+pub const RT_TRUNC_U: i32 = 6
+pub const RT_COUNT: i32 = 7
+
+// ---------------------------------------------------------------- 栈槽
+
+// 帧里 off 处的一个字：偏移放得下 12 位就直接访存，放不下先把偏移装进 ra 再访存
+// （函数体里 ra 是空闲的：返回地址已存进帧最高的字；见 参考实现 toRv32.ts 的 frameWord）
+pub fn frameLw(mut g: Cg.G, rd: i32, off: i32) {
+  if Isa.fits12(off) {
+    Buf.ins(mut g.e, Isa.lw(rd, off, Isa.SP))
+    return
+  }
+  Buf.li(mut g.e, Isa.RA, off)
+  Buf.ins(mut g.e, Isa.add(Isa.RA, Isa.RA, Isa.SP))
+  Buf.ins(mut g.e, Isa.lw(rd, 0, Isa.RA))
+}
+
+pub fn frameSw(mut g: Cg.G, rs: i32, off: i32) {
+  if Isa.fits12(off) {
+    Buf.ins(mut g.e, Isa.sw(rs, off, Isa.SP))
+    return
+  }
+  Buf.li(mut g.e, Isa.RA, off)
+  Buf.ins(mut g.e, Isa.add(Isa.RA, Isa.RA, Isa.SP))
+  Buf.ins(mut g.e, Isa.sw(rs, 0, Isa.RA))
+}
+
+// 序言里存 ra：ra 还没存下来，所以用 t0 算地址
+pub fn rawFrameSwRa(mut g: Cg.G, off: i32) {
+  if Isa.fits12(off) {
+    Buf.ins(mut g.e, Isa.sw(Isa.RA, off, Isa.SP))
+    return
+  }
+  Buf.li(mut g.e, Isa.T0, off)
+  Buf.ins(mut g.e, Isa.add(Isa.T0, Isa.T0, Isa.SP))
+  Buf.ins(mut g.e, Isa.sw(Isa.RA, 0, Isa.T0))
+}
+
+// sp += n：放不下 12 位立即数时先装进 t0
+pub fn addSp(mut g: Cg.G, n: i32) {
+  if Isa.fits12(n) {
+    Buf.ins(mut g.e, Isa.addi(Isa.SP, Isa.SP, n))
+    return
+  }
+  Buf.li(mut g.e, Isa.T0, n)
+  Buf.ins(mut g.e, Isa.add(Isa.SP, Isa.SP, Isa.T0))
+}
+
+// 读栈槽 i：在寄存器里就直接用，否则装进 scratch
+pub fn get(mut g: Cg.G, i: i32, scratch: i32) i32 {
+  if i < Frame.N_SLOT_REGS { return Frame.slotReg(i) }
+  frameLw(mut g, scratch, Cg.slotOff(mut g, i))
+  return scratch
+}
+
+// 写栈槽 i 时先算到哪个寄存器
+pub fn dest(i: i32, scratch: i32) i32 {
+  if i < Frame.N_SLOT_REGS { return Frame.slotReg(i) }
+  return scratch
+}
+
+// 把 reg 的值放进栈槽 i
+pub fn put(mut g: Cg.G, i: i32, reg: i32) {
+  if i >= Frame.N_SLOT_REGS {
+    frameSw(mut g, reg, Cg.slotOff(mut g, i))
+  } else if reg != Frame.slotReg(i) {
+    Buf.ins(mut g.e, Isa.mv(Frame.slotReg(i), reg))
+  }
+}
+
+pub fn move(mut g: Cg.G, from: i32, to: i32) {
+  if from == to { return }
+  if to < Frame.N_SLOT_REGS {
+    if from < Frame.N_SLOT_REGS {
+      Buf.ins(mut g.e, Isa.mv(Frame.slotReg(to), Frame.slotReg(from)))
+    } else {
+      frameLw(mut g, Frame.slotReg(to), Cg.slotOff(mut g, from))
+    }
+  } else {
+    let r = get(mut g, from, Isa.T0)
+    put(mut g, to, r)
+  }
+}
+
+// ---------------------------------------------------------------- 局部变量
+
+// 局部变量 j 的寄存器；放在栈帧里的返回 -1
+pub fn localReg(j: i32) i32 {
+  if j < Frame.N_LOCAL_REGS { return Frame.localReg(j) }
+  return -1
+}
+
+pub fn localOff(mut g: Cg.G, j: i32) i32 {
+  return g.localMem + 4 * (j - Frame.N_LOCAL_REGS)
+}
