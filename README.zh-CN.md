@@ -1,6 +1,6 @@
 # Phyx
 
-**官方网站：<https://phyx-lang.com/>** · [文档](https://phyx-lang.com/docs/) · [在线演练场](https://phyx-lang.com/playground/) · [下载](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
+**官方网站：<https://phyx-lang.com/>** · [文档](https://phyx-lang.com/docs/) · [在线演练场](https://phyx-lang.com/playground) · [下载](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
 
 Phyx 是一门紧凑、内存安全的系统编程语言，兼顾人类与 AI 的使用需求。
 

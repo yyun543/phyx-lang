@@ -1,6 +1,6 @@
 # Phyx
 
-**Official website: <https://phyx-lang.com/>** · [Documentation](https://phyx-lang.com/docs/) · [Playground](https://phyx-lang.com/playground/) · [Downloads](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
+**Official website: <https://phyx-lang.com/>** · [Documentation](https://phyx-lang.com/docs/) · [Playground](https://phyx-lang.com/playground) · [Downloads](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
 
 Phyx is a compact, memory-safe systems programming language built for both
 people and AI.
