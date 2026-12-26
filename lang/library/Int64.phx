@@ -1,0 +1,203 @@
+/*
+ * Int64：64 位整数库。
+ *
+ * i64 和 u64 在检查器里就是这里的 I64 和 U64（两个 u32 字：低 32 位在前），它们的运算符被展开成
+ * 对本模块函数的调用。这里的每个函数只使用 u32 运算，因此所有后端运行同一份代码，结果一致。
+ *
+ * 语义与 Wasm 的 i64 一致：加减乘回绕；移位次数对 64 取模；除以 0 和 i64 最小值除以 -1 陷阱；
+ * 取余的符号跟被除数。
+ */
+
+pub struct U64 { lo: u32, hi: u32 }
+pub struct I64 { lo: u32, hi: u32 }
+pub struct DivMod { q: U64, r: U64 }
+
+// ---- 转换 ----
+
+pub pure fn fromU32(x: u32) U64 { return U64{lo: x, hi: 0} }
+pub pure fn fromI32(x: i32) U64 { return U64{lo: u32(x), hi: u32(x >> 31)} }
+pub pure fn asI64(a: U64) I64 { return I64{lo: a.lo, hi: a.hi} }
+pub pure fn asU64(a: I64) U64 { return U64{lo: a.lo, hi: a.hi} }
+pub pure fn lo32(a: U64) u32 { return a.lo }
+
+// ---- 加减乘 ----
+
+pub pure fn add(a: U64, b: U64) U64 {
+  let lo = a.lo + b.lo
+  var carry: u32 = 0
+  if lo < a.lo { carry = 1 }
+  return U64{lo: lo, hi: a.hi + b.hi + carry}
+}
+
+pub pure fn sub(a: U64, b: U64) U64 {
+  var borrow: u32 = 0
+  if a.lo < b.lo { borrow = 1 }
+  return U64{lo: a.lo - b.lo, hi: a.hi - b.hi - borrow}
+}
+
+pub pure fn neg(a: U64) U64 { return sub(U64{lo: 0, hi: 0}, a) }
+
+// 32 位乘 32 位得 64 位：拆成 16 位的四块
+pure fn mulwide(x: u32, y: u32) U64 {
+  let x0 = x & 0xffff
+  let x1 = x >> 16
+  let y0 = y & 0xffff
+  let y1 = y >> 16
+  let p00 = x0 * y0
+  let p01 = x0 * y1
+  let p10 = x1 * y0
+  let p11 = x1 * y1
+  let mid = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff)
+  return U64{lo: (p00 & 0xffff) | (mid << 16), hi: p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16)}
+}
+
+pub pure fn mul(a: U64, b: U64) U64 {
+  let w = mulwide(a.lo, b.lo)
+  return U64{lo: w.lo, hi: w.hi + a.lo * b.hi + a.hi * b.lo}
+}
+
+// ---- 位运算和移位 ----
+
+pub pure fn and(a: U64, b: U64) U64 { return U64{lo: a.lo & b.lo, hi: a.hi & b.hi} }
+pub pure fn or(a: U64, b: U64) U64 { return U64{lo: a.lo | b.lo, hi: a.hi | b.hi} }
+pub pure fn xor(a: U64, b: U64) U64 { return U64{lo: a.lo ^ b.lo, hi: a.hi ^ b.hi} }
+pub pure fn not(a: U64) U64 { return U64{lo: ^a.lo, hi: ^a.hi} }
+
+pub pure fn shl(a: U64, n: i32) U64 {
+  let m = n & 63
+  if m == 0 { return a }
+  if m < 32 { return U64{lo: a.lo << m, hi: (a.hi << m) | (a.lo >> (32 - m))} }
+  return U64{lo: 0, hi: a.lo << (m - 32)}
+}
+
+pub pure fn shr(a: U64, n: i32) U64 {
+  let m = n & 63
+  if m == 0 { return a }
+  if m < 32 { return U64{lo: (a.lo >> m) | (a.hi << (32 - m)), hi: a.hi >> m} }
+  return U64{lo: a.hi >> (m - 32), hi: 0}
+}
+
+// 算术右移（i64 的 >>）
+pub pure fn sar(a: U64, n: i32) U64 {
+  let m = n & 63
+  if m == 0 { return a }
+  let sh = i32(a.hi)
+  if m < 32 { return U64{lo: (a.lo >> m) | (a.hi << (32 - m)), hi: u32(sh >> m)} }
+  return U64{lo: u32(sh >> (m - 32)), hi: u32(sh >> 31)}
+}
+
+// ---- 比较 ----
+
+pub pure fn eq(a: U64, b: U64) bool { return a.lo == b.lo && a.hi == b.hi }
+pub pure fn ltu(a: U64, b: U64) bool { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo) }
+pub pure fn lts(a: U64, b: U64) bool { return i32(a.hi) < i32(b.hi) || (a.hi == b.hi && a.lo < b.lo) }
+
+pub pure fn gtu(a: U64, b: U64) bool { return ltu(b, a) }
+pub pure fn leu(a: U64, b: U64) bool { return !ltu(b, a) }
+pub pure fn geu(a: U64, b: U64) bool { return !ltu(a, b) }
+pub pure fn gts(a: U64, b: U64) bool { return lts(b, a) }
+pub pure fn les(a: U64, b: U64) bool { return !lts(b, a) }
+pub pure fn ges(a: U64, b: U64) bool { return !lts(a, b) }
+
+pub pure fn isNeg(a: U64) bool { return (a.hi >> 31) == 1 }
+
+// ---- 除法 ----
+
+// 无符号除法：商和余数。64 位都有值时按位做移位相减（64 轮）；两个数都放得进 32 位时直接用 32 位除法。
+pub pure fn divmodu(n: U64, d: U64) DivMod {
+  if d.lo == 0 && d.hi == 0 { trap() }
+  if n.hi == 0 && d.hi == 0 {
+    return DivMod{q: U64{lo: n.lo / d.lo, hi: 0}, r: U64{lo: n.lo % d.lo, hi: 0}}
+  }
+  var q = U64{lo: 0, hi: 0}
+  var r = U64{lo: 0, hi: 0}
+  var i = 63
+  while i >= 0 {
+    // r 左移一位会挤出最高位：挤出来的那一位也要参与和 d 的比较
+    let top = r.hi >> 31
+    var bit: u32 = 0
+    if i >= 32 {
+      bit = (n.hi >> (i - 32)) & 1
+    } else {
+      bit = (n.lo >> i) & 1
+    }
+    r = U64{lo: (r.lo << 1) | bit, hi: (r.hi << 1) | (r.lo >> 31)}
+    if top == 1 || !ltu(r, d) {
+      r = sub(r, d)
+      if i >= 32 {
+        q = U64{lo: q.lo, hi: q.hi | (1 << (i - 32))}
+      } else {
+        q = U64{lo: q.lo | (1 << i), hi: q.hi}
+      }
+    }
+    i -= 1
+  }
+  return DivMod{q: q, r: r}
+}
+
+pub pure fn divu(a: U64, b: U64) U64 {
+  let dm = divmodu(a, b)
+  return dm.q
+}
+
+pub pure fn remu(a: U64, b: U64) U64 {
+  let dm = divmodu(a, b)
+  return dm.r
+}
+
+// 有符号除法：按绝对值除，商的符号是两个符号的异或，余数的符号跟被除数。最小值除以 -1 陷阱（和 Wasm 一致）。
+pub pure fn divs(a: U64, b: U64) U64 {
+  let an = isNeg(a)
+  let bn = isNeg(b)
+  if an && a.hi == 0x80000000 && a.lo == 0 && b.hi == 0xffffffff && b.lo == 0xffffffff { trap() }
+  var x = a
+  var y = b
+  if an { x = neg(a) }
+  if bn { y = neg(b) }
+  let dm = divmodu(x, y)
+  var q = dm.q
+  if an != bn { q = neg(q) }
+  return q
+}
+
+pub pure fn rems(a: U64, b: U64) U64 {
+  let an = isNeg(a)
+  var x = a
+  var y = b
+  if an { x = neg(a) }
+  if isNeg(b) { y = neg(b) }
+  let dm = divmodu(x, y)
+  var r = dm.r
+  if an { r = neg(r) }
+  return r
+}
+
+// ---- 文本 ----
+
+pub fn u64Text(a: U64) [*]u8 {
+  var digits: [*]u8 = []
+  var x = a
+  if x.lo == 0 && x.hi == 0 { vec.push(mut digits, '0') }
+  while x.lo != 0 || x.hi != 0 {
+    let dm = divmodu(x, U64{lo: 10, hi: 0})
+    vec.push(mut digits, u8(48 + dm.r.lo))
+    x = dm.q
+  }
+  var out: [*]u8 = []
+  var i = len(digits)
+  while i > 0 {
+    i -= 1
+    vec.push(mut out, digits[i])
+  }
+  return out
+}
+
+pub fn i64Text(a: I64) [*]u8 {
+  let u = asU64(a)
+  if !isNeg(u) { return u64Text(u) }
+  var out: [*]u8 = []
+  vec.push(mut out, '-')
+  let mag = u64Text(neg(u))
+  for c in mag { vec.push(mut out, c) }
+  return out
+}

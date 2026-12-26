@@ -1,0 +1,6 @@
+use IntCell = Cell(i32)
+
+test "parameterized module" {
+  let w = IntCell.make(7)
+  assert(IntCell.get(w) == 7)
+}

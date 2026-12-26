@@ -1,0 +1,554 @@
+/*
+ * Float64：软件实现的 IEEE 754 binary64（双精度浮点）。
+ * F64 是 64 位位模式（低 32 位在前，和 Int64 的 U64 同布局）；只用 u32 运算，不依赖别的模块，
+ * 因此所有后端运行同一份代码，结果逐位一致。
+ * 只有“就近舍入、平局取偶”一种舍入方式，没有异常标志（与 Wasm 相同）。
+ * NaN 一律返回规范 NaN 0x7FF8000000000000；neg、abs、copysign 只动符号位，不改 NaN。
+ * 算法依照 Berkeley SoftFloat 3e 的 f64 部分。
+ */
+
+pub struct F64 { lo: u32, hi: u32 }
+pub struct Words { lo: u32, hi: u32 }
+struct Unp { exp: i32, sig: Words }
+
+const ZERO: Words = Words{lo: 0, hi: 0}
+const ONE: Words = Words{lo: 1, hi: 0}
+
+// ---- 64 位字的运算 ----
+
+pure fn add64(a: Words, b: Words) Words {
+  let lo = a.lo + b.lo
+  var carry: u32 = 0
+  if lo < a.lo { carry = 1 }
+  return Words{lo: lo, hi: a.hi + b.hi + carry}
+}
+
+pure fn sub64(a: Words, b: Words) Words {
+  var borrow: u32 = 0
+  if a.lo < b.lo { borrow = 1 }
+  return Words{lo: a.lo - b.lo, hi: a.hi - b.hi - borrow}
+}
+
+pure fn lt64(a: Words, b: Words) bool { return a.hi < b.hi || a.hi == b.hi && a.lo < b.lo }
+pure fn eq64(a: Words, b: Words) bool { return a.hi == b.hi && a.lo == b.lo }
+pure fn isZero64(a: Words) bool { return a.lo | a.hi == 0 }
+
+/** 左移 n 位，n 在 0..63。 */
+pure fn shl64(a: Words, n: i32) Words {
+  if n == 0 { return a }
+  if n < 32 { return Words{lo: a.lo << n, hi: a.hi << n | a.lo >> (32 - n)} }
+  return Words{lo: 0, hi: a.lo << (n - 32)}
+}
+
+/** 逻辑右移 n 位，n 在 0..63。 */
+pure fn shr64(a: Words, n: i32) Words {
+  if n == 0 { return a }
+  if n < 32 { return Words{lo: a.lo >> n | a.hi << (32 - n), hi: a.hi >> n} }
+  return Words{lo: a.hi >> (n - 32), hi: 0}
+}
+
+/** 右移 n 位（n >= 0），移出的位只要有一个 1，结果最低位就置 1（“粘滞位”）。 */
+pure fn shrJam64(a: Words, n: i32) Words {
+  if n == 0 { return a }
+  if n < 64 {
+    let r = shr64(a, n)
+    if eq64(shl64(r, n), a) { return r }
+    return Words{lo: r.lo | 1, hi: r.hi}
+  }
+  if isZero64(a) { return ZERO }
+  return ONE
+}
+
+pure fn clz64(a: Words) i32 {
+  if a.hi != 0 { return i32(u32.clz(a.hi)) }
+  return 32 + i32(u32.clz(a.lo))
+}
+
+// 32 位乘 32 位得 64 位：拆成 16 位的四块
+pure fn mul32(x: u32, y: u32) Words {
+  let x0 = x & 0xffff
+  let x1 = x >> 16
+  let y0 = y & 0xffff
+  let y1 = y >> 16
+  let p00 = x0 * y0
+  let p01 = x0 * y1
+  let p10 = x1 * y0
+  let p11 = x1 * y1
+  let mid = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff)
+  return Words{lo: (p00 & 0xffff) | (mid << 16), hi: p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16)}
+}
+
+/** 64 位乘 64 位得 128 位乘积的高 64 位；低 64 位不为 0 时最低位置 1（粘滞位）。 */
+pure fn mulHi(a: Words, b: Words) Words {
+  let p0 = mul32(a.lo, b.lo)
+  let p1 = mul32(a.lo, b.hi)
+  let p2 = mul32(a.hi, b.lo)
+  let p3 = mul32(a.hi, b.hi)
+  let m = add64(add64(Words{lo: p0.hi, hi: 0}, Words{lo: p1.lo, hi: 0}), Words{lo: p2.lo, hi: 0})
+  let n = add64(add64(add64(p3, Words{lo: p1.hi, hi: 0}), Words{lo: p2.hi, hi: 0}), Words{lo: m.hi, hi: 0})
+  if p0.lo | m.lo != 0 { return Words{lo: n.lo | 1, hi: n.hi} }
+  return n
+}
+
+// ---- 拆开与打包 ----
+
+pure fn nan() F64 { return F64{lo: 0, hi: 0x7FF80000} }
+pure fn inf(sign: u32) F64 { return F64{lo: 0, hi: (sign << 31) + 0x7FF00000} }
+pure fn zero(sign: u32) F64 { return F64{lo: 0, hi: sign << 31} }
+
+pure fn field(a: F64) i32 { return i32((a.hi >> 20) & 0x7FF) }
+pure fn frac(a: F64) Words { return Words{lo: a.lo, hi: a.hi & 0xFFFFF} }
+
+pure fn isNaN(a: F64) bool {
+  let h = a.hi & 0x7FFFFFFF
+  return h > 0x7FF00000 || h == 0x7FF00000 && a.lo != 0
+}
+pure fn isInf(a: F64) bool { return a.hi & 0x7FFFFFFF == 0x7FF00000 && a.lo == 0 }
+pure fn isZero(a: F64) bool { return (a.hi & 0x7FFFFFFF) | a.lo == 0 }
+
+/** 有限非零数的指数域和有效数字（隐含位在第 52 位）；次正规数先规格化，指数相应变小。 */
+pure fn unpack(a: F64) Unp {
+  let e = field(a)
+  let f = frac(a)
+  if e == 0 {
+    let s = clz64(f) - 11
+    return Unp{exp: 1 - s, sig: shl64(f, s)}
+  }
+  return Unp{exp: e, sig: Words{lo: f.lo, hi: f.hi | 0x100000}}
+}
+
+/** 指数域是 exp，有效数字（隐含位算在内时比 exp 域多 1，所以 exp 是“域减 1”）直接加进去。 */
+pure fn pack(sign: u32, exp: i32, sig: Words) F64 {
+  return F64{lo: sig.lo, hi: (sign << 31) + (u32(exp) << 20) + sig.hi}
+}
+
+/** 舍入并打包。sig 的隐含位在第 62 位，低 10 位是舍入位；exp 是结果的指数域减 1。 */
+pure fn roundPack(sign: u32, exp0: i32, sig0: Words) F64 {
+  var exp = exp0
+  var sig = sig0
+  if exp < 0 || exp > 2044 {
+    if exp < 0 {
+      sig = shrJam64(sig, -exp)
+      exp = 0
+    } else if exp > 2045 || add64(sig, Words{lo: 0x200, hi: 0}).hi >= 0x80000000 {
+      return inf(sign)
+    }
+  }
+  let roundBits = sig.lo & 0x3FF
+  sig = shr64(add64(sig, Words{lo: 0x200, hi: 0}), 10)
+  if roundBits == 0x200 { sig = Words{lo: sig.lo & ^1, hi: sig.hi} }
+  if isZero64(sig) { exp = 0 }
+  return pack(sign, exp, sig)
+}
+
+/** 先规格化（把最高位移到第 62 位），再舍入打包。 */
+pure fn normRoundPack(sign: u32, exp0: i32, sig: Words) F64 {
+  let shift = clz64(sig) - 1
+  return roundPack(sign, exp0 - shift, shl64(sig, shift))
+}
+
+// ---- 符号位运算：只动符号位，NaN 的其余位保持原样（与 Wasm 相同） ----
+
+pub pure fn neg(a: F64) F64 { return F64{lo: a.lo, hi: a.hi ^ 0x80000000} }
+pub pure fn abs(a: F64) F64 { return F64{lo: a.lo, hi: a.hi & 0x7FFFFFFF} }
+pub pure fn copysign(a: F64, b: F64) F64 {
+  return F64{lo: a.lo, hi: (a.hi & 0x7FFFFFFF) | (b.hi & 0x80000000)}
+}
+
+// ---- 加减 ----
+
+pub pure fn add(a: F64, b: F64) F64 {
+  if isNaN(a) || isNaN(b) { return nan() }
+  let sa = a.hi >> 31
+  let sb = b.hi >> 31
+  if isInf(a) {
+    if isInf(b) && sa != sb { return nan() }
+    return a
+  }
+  if isInf(b) { return b }
+  if isZero(a) {
+    if isZero(b) { return zero(sa & sb) }
+    return b
+  }
+  if isZero(b) { return a }
+  // 指数大的（相同时有效数字大的）放在 x
+  var x = unpack(a)
+  var y = unpack(b)
+  var sx = sa
+  var sy = sb
+  if x.exp < y.exp || x.exp == y.exp && lt64(x.sig, y.sig) {
+    let t = x
+    x = y
+    y = t
+    sx = sb
+    sy = sa
+  }
+  // 有效数字放到第 62 位，小的那个右移对齐（粘滞位保留）
+  let wx = shl64(x.sig, 10)
+  let wy = shrJam64(shl64(y.sig, 10), x.exp - y.exp)
+  if sx == sy {
+    let s = add64(wx, wy)
+    if s.hi >= 0x80000000 { return roundPack(sx, x.exp, shrJam64(s, 1)) }
+    return roundPack(sx, x.exp - 1, s)
+  }
+  let d = sub64(wx, wy)
+  if isZero64(d) { return zero(0) }
+  return normRoundPack(sx, x.exp - 1, d)
+}
+
+pub pure fn sub(a: F64, b: F64) F64 { return add(a, neg(b)) }
+
+// ---- 乘 ----
+
+pub pure fn mul(a: F64, b: F64) F64 {
+  if isNaN(a) || isNaN(b) { return nan() }
+  let sign = (a.hi ^ b.hi) >> 31
+  if isInf(a) {
+    if isZero(b) { return nan() }
+    return inf(sign)
+  }
+  if isInf(b) {
+    if isZero(a) { return nan() }
+    return inf(sign)
+  }
+  if isZero(a) || isZero(b) { return zero(sign) }
+  let x = unpack(a)
+  let y = unpack(b)
+  // 两个第 63 位为 1 的数相乘，积的高 64 位在 [2^62, 2^64)
+  var h = mulHi(shl64(x.sig, 11), shl64(y.sig, 11))
+  var e = x.exp + y.exp - 1024
+  if h.hi >= 0x80000000 {
+    h = shrJam64(h, 1)
+    e += 1
+  }
+  return roundPack(sign, e, h)
+}
+
+// ---- 除 ----
+
+pub pure fn div(a: F64, b: F64) F64 {
+  if isNaN(a) || isNaN(b) { return nan() }
+  let sign = (a.hi ^ b.hi) >> 31
+  if isInf(a) {
+    if isInf(b) { return nan() }
+    return inf(sign)
+  }
+  if isInf(b) { return zero(sign) }
+  if isZero(b) {
+    if isZero(a) { return nan() }
+    return inf(sign)
+  }
+  if isZero(a) { return zero(sign) }
+  let x = unpack(a)
+  let y = unpack(b)
+  var rem = x.sig
+  var e = x.exp - y.exp + 1022
+  if lt64(rem, y.sig) {
+    e -= 1
+    rem = shl64(rem, 1)
+  }
+  // 长除法：每轮求出商的一位，共 63 位（最高位是整数部分的 1）
+  var q = ZERO
+  for i in 0..63 {
+    q = shl64(q, 1)
+    if !lt64(rem, y.sig) {
+      rem = sub64(rem, y.sig)
+      q = Words{lo: q.lo | 1, hi: q.hi}
+    }
+    rem = shl64(rem, 1)
+  }
+  if !isZero64(rem) { q = Words{lo: q.lo | 1, hi: q.hi} }
+  return roundPack(sign, e, q)
+}
+
+// ---- 开方 ----
+
+pub pure fn sqrt(a: F64) F64 {
+  if isNaN(a) { return nan() }
+  if isZero(a) { return a }
+  if a.hi >> 31 != 0 { return nan() }
+  if isInf(a) { return a }
+  let x = unpack(a)
+  var e = x.exp - 1075
+  var m = x.sig
+  if e & 1 != 0 {
+    m = shl64(m, 1)
+    e -= 1
+  }
+  // 逐位开平方：被开方数 N = m × 2^56（110 位，两位一组，m 占高 27 组），res = floor(√N)，55 位
+  var res = ZERO
+  var rem = ZERO
+  var p = 54
+  while p >= 0 {
+    var pair: u32 = 0
+    if p >= 28 { pair = shr64(m, 2 * p - 56).lo & 3 }
+    rem = shl64(rem, 2)
+    rem = Words{lo: rem.lo | pair, hi: rem.hi}
+    let t0 = shl64(res, 2)
+    let t = Words{lo: t0.lo | 1, hi: t0.hi}
+    res = shl64(res, 1)
+    if !lt64(rem, t) {
+      rem = sub64(rem, t)
+      res = Words{lo: res.lo | 1, hi: res.hi}
+    }
+    p -= 1
+  }
+  var w = shl64(res, 8)
+  if !isZero64(rem) { w = Words{lo: w.lo | 1, hi: w.hi} }
+  return roundPack(0, e / 2 + 1048, w)
+}
+
+// ---- 比较：NaN 一律 false；+0 和 -0 相等 ----
+
+pub pure fn eq(a: F64, b: F64) bool {
+  if isNaN(a) || isNaN(b) { return false }
+  if a.lo == b.lo && a.hi == b.hi { return true }
+  return isZero(a) && isZero(b)
+}
+
+pub pure fn lt(a: F64, b: F64) bool {
+  if isNaN(a) || isNaN(b) { return false }
+  if isZero(a) && isZero(b) { return false }
+  let sa = a.hi >> 31
+  let sb = b.hi >> 31
+  if sa != sb { return sa != 0 }
+  // 同号：位模式按无符号数比较；负数反过来
+  if sa == 0 { return lt64(Words{lo: a.lo, hi: a.hi}, Words{lo: b.lo, hi: b.hi}) }
+  return lt64(Words{lo: b.lo, hi: b.hi}, Words{lo: a.lo, hi: a.hi})
+}
+
+pub pure fn le(a: F64, b: F64) bool { return lt(a, b) || eq(a, b) }
+pub pure fn gt(a: F64, b: F64) bool { return lt(b, a) }
+pub pure fn ge(a: F64, b: F64) bool { return le(b, a) }
+
+/** 有 NaN 返回 NaN；min(-0, +0) = -0，max(-0, +0) = +0。 */
+pub pure fn min(a: F64, b: F64) F64 {
+  if isNaN(a) || isNaN(b) { return nan() }
+  if isZero(a) && isZero(b) { return F64{lo: 0, hi: a.hi | b.hi} }
+  if lt(a, b) { return a }
+  return b
+}
+
+pub pure fn max(a: F64, b: F64) F64 {
+  if isNaN(a) || isNaN(b) { return nan() }
+  if isZero(a) && isZero(b) { return F64{lo: 0, hi: a.hi & b.hi} }
+  if lt(a, b) { return b }
+  return a
+}
+
+// ---- 取整到整数值（结果仍是浮点数） ----
+
+enum Round { Trunc, Down, Up, Even }
+
+pure fn roundInt(a: F64, mode: Round) F64 {
+  if isNaN(a) { return nan() }
+  let exp = field(a)
+  if exp > 1074 { return a }
+  let sign = a.hi & 0x80000000
+  if exp < 1023 {
+    if isZero(a) { return a }
+    match mode {
+      Round.Trunc => return F64{lo: 0, hi: sign}
+      Round.Down => {
+        if sign == 0 { return zero(0) }
+        return F64{lo: 0, hi: 0xBFF00000}
+      }
+      Round.Up => {
+        if sign == 0 { return F64{lo: 0, hi: 0x3FF00000} }
+        return F64{lo: 0, hi: sign}
+      }
+      Round.Even => {
+        if exp == 1022 && !isZero64(frac(a)) { return F64{lo: 0, hi: sign | 0x3FF00000} }
+        return F64{lo: 0, hi: sign}
+      }
+    }
+  }
+  // 小数部分占低 k 位（k 在 1..52）
+  let k = 1075 - exp
+  let unit = shl64(ONE, k)
+  let mask = sub64(unit, ONE)
+  let r = Words{lo: a.lo & mask.lo, hi: a.hi & mask.hi}
+  if isZero64(r) { return a }
+  var up = false
+  match mode {
+    Round.Trunc => up = false
+    Round.Down => up = sign != 0
+    Round.Up => up = sign == 0
+    Round.Even => {
+      let half = shl64(ONE, k - 1)
+      up = lt64(half, r) || eq64(r, half) && (a.lo & unit.lo) | (a.hi & unit.hi) != 0
+    }
+  }
+  let kept = Words{lo: a.lo & ^mask.lo, hi: a.hi & ^mask.hi}
+  if up {
+    let s = add64(kept, unit)
+    return F64{lo: s.lo, hi: s.hi}
+  }
+  return F64{lo: kept.lo, hi: kept.hi}
+}
+
+pub pure fn trunc(a: F64) F64 { return roundInt(a, Round.Trunc) }
+pub pure fn floor(a: F64) F64 { return roundInt(a, Round.Down) }
+pub pure fn ceil(a: F64) F64 { return roundInt(a, Round.Up) }
+pub pure fn nearest(a: F64) F64 { return roundInt(a, Round.Even) }
+
+// ---- 整数与浮点互转 ----
+
+/** 符号加 64 位无符号幅值 → 浮点（就近舍入）。 */
+pure fn fromMag(sign: u32, w: Words) F64 {
+  if isZero64(w) { return zero(0) }
+  // 最高位在第 63 位时先右移一位（粘滞位保留），其余的由 normRoundPack 规格化
+  if w.hi >= 0x80000000 { return normRoundPack(sign, 1085, shrJam64(w, 1)) }
+  return normRoundPack(sign, 1084, w)
+}
+
+pub pure fn fromU32(x: u32) F64 { return fromMag(0, Words{lo: x, hi: 0}) }
+
+pub pure fn fromI32(x: i32) F64 {
+  if x < 0 { return fromMag(1, Words{lo: 0 - u32(x), hi: 0}) }
+  return fromMag(0, Words{lo: u32(x), hi: 0})
+}
+
+pub pure fn fromU64(w: Words) F64 { return fromMag(0, w) }
+
+pub pure fn fromI64(w: Words) F64 {
+  if w.hi >= 0x80000000 { return fromMag(1, sub64(ZERO, w)) }
+  return fromMag(0, w)
+}
+
+/** 有限数的整数部分的幅值（向零截断），要求 |a| < 2^64；绝对值小于 1 得 0。 */
+pure fn truncMag(a: F64) Words {
+  let e = field(a)
+  if e < 1023 { return ZERO }
+  let sig = Words{lo: a.lo, hi: (a.hi & 0xFFFFF) | 0x100000}
+  if e >= 1075 { return shl64(sig, e - 1075) }
+  return shr64(sig, 1075 - e)
+}
+
+const U64_MAX: Words = Words{lo: 0xFFFFFFFF, hi: 0xFFFFFFFF}
+const I64_MAX: Words = Words{lo: 0xFFFFFFFF, hi: 0x7FFFFFFF}
+const I64_MIN: Words = Words{lo: 0, hi: 0x80000000}
+
+/** 饱和截断：NaN 得 0，越界取端点，小数向零截断（和 f32 版一致）。 */
+pub pure fn toU64(a: F64) Words {
+  if isNaN(a) || a.hi >> 31 != 0 { return ZERO }
+  if field(a) >= 1087 { return U64_MAX }
+  return truncMag(a)
+}
+
+pub pure fn toI64(a: F64) Words {
+  if isNaN(a) { return ZERO }
+  let neg = a.hi >> 31 != 0
+  if field(a) >= 1086 {
+    if neg { return I64_MIN }
+    return I64_MAX
+  }
+  let m = truncMag(a)
+  if neg { return sub64(ZERO, m) }
+  return m
+}
+
+pub pure fn toU32(a: F64) u32 {
+  if isNaN(a) || a.hi >> 31 != 0 { return 0 }
+  if field(a) >= 1055 { return 0xFFFFFFFF }
+  return truncMag(a).lo
+}
+
+pub pure fn toI32(a: F64) i32 {
+  if isNaN(a) { return 0 }
+  let neg = a.hi >> 31 != 0
+  if field(a) >= 1054 {
+    if neg { return i32(0x80000000) }
+    return 0x7FFFFFFF
+  }
+  let m = truncMag(a).lo
+  if neg { return i32(0 - m) }
+  return i32(m)
+}
+
+// ---- 与 f32 互转（参数和结果是 f32 的位模式） ----
+
+pub pure fn fromF32(bits: u32) F64 {
+  let sign = bits >> 31
+  let e = i32((bits >> 23) & 255)
+  let f = bits & 0x7FFFFF
+  if e == 255 {
+    if f != 0 { return nan() }
+    return inf(sign)
+  }
+  var m = f | 0x800000
+  var e64 = e + 896
+  if e == 0 {
+    if f == 0 { return zero(sign) }
+    // 次正规数：把最高位移到第 23 位，指数相应变小
+    let s = i32(u32.clz(f)) - 8
+    m = f << s
+    e64 = 897 - s
+  }
+  let fr = m & 0x7FFFFF
+  return F64{lo: fr << 29, hi: (sign << 31) + (u32(e64) << 20) + (fr >> 3)}
+}
+
+/** 右移 dist 位，移出的位只要有一个 1，结果最低位就置 1（“粘滞位”）。 */
+pure fn jam32(a: u32, dist: i32) u32 {
+  if dist == 0 { return a }
+  if dist < 32 {
+    if a << (32 - dist) == 0 { return a >> dist }
+    return a >> dist | 1
+  }
+  if a == 0 { return 0 }
+  return 1
+}
+
+/** f32 的舍入打包（同 F32.phx 的 roundPack）：sig 的隐含位在第 30 位，低 7 位是舍入位。 */
+pure fn roundPack32(sign: u32, exp0: i32, sig0: u32) u32 {
+  var exp = exp0
+  var sig = sig0
+  if exp < 0 || exp > 252 {
+    if exp < 0 {
+      sig = jam32(sig, -exp)
+      exp = 0
+    } else if exp > 253 || sig + 64 >= 0x80000000 {
+      return (sign << 31) + 0x7F800000
+    }
+  }
+  let roundBits = sig & 127
+  sig = (sig + 64) >> 7
+  if roundBits == 64 { sig = sig & ^1 }
+  if sig == 0 { exp = 0 }
+  return (sign << 31) + (u32(exp) << 23) + sig
+}
+
+pub pure fn toF32(a: F64) u32 {
+  if isNaN(a) { return 0x7FC00000 }
+  let sign = a.hi >> 31
+  if isInf(a) { return (sign << 31) + 0x7F800000 }
+  if isZero(a) { return sign << 31 }
+  let x = unpack(a)
+  // 53 位有效数字（隐含位在第 52 位）→ 隐含位在第 30 位，移出的位并进粘滞位
+  return roundPack32(sign, x.exp - 897, shrJam64(x.sig, 22).lo)
+}
+
+// ---- 64 位整数直接转 f32：只舍入一次 ----
+// 先转 f64 再转 f32 要舍入两次：f64 只有 53 位有效数字，低位的粘滞位在第一次舍入时就丢了，
+// 刚好落在 f32 平局点上的数会被舍到错误的一边。这里把幅值直接规格化成 31 位加粘滞位，交给 roundPack32。
+
+/** 符号加 64 位无符号幅值 → f32 位模式。最高位在第 n 位的数，f32 的指数域是 n + 127。 */
+pure fn magToF32(sign: u32, w: Words) u32 {
+  if isZero64(w) { return 0 }
+  let n = 63 - clz64(w)
+  var sig: u32 = 0
+  if n >= 30 {
+    sig = shrJam64(w, n - 30).lo
+  } else {
+    sig = shl64(w, 30 - n).lo
+  }
+  return roundPack32(sign, n + 126, sig)
+}
+
+pub pure fn fromU64F32(w: Words) u32 { return magToF32(0, w) }
+
+pub pure fn fromI64F32(w: Words) u32 {
+  if w.hi >= 0x80000000 { return magToF32(1, sub64(ZERO, w)) }
+  return magToF32(0, w)
+}

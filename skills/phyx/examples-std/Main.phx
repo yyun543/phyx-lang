@@ -1,0 +1,73 @@
+// Standard-library example. Copy lang/compiler/std to <project>/std first.
+use Text = std/Text
+use Num = std/Result(i32, i32)
+use IntMap = std/IntMap(i32)
+use StrMap = std/StrMap(i32)
+use Json = std/Json
+use Bytes = std/Bytes
+use Blake2s = std/Blake2s
+use Sha256 = std/Sha256
+
+fn half(n: i32) Num.R {
+  if n % 2 != 0 { return Num.R.Err(1) }
+  return Num.R.Ok(n / 2)
+}
+
+fn quarter(n: i32) Num.R {
+  let h = try half(n)
+  return Num.R.Ok(h / 2)
+}
+
+test "text" {
+  let t = Text.concat("ab", "cd")
+  assert(len(t) == 4)
+  assert(Text.eq(t, "abcd"))
+  assert(Text.parseInt("42").value == 42)
+  let n = Text.fromInt(-45)
+  assert(Text.eq(n, "-45"))
+}
+
+test "result and try" {
+  match quarter(8) {
+    Num.R.Ok(v) => assert(v == 2)
+    Num.R.Err(e) => assert(false)
+  }
+  match quarter(6) {
+    Num.R.Ok(v) => assert(v == 1)
+    Num.R.Err(e) => assert(false)
+  }
+  match quarter(7) {
+    Num.R.Ok(v) => assert(false)
+    Num.R.Err(e) => assert(e == 1)
+  }
+}
+
+test "maps" {
+  var m = IntMap.new(-1)
+  IntMap.put(mut m, 42, 7)
+  assert(IntMap.get(mut m, 42).value == 7)
+  var s = StrMap.new(-1, 0)
+  StrMap.put(mut s, "alice", 3)
+  assert(StrMap.has(mut s, "alice"))
+}
+
+test "json" {
+  let src = vec.copy("{\"a\": 1}")
+  let doc = Json.parse(src[0:len(src)], 8, 100)
+  assert(doc.err == 0)
+  let v = Json.field(src[0:len(src)], doc.toks, 0, "a")
+  assert(Json.int(src[0:len(src)], doc.toks, v).value == 1)
+}
+
+test "bytes and hashes" {
+  var out: [*]u8 = []
+  Bytes.put32(mut out, 0x01020304)
+  assert(i32(out[0]) == 4)
+  var p = 0
+  assert(Bytes.read32(out[0:len(out)], mut p) == 0x01020304)
+  let abc = vec.copy("abc")
+  let b = Blake2s.hash(abc[0:len(abc)])
+  assert(i32(b[0]) == 0x50)
+  let s = Sha256.hash(abc, 0, len(abc))
+  assert(i32(s[0]) == 0xba)
+}

@@ -20,6 +20,7 @@ Phyx 目前处于 pre-1.0，次要版本之间语法与语义仍可能变化。
 | --- | --- |
 | `lang/` | 语言本体：自举编译器与 `phx` 命令、标准库、Phyx 原生测试、规范与文档。除规范、文档和引导种子外，仅包含 Phyx 源码。 |
 | `editors/vscode/` | Phyx 的 VS Code 扩展。 |
+| `skills/` | 官方 Agent Skill（`skills/phyx/`）：语言、工具链、编译器与测试指南，以及经过测试的示例。 |
 | `scripts/` | 引导、测试与发布工具（维护者脚本，不属于语言代码）。 |
 
 官方网站与在线演练场在 <https://phyx-lang.com/> 单独维护，不属于本仓库的发布产物。
@@ -78,6 +79,10 @@ phx test lang/tests
 ```
 
 测试套件使用 Phyx 原生测试，包含正向测试、负向编译测试（`lang/tests-reject`）、后端矩阵、自举固定点和入门流程冒烟测试；详见[验证与测试](https://phyx-lang.com/zh/docs/verification)。
+
+## Agent 技能
+
+官方技能位于 [`skills/phyx/`](skills/phyx/SKILL.md)。它向 AI 编程代理说明 Phyx 的语言规则、所有权模型、标准库、工具链、编译器架构、验证流程与应用模式，并提供可在全部后端运行的示例。安装方式与验证命令见 [`skills/README.md`](skills/README.md)。
 
 ## 参与贡献
 

@@ -16,7 +16,7 @@ maintainers; the language itself is under `lang/` and is self-hosted.
 scripts/build-phx.sh [target]        # seed -> out/phx-<target>
 scripts/check-selfhost.sh [target]   # seed -> stage 1 -> stage 2 -> stage 3; stage 2 == stage 3
 scripts/test.sh [target]             # check, format, seed, tests, rejects, examples, quickstart
-scripts/verify.sh [target]           # check-selfhost + test + all backends
+scripts/verify.sh [target]           # check-selfhost + test + all backends + skill
 ```
 
 Targets: `x86_64-macos`, `aarch64-macos`, `x86_64-linux`, `aarch64-linux`.
@@ -39,6 +39,7 @@ scripts/install.sh         # user-facing release installer
 scripts/check-rejects.sh   # negative compile tests (lang/tests-reject)
 scripts/check-quickstart.sh  # replay the getting-started instructions
 scripts/test-backends.sh   # run the Phyx test suite on phyx, interp, rv32
+scripts/check-skills.sh   # validate skills/phyx structure, links, and examples
 node scripts/check-docs.mjs  # en/zh documentation pairs and lang/ purity
 ```
 

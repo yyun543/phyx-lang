@@ -1,0 +1,8 @@
+// Parameterized module template (file name must match the module name).
+module Cell(T: type)
+
+pub struct Wrap { value: T }
+
+pub fn make(v: T) Wrap { return Wrap{value: v} }
+
+pub fn get(w: Wrap) T { return w.value }

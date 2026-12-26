@@ -1,0 +1,15 @@
+// The hello, world example from the site and getting-started guide.
+pub pure fn checksum(s: str) i32 {
+  var sum = 0
+  for c in s { sum += i32(c) }
+  return sum
+}
+
+pub fn main() i32 {
+  return checksum("hello, world")
+}
+
+test "hello, world is deterministic" {
+  assert(checksum("hello, world") == 1160)
+  assert(checksum("héllo") == 664)
+}

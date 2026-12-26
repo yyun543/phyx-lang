@@ -32,6 +32,7 @@ Phyx is pre-1.0. Syntax and semantics may change between minor releases.
 | --- | --- |
 | `lang/` | The language: self-hosted compiler and `phx` command, standard library, Phyx-native tests, specification, and documentation. It contains only Phyx sources, plus the specification, documentation, and bootstrap seed. |
 | `editors/vscode/` | The Phyx VS Code extension. |
+| `skills/` | Official Agent Skill (`skills/phyx/`) with language, toolchain, compiler, and testing guidance plus tested examples. |
 | `scripts/` | Bootstrap, test, and release tooling (operator scripts, not language code). |
 
 The official website and playground are maintained separately at
@@ -101,6 +102,14 @@ phx test lang/tests
 The test suite is Phyx-native. It includes positive tests, negative compile
 tests (`lang/tests-reject`), a backend matrix, the self-hosting fixed point, and
 the getting-started smoke test; see [Verification and testing](https://phyx-lang.com/docs/verification).
+
+## Agent skills
+
+The official skill lives at [`skills/phyx/`](skills/phyx/SKILL.md). It teaches
+coding agents the Phyx language rules, ownership model, standard library,
+toolchain, compiler architecture, verification workflow, and application
+patterns, with runnable examples tested on every backend. Install instructions
+and the validation command are in [`skills/README.md`](skills/README.md).
 
 ## Contributing
 

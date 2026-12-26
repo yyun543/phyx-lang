@@ -23,6 +23,9 @@ minor releases.
 - Verification scaffolding: `lang/formal/` obligation catalogue, negative compile
   tests in `lang/tests-reject/`, a backend matrix script, and a getting-started
   smoke test.
+- Official Agent Skill in `skills/phyx/` with language, toolchain, compiler,
+  application, and troubleshooting references plus tested examples and a
+  validation harness.
 - VS Code extension (`editors/vscode`) with syntax highlighting, brackets,
   indentation, and grammar tests.
 - Bilingual website and playground (maintained separately): the playground

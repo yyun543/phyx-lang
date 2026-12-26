@@ -64,7 +64,8 @@ The toolchain ships the following modules in `lang/compiler/std/`:
 | `Blake2s`, `Sha256` | cryptographic hash functions |
 
 `Float64.phx` and `Int64.phx` are additional library modules for `f64` and
-64-bit integer operations.
+64-bit integer operations; they are located in `lang/library/` and must be copied
+to the project root.
 
 Version 0.1.0 has no package manager and no automatic standard-library search
 path. To use the standard library in a project, copy the `std/` directory into

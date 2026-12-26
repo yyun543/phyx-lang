@@ -1,0 +1,42 @@
+// Value semantics, slice views, and owned dynamic arrays.
+struct Holder { data: [*]i32 }
+
+fn make(n: i32) [*]i32 {
+  var v: [*]i32 = []
+  for i in 0..n { vec.push(mut v, i + 1) }
+  return v
+}
+
+pure fn sum(xs: []i32) i32 {
+  var s = 0
+  for x in xs { s += x }
+  return s
+}
+
+test "values copy on assignment" {
+  var a = [1, 2, 3]
+  var b = a
+  b[0] = 9
+  assert(a[0] == 1)
+  assert(b[0] == 9)
+}
+
+test "slices are views" {
+  let a = [1, 2, 3, 4, 5]
+  assert(sum(a[1:4]) == 9)
+}
+
+test "owned dynamic arrays and explicit copies" {
+  var v = make(3)
+  var w = vec.copy(v)
+  vec.push(mut v, 4)
+  assert(len(v) == 4)
+  assert(len(w) == 3)
+  assert(vec.pop(mut v) == 4)
+}
+
+test "move transfers ownership" {
+  var v = make(2)
+  let h = Holder{data: move v}
+  assert(len(h.data) == 2)
+}

@@ -1,0 +1,13 @@
+pure fn square(x: i32) i32 { return x * x }
+
+test "par produces an index-independent array" {
+  let a = par i in 0..5 { square(i) }
+  assert(len(a) == 5)
+  assert(a[0] == 0)
+  assert(a[4] == 16)
+}
+
+test "par over an empty range" {
+  let a = par i in 2..2 { i }
+  assert(len(a) == 0)
+}

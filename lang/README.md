@@ -7,7 +7,9 @@ Phyx-native test suite, the specification, and the documentation.
 ```text
 lang/
   compiler/     the self-hosted compiler and phx command, plus the seed and std/
-  tests/        Phyx test projects, including reject/ negative compile tests
+  tests/        Phyx test projects (positive tests)
+  tests-reject/ negative compile test projects (one directory per case)
+  library/      optional root libraries: Int64.phx, Float64.phx
   spec/         normative specification and conformance map
   formal/       verification obligations and reserved proof directories
   docs/         user and contributor documentation, English and Chinese

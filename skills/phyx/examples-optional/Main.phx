@@ -1,0 +1,14 @@
+// Optional libraries example. Copy lang/library/Int64.phx and Float64.phx to
+// the project root before building.
+test "64-bit integers" {
+  let a: i64 = 5
+  let b: i64 = 7
+  let c = a * b
+  assert(i32(c) == 35)
+}
+
+test "f64" {
+  let x: f64 = 1.5
+  let y: f64 = 2.0
+  assert(i32(x + y) == 3)
+}

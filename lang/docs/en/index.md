@@ -16,6 +16,7 @@ Choose a path:
 - **Working on the compiler:** read [Observability](observability.md),
   [Compiler internals](compiler-internals.md), and
   [Verification and testing](verification.md).
+- **Using an AI coding agent:** install the [Agent skill](skills.md).
 
 The normative specification lives in the repository under `lang/spec/`. Phyx is
 pre-1.0; breaking changes are listed in the changelog.
