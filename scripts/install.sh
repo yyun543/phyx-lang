@@ -1,16 +1,15 @@
 #!/bin/sh
 # Install a Phyx release binary.
 #
-#   curl -fsSL https://raw.githubusercontent.com/yyun543/phyx-lang/main/scripts/install.sh | sh
-#   PHYX_VERSION=0.1.0 PHYX_INSTALL_DIR=/usr/local/bin sh scripts/install.sh
+#   curl -fsSL https://phyx-lang.com/install.sh | sh
+#   PHYX_INSTALL_DIR=/usr/local/bin sh scripts/install.sh
 #
 # Supported hosts: macOS and Linux, x86-64 and arm64. The archive and SHA256SUMS
-# are downloaded from GitHub Releases; the checksum is verified before install.
+# are downloaded from the official download directory; the checksum is verified
+# before install. PHYX_BASE_URL overrides the download location.
 set -eu
 
-VERSION=${PHYX_VERSION:-0.1.0}
-REPO=${PHYX_REPO:-yyun543/phyx-lang}
-BASE=${PHYX_BASE_URL:-https://github.com/$REPO/releases/download/v$VERSION}
+BASE=${PHYX_BASE_URL:-https://phyx-lang.com/downloads}
 INSTALL_DIR=${PHYX_INSTALL_DIR:-$HOME/.local/bin}
 
 os=$(uname -s)
@@ -39,9 +38,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 archive="phyx-$target.tar.gz"
-printf 'Downloading %s from v%s...\n' "$archive" "$VERSION"
-curl -fL "$BASE/$archive" -o "$tmp/$archive"
-curl -fL "$BASE/SHA256SUMS" -o "$tmp/SHA256SUMS"
+printf 'Downloading %s...\n' "$archive"
+curl -fsSL "$BASE/$archive" -o "$tmp/$archive"
+curl -fsSL "$BASE/SHA256SUMS" -o "$tmp/SHA256SUMS"
 
 expected=$(grep " $archive\$" "$tmp/SHA256SUMS" || true)
 [ -n "$expected" ] || {

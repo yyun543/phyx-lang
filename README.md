@@ -43,20 +43,16 @@ plus the platform-neutral RV32 seed.
 
 ## Install
 
-Prebuilt binaries are attached to [releases](https://github.com/yyun543/phyx-lang/releases).
-Download the archive for your operating system and architecture, verify its
-SHA-256, unpack it, and place `phx` on your `PATH`.
+Native binaries for macOS and Linux are available from the
+[downloads page](https://phyx-lang.com/downloads/). Install with:
 
 ```sh
-# example: macOS arm64
-curl -LO https://github.com/yyun543/phyx-lang/releases/download/v0.1.0/phyx-aarch64-macos.tar.gz
-shasum -a 256 phyx-aarch64-macos.tar.gz
-tar xzf phyx-aarch64-macos.tar.gz
-install -m 755 phx ~/.local/bin/phx
+curl -fsSL https://phyx-lang.com/install.sh | sh
 ```
 
-The VS Code extension is distributed separately as a `.vsix` file from the same
-releases page.
+The script selects the archive for your platform, verifies it against
+`SHA256SUMS`, and installs `phx` to `~/.local/bin`. The VS Code extension is
+available as `phyx-0.1.0.vsix` on the same downloads page.
 
 ## Your first program
 

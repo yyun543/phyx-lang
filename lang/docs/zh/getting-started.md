@@ -4,7 +4,7 @@
 
 Phyx 以原生自举二进制发布，支持 macOS 与 Linux（x86-64、arm64）。
 
-1. 从发布页下载对应平台的压缩包：
+1. 从[下载页](https://phyx-lang.com/downloads/)下载对应平台的压缩包：
    `phyx-aarch64-macos.tar.gz`、`phyx-x86_64-macos.tar.gz`、
    `phyx-aarch64-linux.tar.gz` 或 `phyx-x86_64-linux.tar.gz`。
 2. 使用 `SHA256SUMS` 校验压缩包的 SHA-256。
@@ -16,7 +16,13 @@ install -m 755 phx ~/.local/bin/phx
 phx --help
 ```
 
-为 `.phx` 文件提供语法高亮的 VS Code 扩展以 `.vsix` 文件形式在同一发布页单独分发。
+也可以使用安装脚本，一步完成下载、校验和安装：
+
+```sh
+curl -fsSL https://phyx-lang.com/install.sh | sh
+```
+
+为 `.phx` 文件提供语法高亮的 VS Code 扩展以 `.vsix` 文件形式在同一页面提供。
 
 ## 第一个 Phyx 程序
 

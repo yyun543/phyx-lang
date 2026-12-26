@@ -28,17 +28,13 @@ Phyx 目前处于 pre-1.0，次要版本之间语法与语义仍可能变化。
 
 ## 安装
 
-预编译二进制可在 [Releases](https://github.com/yyun543/phyx-lang/releases) 页面获取。下载对应系统与架构的压缩包，校验 SHA-256，解压后将 `phx` 放入 `PATH`。
+macOS 与 Linux 的原生二进制可在[下载页](https://phyx-lang.com/downloads/)获取。安装命令：
 
 ```sh
-# 以 macOS arm64 为例
-curl -LO https://github.com/yyun543/phyx-lang/releases/download/v0.1.0/phyx-aarch64-macos.tar.gz
-shasum -a 256 phyx-aarch64-macos.tar.gz
-tar xzf phyx-aarch64-macos.tar.gz
-install -m 755 phx ~/.local/bin/phx
+curl -fsSL https://phyx-lang.com/install.sh | sh
 ```
 
-VS Code 扩展以 `.vsix` 文件形式在同一发布页单独分发。
+脚本会选择对应平台的压缩包，按 `SHA256SUMS` 校验后把 `phx` 安装到 `~/.local/bin`。VS Code 扩展 `phyx-0.1.0.vsix` 也在同一页面提供。
 
 ## 第一个程序
 

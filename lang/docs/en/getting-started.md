@@ -5,7 +5,8 @@
 Phyx ships as native, self-hosted binaries for macOS and Linux, on x86-64 and
 arm64.
 
-1. Download the archive for your platform from the releases page:
+1. Download the archive for your platform from the
+   [downloads page](https://phyx-lang.com/downloads/):
    `phyx-aarch64-macos.tar.gz`, `phyx-x86_64-macos.tar.gz`,
    `phyx-aarch64-linux.tar.gz`, or `phyx-x86_64-linux.tar.gz`.
 2. Verify its SHA-256 checksum against `SHA256SUMS`.
@@ -17,8 +18,15 @@ install -m 755 phx ~/.local/bin/phx
 phx --help
 ```
 
+Alternatively, the installer performs the download, checksum verification, and
+installation in one step:
+
+```sh
+curl -fsSL https://phyx-lang.com/install.sh | sh
+```
+
 The VS Code extension, which provides syntax highlighting for `.phx` files, is
-distributed separately as a `.vsix` file on the same releases page.
+distributed separately as a `.vsix` file on the same downloads page.
 
 ## Hello, Phyx
 
