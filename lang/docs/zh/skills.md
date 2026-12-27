@@ -1,6 +1,6 @@
 # Agent 技能
 
-Phyx 在仓库的 `skills/phyx/` 中提供官方 Agent Skill。它把 Phyx 作者使用的语言规则、内存模型、工具链流程、编译器和验证检查清单交给任意 AI 编程代理。
+Phyx 在仓库的 `skills/phyx/` 中提供官方 Agent Skill。它把 Phyx 作者使用的语言规则、内存模型、工具链流程、编译器和验证检查清单交给任意 AI 编程代理。它在保证体系中的位置见[图 14](architecture.md)与[验证与测试](verification.md)。
 
 ## 技能覆盖范围
 
@@ -46,4 +46,10 @@ scripts/check-skills.sh out/phx-x86_64-macos
 - “审查这个 Phyx 程序的所有权、内存独占访问、纯函数与确定性问题。”
 - “实现一个编译器编译遍，并更新自举固定点。”
 
-技能提供的是经过测试的指导和示例，不能替代实际运行 `phx check`、`phx test` 和仓库中的验证门槛。
+技能提供的是经过测试的指导和示例，不能替代实际运行 `phx check`、`phx test` 和仓库中的验证检查。
+
+## 继续阅读
+
+- [验证与测试](verification.md)：技能所描述的检查项。
+- [架构图](architecture.md)：系统与保证体系。
+- `skills/phyx/SKILL.md`：技能入口。

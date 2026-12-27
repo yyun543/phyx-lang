@@ -1,5 +1,11 @@
 # FAQ and status
 
+This page collects the design questions that come up most often. For the
+system map, start at [Architecture diagrams](architecture.md); for current
+limitations see [Verification and testing](verification.md).
+
+## Language and design
+
 **What does the name mean?** PHYX is a recursive acronym: *PHYX Harmonizes You &
 X*. *You* is the human programmer; *X* stands for the unknown, a complex
 system, or an AI agent. The name states the design goal: human intuition and
@@ -22,6 +28,8 @@ annotations are required.
 the index. Data races cannot be written. In 0.1.0 it is evaluated serially; a
 parallel backend is future work.
 
+## Platforms and tooling
+
 **Does it target browsers?** The compiler and generated modules compile to Wasm,
 and the website playground runs the compiler in a Web Worker using the browser's
 Wasm engine. There is no wasm32-wasi CLI target; the built-in `interp` and
@@ -30,14 +38,25 @@ Wasm engine. There is no wasm32-wasi CLI target; the built-in `interp` and
 **Which platforms can I build for?** macOS and Linux on x86-64 and arm64, plus
 bare-metal RV32, AArch64, RV64, and x86-64 images. Windows is not a native
 target in 0.1.0. macOS release binaries are ad-hoc signed and may require a
-local approval step when downloaded.
+local approval step when downloaded. See
+[Targets and self-hosting](targets.md).
 
 **Is there a package manager?** No. Dependencies are directories in the project
 with vendored sources; `phx.json` can pin their hashes. The standard library is
-copied into a project when used.
+copied into a project when used. See
+[Modules and standard library](modules-and-stdlib.md).
 
 **What do I need to run Phyx?** A released `phx` binary, or QEMU and the
-committed RV32 seed to build one from source.
+committed RV32 seed to build one from source. The bootstrap and release flow is
+in [Targets and self-hosting](targets.md) and [Figure 13](architecture.md).
+
+## Contributing
 
 **How can I help?** Read `CONTRIBUTING.md`, run the tests, and send issues or
 pull requests. The code of conduct applies to all project spaces.
+
+## Read next
+
+- [Architecture diagrams](architecture.md) — the visual map.
+- [Verification and testing](verification.md) — tests, gates, and assurance.
+- [Agent skills](skills.md) — guidance for AI coding agents.

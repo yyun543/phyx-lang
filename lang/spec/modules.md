@@ -4,13 +4,13 @@
   the project root without `.phx`, with `/` between directories (for example
   `util/Math`).
 - An item is visible from other modules only if declared `pub`.
-- Imports use `use Alias = path/Module` or `use path/Module` for the module's
-  own name. The `use` line is the complete dependency edge list; tools read
-  only these lines to build the module graph.
+- Imports from another directory use `use Alias = path/Module` or
+  `use path/Module` for the module's own name. A module in the same directory
+  may be referenced by its short module name; the module graph includes `use`
+  edges and same-directory references.
 - Calls and references across modules use the alias or module name:
   `Alias.fn(...)`, `Alias.Type`.
-- There are no implicit imports and no special root directory; every module
-  refers to another explicitly.
+- There are no implicit cross-directory imports and no special root directory.
 - The same directory may have cyclic references between modules. There is no
   package-level visibility and no automatic layering enforcement.
 

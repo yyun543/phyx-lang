@@ -1,6 +1,24 @@
 # Toolchain
 
-`phx` is written in Phyx and built from the bootstrap seed.
+`phx` is written in Phyx and built from the bootstrap seed. It is both a
+command-line program and a library of tool modules; the CLI and the host-driver
+entry share the same `driver/Pipeline`.
+
+## At a glance
+
+| I want to… | Command |
+| --- | --- |
+| Check every error in a project | `phx check .` |
+| Format sources or verify formatting | `phx fmt .` / `phx fmt --check .` |
+| Run a function | `phx run . --entry Main.main` |
+| Run the project tests | `phx test .` |
+| Build a portable Wasm module | `phx build . -o out.wasm` |
+| Build a native or bare-metal image | `phx build . --target T -o out` |
+| Inspect instruction counts | `phx prof . --entry Main.main` |
+| Inspect module dependencies | `phx deps .` |
+
+The rest of this page explains the commands, the host boundary, and the
+diagnostics that support them.
 
 ## Commands
 
@@ -25,8 +43,23 @@ invalid usage.
 toolchain's Wasm interpreter), and `rv32` (translation to RV32 followed by
 emulation). The native `phx` does not embed a WebAssembly engine, so
 `--backend engine` is unavailable. `phx test` and `phx run` default to `interp`;
-`phx run` prints the integer return value and reports a trap on stderr as
+`phx run` prints the integer return value and reports a `trap` on stderr as
 `trap: kind | location`.
+
+## Driver and host boundary
+
+![UML component diagram and sequence diagram for the toolchain driver and host boundary](../assets/diagrams/11-toolchain-driver-and-host-boundary.en.svg)
+
+*Figure 11. CLI commands flow through `cli/`, `driver/Pipeline`, `tool/`, and
+`sys/Sys`; the host-driver path uses `Host.recv`/`Host.send`. Both feed the same
+pipeline, so they emit identical bytes.*
+
+The CLI uses `sys/Sys` for files, environment, and other host services. The
+programmatic driver (`Main.phx`) uses `Host.*` and is the entry point used by
+the Wasm playground. Tool modules such as `Source`, `Manifest`, `Graph`, and
+`Fmt` operate on in-memory values; they do not call the host directly. The CLI
+and the host driver both enter the same `driver/Pipeline`: use `phx build` from
+the shell or receive files through `Host.recv` in the playground.
 
 ## Diagnostics
 
@@ -65,13 +98,21 @@ comments.
 - The stack region is fixed at compile time and checked at function entry.
   Frames larger than the entire stack region are rejected by the compiler.
 - The heap serves `[*]T` only. It grows through `memory.grow` up to `maxPages`.
-- Heap exhaustion raises an `unreachable` trap. A bare-metal program exits with
+- Heap exhaustion raises an `unreachable` `trap`. A bare-metal program exits with
   status 129 and no further message.
+
+The byte-level layout is in [Memory model](memory-model.md).
 
 ## Observability
 
-`phx prof` reports RV32 instruction counts per function and per line. Traps and
+`phx prof` reports RV32 instruction counts per function and per line. `trap`s and
 test failures include a location such as
 `Main.f line 3 (called from Main.main line 9)`. Debug information is stored in
 side tables and does not change the bytes of generated Wasm modules or native
-images. See [Observability](observability.md).
+images. See [Observability](observability.md) and [Figure 10](observability.md).
+
+## Read next
+
+- [Targets and self-hosting](targets.md) — target images and the bootstrap seed.
+- [Compiler internals](compiler-internals.md) — what the pipeline runs.
+- [Verification and testing](verification.md) — the gates around the toolchain.

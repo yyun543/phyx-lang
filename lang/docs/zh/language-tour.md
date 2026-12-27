@@ -1,6 +1,14 @@
 # 语言导览
 
-本页介绍大多数 Phyx 程序会用到的内容。规范性规则见 `lang/spec/`。
+本页介绍大多数 Phyx 程序会用到的内容。它是导览，而不是完整语法：规范性规则见 `lang/spec/`，所有权模型见[内存模型](memory-model.md)，系统视图见[架构图](architecture.md)。
+
+## 心智模型
+
+- 值会复制；`mut` 参数只借用调用者的变量一次调用。
+- `[]T` 与 `str` 是调用内的视图，不能保存或返回。
+- `[*]T` 只有一个 owner；用 `move` 转移，用 `vec.copy` 复制。
+- `pure fn` 检查效果；`par` 是确定性、按下标驱动的。
+- 错误通过 `Result` 与 `try` 处理；测试就是普通的 `test` 块。
 
 ## 标量类型
 
@@ -102,7 +110,7 @@ let x = vec.pop(mut v)
 let w = vec.copy(v)
 ```
 
-`[*]T` 只有一个所有者，释放由编译器自动插入。复制必须显式调用 `vec.copy`；所有权转移使用 `move x`。详见[内存模型](memory-model.md)。
+`[*]T` 只有一个 owner，释放由编译器自动插入。复制必须显式调用 `vec.copy`；所有权转移使用 `move x`。状态机与 decision table 见[内存模型](memory-model.md)与[图 05](architecture.md)。
 
 ## 并行制表与 `par`
 
@@ -132,4 +140,11 @@ fn quarter(n: i32) Num.R {
 
 ## 测试
 
-`test "name" { ... }` 块用于定义测试。`assert` 失败会触发 `unreachable` 陷阱。只有在工具链被要求运行测试时，测试块才会被编译。
+`test "name" { ... }` 块用于定义测试。`assert` 失败会触发 `unreachable` `trap`。只有在工具链被要求运行测试时，测试块才会被编译。
+
+## 继续阅读
+
+- [内存模型](memory-model.md)：所有权、独占访问、纯函数与布局
+- [模块与标准库](modules-and-stdlib.md)：项目与可复用模块
+- [工具链](toolchain.md)：命令与后端
+- [架构图](architecture.md)：14 张图

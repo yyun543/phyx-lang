@@ -1,6 +1,15 @@
 # 示例
 
-这些程序位于 `lang/examples/`，由测试脚本运行。
+这些程序位于 `lang/examples/`，由测试脚本运行。它们演示[内存模型](memory-model.md)与[编译器内部](compiler-internals.md)中的规则；系统视觉索引见[架构图](architecture.md)。
+
+## 每个示例展示什么
+
+| 示例 | 涉及的概念 |
+| --- | --- |
+| 你好 | `pure fn`、测试与可运行程序 |
+| 值、切片与拥有型数组 | 值复制、slice view、`[*]T` 与编译器插入的释放 |
+| 匹配枚举 | 枚举载荷与穷尽 `match` |
+| 更多程序 | 一致性测试与编译器源码 |
 
 ## 你好
 
@@ -73,3 +82,9 @@ pub fn main() i32 {
 ## 更多程序
 
 `lang/tests/` 下的一致性测试本身就是完整的小程序。`lang/compiler/` 中的编译器、标准库模块和各个后端也都用 Phyx 写成，适合作为阅读材料。
+
+## 继续阅读
+
+- [语言导览](language-tour.md)：这些程序背后的语言规则。
+- [内存模型](memory-model.md)：所有权与布局。
+- [验证与测试](verification.md)：这些示例如何被检查。

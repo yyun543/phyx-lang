@@ -2,7 +2,7 @@
 // specification files are present. Documentation is website tooling; this
 // script is not needed to use Phyx.
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -10,10 +10,11 @@ const root = join(here, '..');
 const en = join(root, 'lang', 'docs', 'en');
 const zh = join(root, 'lang', 'docs', 'zh');
 
+let failed = 0;
+
 const enFiles = readdirSync(en).filter((f) => f.endsWith('.md')).sort();
 const zhFiles = readdirSync(zh).filter((f) => f.endsWith('.md')).sort();
 
-let failed = 0;
 const missingZh = enFiles.filter((f) => !zhFiles.includes(f));
 const missingEn = zhFiles.filter((f) => !enFiles.includes(f));
 for (const f of missingZh) {
@@ -23,6 +24,29 @@ for (const f of missingZh) {
 for (const f of missingEn) {
   console.error(`missing English document: lang/docs/en/${f}`);
   failed += 1;
+}
+
+
+// Every local image link must resolve from the Markdown file. This catches
+// diagrams that were added to the prose but not copied into docs/assets.
+function checkImages() {
+  const image = /!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  for (const dir of [en, zh]) {
+    for (const name of readdirSync(dir).filter((f) => f.endsWith('.md'))) {
+      const file = join(dir, name);
+      const text = readFileSync(file, 'utf8');
+      let match;
+      while ((match = image.exec(text)) !== null) {
+        const target = match[1];
+        if (/^(https?:|\/|#)/.test(target)) continue;
+        const local = resolve(dirname(file), target);
+        if (!existsSync(local)) {
+          console.error(`missing image: ${file} -> ${target}`);
+          failed += 1;
+        }
+      }
+    }
+  }
 }
 
 const spec = [
@@ -72,6 +96,8 @@ if (!existsSync(rejectDir)) {
     }
   }
 }
+
+checkImages();
 
 const rootFiles = [
   'README.md',

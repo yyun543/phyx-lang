@@ -1,6 +1,18 @@
 # Examples
 
-These programs live in `lang/examples/` and are run by the test script.
+These programs live in `lang/examples/` and are run by the test script. They
+illustrate the rules that [Memory model](memory-model.md) and
+[Compiler internals](compiler-internals.md) describe; for the visual map, see
+[Architecture diagrams](architecture.md).
+
+## What each example shows
+
+| Example | Concepts |
+| --- | --- |
+| Hello | `pure fn`, tests, a runnable program |
+| Values, slices, and owned arrays | value copies, slice views, `[*]T`, compiler-inserted release |
+| Matching an enum | enum payloads and exhaustive `match` |
+| More programs | conformance tests and the compiler source |
 
 ## Hello
 
@@ -76,3 +88,9 @@ pub fn main() i32 {
 The conformance tests under `lang/tests/` are complete small programs as well.
 The compiler, the standard library modules, and every backend in
 `lang/compiler/` are also written in Phyx and make useful reading.
+
+## Read next
+
+- [Language tour](language-tour.md) — the rules behind these programs.
+- [Memory model](memory-model.md) — ownership and layout.
+- [Verification and testing](verification.md) — how examples are checked.

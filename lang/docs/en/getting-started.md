@@ -1,9 +1,11 @@
 # Getting started
 
-## Install
+Phyx ships as native, self-hosted binaries for macOS and Linux on x86-64 and
+arm64. This page takes you from installation to a checked, tested program. For
+the system view behind these commands, see [Architecture diagrams](architecture.md)
+and [Figure 01](architecture.md).
 
-Phyx ships as native, self-hosted binaries for macOS and Linux, on x86-64 and
-arm64.
+## Install
 
 1. Download the archive for your platform from the
    [downloads page](https://phyx-lang.com/downloads/):
@@ -60,7 +62,7 @@ phx test .
 The program returns `1160`: `checksum` sums the Unicode scalar values of
 `"hello, world"` and is marked `pure fn`, so the compiler verifies that the
 result depends only on its input. Phyx has no implicit I/O; interacting with
-the outside world is an explicit host-boundary call. `phx test` runs the
+the outside world uses an explicit host-boundary call. `phx test` runs the
 included test block and reports `1 passed, 0 failed`.
 
 ## A first working program
@@ -91,7 +93,7 @@ test "sum of a slice" {
 }
 ```
 
-A failed `assert` raises a trap. `assert(cond, "message")` attaches a message
+A failed `assert` raises a `trap`. `assert(cond, "message")` attaches a message
 to the failure report.
 
 ## Compiling for a target
@@ -102,8 +104,8 @@ phx build . --target x86_64-macos --entry Main.main -o app
 phx build . --target rv32 --entry Main.main --ram 16 -o app.bin
 ```
 
-See [Targets and self-hosting](targets.md) for the full target list and how to
-run bare-metal images.
+See [Targets and self-hosting](targets.md) for the full target list, image
+containers, and how to run bare-metal images.
 
 ## Project manifest
 
@@ -124,5 +126,6 @@ With `entry` configured, `phx run .` no longer needs `--entry`.
 
 - [Language tour](language-tour.md) — types, control flow, and pattern matching
 - [Memory model](memory-model.md) — value semantics, `move`, and `[*]T`
-- [Modules and standard library](modules-and-stdlib.md)
+- [Modules and standard library](modules-and-stdlib.md) — projects and reusable code
 - [Toolchain](toolchain.md) — commands, backends, and diagnostics
+- [Architecture diagrams](architecture.md) — all 14 diagrams

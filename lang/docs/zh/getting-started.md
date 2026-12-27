@@ -1,8 +1,8 @@
 # 快速上手
 
-## 安装
+Phyx 以原生自举二进制发布，支持 macOS 与 Linux（x86-64、arm64）。本页从安装走到一个经过检查与测试的程序。这些命令背后的系统视图见[架构图](architecture.md)与[图 01](architecture.md)。
 
-Phyx 以原生自举二进制发布，支持 macOS 与 Linux（x86-64、arm64）。
+## 安装
 
 1. 从[下载页](https://phyx-lang.com/downloads/)下载对应平台的压缩包：
    `phyx-aarch64-macos.tar.gz`、`phyx-x86_64-macos.tar.gz`、
@@ -53,7 +53,7 @@ phx run . --entry Main.main
 phx test .
 ```
 
-程序返回 `1160`：`checksum` 对 `"hello, world"` 的 Unicode 标量值求和，并标记为 `pure fn`，由编译器验证结果只依赖输入。Phyx 没有隐式 I/O，与外部世界交互必须通过显式的宿主边界调用。`phx test` 运行示例中的测试块，报告 `1 passed, 0 failed`。
+程序返回 `1160`：`checksum` 对 `"hello, world"` 的 Unicode 标量值求和，并标记为 `pure fn`，由编译器验证结果只依赖输入。Phyx 没有隐式 I/O，与外部世界交互使用显式的宿主边界调用。`phx test` 运行示例中的测试块，报告 `1 passed, 0 failed`。
 
 ## 一个完整的入门程序
 
@@ -81,7 +81,7 @@ test "sum of a slice" {
 }
 ```
 
-`assert` 断言失败会触发陷阱；`assert(cond, "message")` 会为失败报告附加说明。
+`assert` 断言失败会触发 `trap`；`assert(cond, "message")` 会为失败报告附加说明。
 
 ## 编译到目标平台
 
@@ -91,7 +91,7 @@ phx build . --target x86_64-macos --entry Main.main -o app
 phx build . --target rv32 --entry Main.main --ram 16 -o app.bin
 ```
 
-完整的目标列表以及裸机镜像的运行方式见[目标平台与自举](targets.md)。
+完整的目标列表、镜像容器以及裸机镜像的运行方式见[目标平台与自举](targets.md)。
 
 ## 项目清单
 
@@ -111,5 +111,6 @@ phx build . --target rv32 --entry Main.main --ram 16 -o app.bin
 
 - [语言导览](language-tour.md)：类型、控制流与模式匹配
 - [内存模型](memory-model.md)：值语义、`move` 与 `[*]T`
-- [模块与标准库](modules-and-stdlib.md)
+- [模块与标准库](modules-and-stdlib.md)：项目组织与可复用代码
 - [工具链](toolchain.md)：命令、后端与诊断
+- [架构图](architecture.md)：全部 14 张图

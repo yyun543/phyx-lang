@@ -31,6 +31,7 @@ must use the seed (no `PHX_BOOTSTRAP`).
 
 ```sh
 scripts/sync-std.sh        # copy compiler/std -> tests/std after std changes
+scripts/sync-diagram-assets.sh  # copy exported diagram SVGs -> lang/docs/assets
 scripts/build-seed.sh      # PHX=out/phx-<target> scripts/build-seed.sh
 scripts/build-wasm.sh      # seed -> out/phyxc.wasm (compiler Wasm for browsers)
 scripts/release.sh 0.1.0   # four native archives, seed, checksums

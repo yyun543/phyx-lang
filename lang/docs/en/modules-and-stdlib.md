@@ -1,5 +1,10 @@
 # Modules and standard library
 
+A Phyx program is a directory of modules, not a package graph managed by an
+external tool. This page covers how files become modules, how parameterized
+modules work, which modules are shipped in `std/`, and how the compiler's own
+workspace is organized.
+
 ## One file, one module
 
 Each `.phx` file defines a module. Its name is the file's path relative to the
@@ -13,7 +18,8 @@ project/
 ```
 
 Here `util/Math.phx` defines the module `util/Math`. Modules in the same
-directory may reference one another cyclically. Imports are always explicit:
+directory may reference one another cyclically by their short module name.
+Imports from other directories are explicit:
 
 ```phyx
 use Math = util/Math
@@ -23,9 +29,9 @@ pub fn main() i32 {
 }
 ```
 
-Only `pub` items are visible from other modules. The `use` lines form the complete
-dependency graph; `phx deps` reads only those lines. There are no implicit
-imports and no package-level visibility.
+Only `pub` items are visible from other modules. The module dependency graph is
+formed by `use` edges plus same-directory references; `phx deps` reports that
+graph. There is no package-level visibility.
 
 ## Parameterized modules
 
@@ -47,14 +53,14 @@ use Ints = Stack(i32, 16)
 use Floats = Stack(f32, 8)
 ```
 
-Phyx has no function-level generics and does not infer type parameters. The
-standard library's `Text`, `Result`, `IntMap`, and `StrMap` use this mechanism.
+Phyx has no function-level generics and does not infer type parameters.
+`Result`, `IntMap`, and `StrMap` in the standard library use this mechanism.
 
 ## Standard library
 
 The toolchain ships the following modules in `lang/compiler/std/`:
 
-| Module | Description |
+| Module | Responsibility |
 | --- | --- |
 | `Text` | owned UTF-8 text (`[*]u8`): concatenation, comparison, validation, integer parsing and formatting, splitting, and searching |
 | `Result` | parameterized `Result(T, E)` and `try` |
@@ -63,15 +69,23 @@ The toolchain ships the following modules in `lang/compiler/std/`:
 | `Bytes` | little- and big-endian integers, LEB128, and hexadecimal |
 | `Blake2s`, `Sha256` | cryptographic hash functions |
 
-`Float64.phx` and `Int64.phx` are additional library modules for `f64` and
-64-bit integer operations; they are located in `lang/library/` and must be copied
-to the project root.
+`Bytes` and `Json` build on `Text`; the remaining `std/` modules are
+self-contained. The dependency view and API summaries are in Figure 12.
+
+![UML component dependency diagram of the standard library and optional root modules](../assets/diagrams/12-standard-library-and-optional-libraries.en.svg)
+
+*Figure 12. The `std/` modules and their actual dependencies, plus the optional
+`Int64.phx` and `Float64.phx` root modules.*
+
+`Float64.phx` and `Int64.phx` add `f64` and 64-bit integer operations. They are
+root modules: copy them to the project root and keep their file names. The
+compiler expands `i64`, `u64`, and `f64` operators into calls to these modules.
 
 Version 0.1.0 has no package manager and no automatic standard-library search
-path. To use the standard library in a project, copy the `std/` directory into
-the project root and import modules as `use Text = std/Text`. The compiler and
-its test suite follow the same convention. A project manifest can pin the hash
-of each dependency directory:
+path. To use the standard library in a project, copy the modules you need (in
+the `std/` directory) into the project root and import them as
+`use Text = std/Text`. The compiler and its test suite follow the same
+convention. A project manifest can pin the hash of each dependency directory:
 
 ```json
 {
@@ -100,3 +114,10 @@ runs tests with its built-in interpreter by default; pass `--backend phyx` or
 The compiler is a Phyx project in its own right. Its root contains `phx.json`
 and `phx.files`; the latter lists the files needed under QEMU semihosting, where
 directory listing is unavailable. Regenerate it with `phx files <dir>`.
+
+## Read next
+
+- [Toolchain](toolchain.md) — commands, the host boundary, and project
+  manifests.
+- [Architecture diagrams](architecture.md) — compiler and runtime structure.
+- `lang/spec/modules.md` — normative module rules.

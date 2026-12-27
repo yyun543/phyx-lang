@@ -1,6 +1,6 @@
 # Phyx
 
-**官方网站：<https://phyx-lang.com/>** · [文档](https://phyx-lang.com/docs/) · [在线演练场](https://phyx-lang.com/playground) · [下载](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
+**官方网站：<https://phyx-lang.com/>** · [文档](https://phyx-lang.com/docs/) · [架构图](https://phyx-lang.com/docs/architecture) · [在线演练场](https://phyx-lang.com/playground) · [下载](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
 
 Phyx 是一门紧凑、内存安全的系统编程语言，兼顾人类与 AI 的使用需求。
 
@@ -22,6 +22,7 @@ Phyx 目前处于 pre-1.0，次要版本之间语法与语义仍可能变化。
 | `editors/vscode/` | Phyx 的 VS Code 扩展。 |
 | `skills/` | 官方 Agent Skill（`skills/phyx/`）：语言、工具链、编译器与测试指南，以及经过测试的示例。 |
 | `scripts/` | 引导、测试与发布工具（维护者脚本，不属于语言代码）。 |
+| `docs/diagrams/` | 架构图：可编辑的 draw.io 源文件、SVG/PNG 导出与生成脚本。 |
 
 官方网站与在线演练场在 <https://phyx-lang.com/> 单独维护，不属于本仓库的发布产物。
 
@@ -60,7 +61,7 @@ phx check .
 phx run . --entry Main.main   # 输出 1160
 ```
 
-语言指南、参考文档、标准库与工具链说明见[文档](https://phyx-lang.com/)。
+语言指南、参考文档、标准库与工具链说明见[文档](https://phyx-lang.com/)。视觉索引从[架构图](https://phyx-lang.com/docs/architecture)开始。
 
 ## 从源码构建
 

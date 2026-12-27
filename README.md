@@ -1,6 +1,6 @@
 # Phyx
 
-**Official website: <https://phyx-lang.com/>** · [Documentation](https://phyx-lang.com/docs/) · [Playground](https://phyx-lang.com/playground) · [Downloads](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
+**Official website: <https://phyx-lang.com/>** · [Documentation](https://phyx-lang.com/docs/) · [Architecture diagrams](https://phyx-lang.com/docs/architecture) · [Playground](https://phyx-lang.com/playground) · [Downloads](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
 
 Phyx is a compact, memory-safe systems programming language built for both
 people and AI.
@@ -34,6 +34,7 @@ Phyx is pre-1.0. Syntax and semantics may change between minor releases.
 | `editors/vscode/` | The Phyx VS Code extension. |
 | `skills/` | Official Agent Skill (`skills/phyx/`) with language, toolchain, compiler, and testing guidance plus tested examples. |
 | `scripts/` | Bootstrap, test, and release tooling (operator scripts, not language code). |
+| `docs/diagrams/` | Architecture diagrams: editable draw.io sources, SVG/PNG exports, and generator scripts. |
 
 The official website and playground are maintained separately at
 <https://phyx-lang.com/>. They are not part of this repository's release
@@ -79,7 +80,8 @@ phx run . --entry Main.main   # prints 1160
 ```
 
 See the [documentation](https://phyx-lang.com/) for the language guide,
-reference, standard library, and toolchain.
+reference, standard library, and toolchain. The visual map starts at
+[Architecture diagrams](https://phyx-lang.com/docs/architecture).
 
 ## Build from source
 

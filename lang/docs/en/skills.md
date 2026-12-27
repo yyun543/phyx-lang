@@ -2,7 +2,8 @@
 
 Phyx ships an official Agent Skill in `skills/phyx/`. It gives coding agents the
 same working model, rules, and checklists a Phyx author uses for language and
-application work.
+application work. Its place in the assurance system is shown in
+[Figure 14](architecture.md) and explained in [Verification and testing](verification.md).
 
 ## What the skill covers
 
@@ -70,3 +71,9 @@ See the source and examples at
 
 The skill is guidance and tested examples, not a substitute for running
 `phx check`, `phx test`, and the verification gates in the repository.
+
+## Read next
+
+- [Verification and testing](verification.md) — the gates the skill describes.
+- [Architecture diagrams](architecture.md) — the system and assurance map.
+- `skills/phyx/SKILL.md` — the skill entry point.

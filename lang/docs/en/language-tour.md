@@ -1,7 +1,17 @@
 # Language tour
 
-This page covers the parts of Phyx that most programs need. The normative rules
-are in `lang/spec/`.
+This page covers the parts of Phyx that most programs need. It is a tour, not
+the full grammar: the normative rules are in `lang/spec/`, and the ownership
+model is explained in [Memory model](memory-model.md). The system view is in
+[Architecture diagrams](architecture.md).
+
+## The mental model
+
+- Values copy; `mut` parameters borrow the caller's variable for one call.
+- `[]T` and `str` are call-scoped views; they cannot be stored or returned.
+- `[*]T` has one owner; use `move` to transfer it and `vec.copy` to deep-copy.
+- `pure fn` checks effects; `par` is deterministic and index-driven.
+- Errors use `Result` and `try`; tests are ordinary `test` blocks.
 
 ## Scalar types
 
@@ -123,8 +133,9 @@ let w = vec.copy(v)
 ```
 
 A `[*]T` has a single owner and is released by the compiler. Copying requires an
-explicit `vec.copy`; ownership is transferred with `move x`. See
-[Memory model](memory-model.md).
+explicit `vec.copy`; ownership is transferred with `move x`. The state machine
+and decision tables are in [Memory model](memory-model.md) and
+[Figure 05](architecture.md).
 
 ## Tabulation with `par`
 
@@ -159,5 +170,12 @@ fn quarter(n: i32) Num.R {
 ## Tests
 
 A `test "name" { ... }` block defines a test. A failed `assert` raises an
-`unreachable` trap. Test blocks are compiled only when the toolchain is asked
+`unreachable` `trap`. Test blocks are compiled only when the toolchain is asked
 to run tests.
+
+## Where to go next
+
+- [Memory model](memory-model.md) — ownership, exclusive access, purity, and layout
+- [Modules and standard library](modules-and-stdlib.md) — projects and reusable modules
+- [Toolchain](toolchain.md) — commands and backends
+- [Architecture diagrams](architecture.md) — the 14 diagrams

@@ -1,5 +1,7 @@
 # 模块与标准库
 
+Phyx 程序是由模块组成的目录，而不是由外部工具管理的包图。本页说明文件如何成为模块、参数化模块如何工作、`std/` 随附哪些模块，以及编译器自身的工作区如何组织。
+
 ## 文件与模块一一对应
 
 每个 `.phx` 文件定义一个模块。模块名是文件相对项目根目录的路径，去掉 `.phx` 扩展名：
@@ -11,7 +13,7 @@ project/
     Math.phx
 ```
 
-这里 `util/Math.phx` 定义的模块名为 `util/Math`。同一目录下的模块可以循环引用。所有导入都必须显式声明：
+这里 `util/Math.phx` 定义的模块名为 `util/Math`。同一目录下的模块可以通过短模块名互相引用，也可以循环引用。跨目录导入必须显式声明：
 
 ```phyx
 use Math = util/Math
@@ -21,7 +23,7 @@ pub fn main() i32 {
 }
 ```
 
-只有 `pub` 条目对其他模块可见。`use` 行构成完整的依赖图，`phx deps` 只读取这些行。Phyx 没有隐式导入，也没有包级可见性。
+只有 `pub` 条目对其他模块可见。模块依赖图由 `use` 边与同目录引用共同组成，`phx deps` 会报告该图。Phyx 没有包级可见性。
 
 ## 参数化模块
 
@@ -41,7 +43,7 @@ use Ints = Stack(i32, 16)
 use Floats = Stack(f32, 8)
 ```
 
-Phyx 没有函数级泛型，也不进行类型参数推断。标准库的 `Text`、`Result`、`IntMap` 和 `StrMap` 都基于这一机制实现。
+Phyx 没有函数级泛型，也不进行类型参数推断。标准库中的 `Result`、`IntMap` 和 `StrMap` 使用这一机制。
 
 ## 标准库
 
@@ -56,9 +58,15 @@ Phyx 没有函数级泛型，也不进行类型参数推断。标准库的 `Text
 | `Bytes` | 小端与大端整数、LEB128、十六进制 |
 | `Blake2s`、`Sha256` | 密码学哈希函数 |
 
-`Float64.phx` 与 `Int64.phx` 是 `f64` 与 64 位整数运算的附加库模块，位于 `lang/library/`，使用时需复制到项目根目录。
+`Bytes` 与 `Json` 依赖 `Text`；其余 `std/` 模块是自包含的。依赖关系与 API 摘要见下图。
 
-0.1.0 版本没有包管理器，也没有自动的标准库搜索路径。要在项目中使用标准库，请将 `std/` 目录复制到项目根目录，再按 `use Text = std/Text` 导入。编译器及其测试套件也采用同样做法。项目清单可以为每个依赖目录锁定哈希：
+![标准库与可选 root module 的 UML component dependency 图](../assets/diagrams/12-standard-library-and-optional-libraries.zh.svg)
+
+*图 12. `std/` 模块及其实际依赖，以及可选的 `Int64.phx` 与 `Float64.phx` root module。*
+
+`Float64.phx` 与 `Int64.phx` 提供 `f64` 与 64 位整数运算，属于 root module：复制到项目根目录并保持文件名不变。编译器会把 `i64`、`u64`、`f64` 运算符展开为对这些模块的调用。
+
+0.1.0 版本没有包管理器，也没有自动的标准库搜索路径。要在项目中使用标准库，请把需要的模块（位于 `std/` 目录）复制到项目根目录，再按 `use Text = std/Text` 导入。编译器及其测试套件也采用同样做法。项目清单可以为每个依赖目录锁定哈希：
 
 ```json
 {
@@ -81,3 +89,9 @@ test "twice" {
 ## 自举工作区
 
 编译器本身就是一个 Phyx 项目。其根目录包含 `phx.json` 与 `phx.files`；后者列出 QEMU semihosting 环境下所需的文件（该环境无法列目录）。使用 `phx files <dir>` 可重新生成。
+
+## 继续阅读
+
+- [工具链](toolchain.md)：命令、宿主边界与项目清单。
+- [架构图](architecture.md)：编译器与运行时结构。
+- `lang/spec/modules.md`：模块的规范规则。

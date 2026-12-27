@@ -1,8 +1,10 @@
 # Targets and self-hosting
 
-## Supported targets
+This page answers two questions: which images can `phx build` produce, and how
+the self-hosted compiler is bootstrapped from the RV32 seed. For the source-level
+view of the compiler, see [Compiler internals](compiler-internals.md).
 
-`phx build --target T` produces a runnable image for:
+## Choose a target
 
 | Target | Image | Runtime |
 | --- | --- | --- |
@@ -16,10 +18,29 @@
 | `x86_64-linux` | static ELF64 | Linux x86-64 |
 | `x86_64-macos` | ad-hoc signed Mach-O | macOS x86-64, including Rosetta |
 
+![Target matrix and container layouts for AArch64, RV64, and x86-64](../assets/diagrams/09-aarch64-rv64-x86-64-backends-and-image-containers.en.svg)
+
+*Figure 09. Target-specific register frames, emitters, and runtime support;
+ELF64, Mach-O, Multiboot, and CodeSign container layouts. The diagrams are
+schematic, not to scale.*
+
 `--ram` sets guest linear memory in MiB (default 4). Building `phx` itself
 requires `--ram 160`; values below 128 are rejected with an explanatory message.
 macOS images are ad-hoc signed. Public distribution requires Apple signing and
 notarization, which 0.1.0 does not perform.
+
+## How native targets share a backend
+
+![UML component diagram and CPU block diagram for the native backend skeleton and RV32 machine](../assets/diagrams/08-native-backend-skeleton-and-rv32-machine.en.svg)
+
+*Figure 08. `backend/` translates a validated `Wasm.Module` to RV32; `rv32/`
+holds the encoder, CPU emulator, and bus. The `codegen` package supplies the
+shared skeleton used by the native targets.*
+
+The RV32 backend is the reference image for the shared design: `Translate`
+combines `Func`, `Frame`, `Num`, `Lower`, `Runtime`, `Sysimp`, `F32Src`, and the
+`rv32/` target package supplies `Emit`, `Isa`, and `Abi`. AArch64, RV64, and
+x86-64 reuse the skeleton and replace the target-specific pieces.
 
 ## Running an image
 
@@ -41,6 +62,11 @@ Semihosting arguments cannot contain spaces, and the guest cannot list
 directories; projects therefore need a `phx.files` manifest.
 
 ## Bootstrapping from the seed
+
+![UML activity diagram and artifact flow for the bootstrap seed and release pipeline](../assets/diagrams/13-bootstrap-seed-and-release-pipeline.en.svg)
+
+*Figure 13. The seed-to-fixed-point bootstrap loop and the release artifact flow
+for a tagged build.*
 
 `lang/compiler/seed/phx.bin` is a semihosting RV32 image of the complete
 toolchain, built with:
@@ -99,3 +125,9 @@ self-hosted toolchain and can be rebuilt from this source tree with
 `scripts/build-seed.sh`. Every other component — compiler, command line,
 libraries, backends, emulator, formatter, profiler, and tests — is implemented in
 Phyx.
+
+## Read next
+
+- [Toolchain](toolchain.md) — the driver and host boundary.
+- [Compiler internals](compiler-internals.md) — the pipeline and Wasm model.
+- [Verification and testing](verification.md) — the gates around the fixed point.

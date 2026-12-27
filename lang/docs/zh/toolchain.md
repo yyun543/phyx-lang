@@ -1,6 +1,21 @@
 # 工具链
 
-`phx` 由 Phyx 写成，并从引导种子构建。
+`phx` 由 Phyx 写成，并从引导 seed 构建。它既是一个命令行程序，也是若干 tool module 的组合；CLI 与 host-driver 入口共享同一个 `driver/Pipeline`。
+
+## 快速查找
+
+| 我想…… | 命令 |
+| --- | --- |
+| 检查项目中的全部错误 | `phx check .` |
+| 格式化源码或检查格式 | `phx fmt .` / `phx fmt --check .` |
+| 运行一个函数 | `phx run . --entry Main.main` |
+| 运行项目测试 | `phx test .` |
+| 构建可移植的 Wasm 模块 | `phx build . -o out.wasm` |
+| 构建原生或裸机镜像 | `phx build . --target T -o out` |
+| 查看指令计数 | `phx prof . --entry Main.main` |
+| 查看模块依赖 | `phx deps .` |
+
+余下内容解释这些命令、宿主边界以及配套的诊断信息。
 
 ## 命令
 
@@ -20,7 +35,15 @@ phx vm    [--ram MiB] image [args...]
 
 退出码：`0` 表示成功，`1` 表示代码存在错误，`2` 表示用法错误。
 
-`--backend` 接受 `phyx`（参考解释器）、`interp`（工具链内置的 Wasm 解释器）与 `rv32`（翻译为 RV32 后仿真执行）。原生 `phx` 不内嵌 WebAssembly 引擎，因此不支持 `--backend engine`。`phx test` 与 `phx run` 默认使用 `interp`；`phx run` 打印整数返回值，遇到陷阱时在 stderr 输出 `trap: kind | location`。
+`--backend` 接受 `phyx`（参考解释器）、`interp`（工具链内置的 Wasm 解释器）与 `rv32`（翻译为 RV32 后仿真执行）。原生 `phx` 不内嵌 WebAssembly 引擎，因此不支持 `--backend engine`。`phx test` 与 `phx run` 默认使用 `interp`；`phx run` 打印整数返回值，遇到 `trap` 时在 stderr 输出 `trap: kind | location`。
+
+## 驱动与宿主边界
+
+![Phyx 工具链驱动与宿主边界的 UML component 图与 sequence 图](../assets/diagrams/11-toolchain-driver-and-host-boundary.zh.svg)
+
+*图 11. CLI 命令经 `cli/`、`driver/Pipeline`、`tool/` 与 `sys/Sys` 流转；host-driver 路径使用 `Host.recv`/`Host.send`。两者进入同一个 pipeline，因此产出的字节一致。*
+
+CLI 通过 `sys/Sys` 访问文件、环境和其他宿主服务。programmatic driver（`Main.phx`）使用 `Host.*`，是 Wasm 演练场使用的入口。`Source`、`Manifest`、`Graph`、`Fmt` 等 tool module 只处理内存中的值，不直接调用宿主。CLI 与 host driver 都进入同一个 `driver/Pipeline`：在 shell 里使用 `phx build`，在演练场里通过 `Host.recv` 接收文件。
 
 ## 诊断
 
@@ -54,9 +77,17 @@ phx vm    [--ram MiB] image [args...]
 
 - 栈区在编译期确定，并在函数入口检查。大于整个栈区的栈帧会在编译期被拒绝。
 - 堆仅用于 `[*]T`，通过 `memory.grow` 按需增长，上限为 `maxPages`。
-- 堆耗尽会触发 `unreachable` 陷阱。裸机程序以退出码 129 结束，没有更多提示。
+- 堆耗尽会触发 `unreachable` `trap`。裸机程序以退出码 129 结束，没有更多提示。
+
+字节级布局见[内存模型](memory-model.md)。
 
 ## 可观测性
 
-`phx prof` 按函数和行报告 RV32 指令数。陷阱和测试失败会附带位置，例如
-`Main.f line 3 (called from Main.main line 9)`。调试信息保存在旁路表中，不会改变生成的 Wasm 模块或原生镜像的字节。详见[可观测性](observability.md)。
+`phx prof` 按函数和行报告 RV32 指令数。`trap` 和测试失败会附带位置，例如
+`Main.f line 3 (called from Main.main line 9)`。调试信息保存在 side table 中，不会改变生成的 Wasm 模块或原生镜像的字节。详见[可观测性](observability.md)与[图 10](observability.md)。
+
+## 继续阅读
+
+- [目标平台与自举](targets.md)：目标镜像与引导 seed。
+- [编译器内部](compiler-internals.md)：pipeline 内部执行什么。
+- [验证与测试](verification.md)：围绕工具链的检查项。
