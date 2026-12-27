@@ -1,6 +1,6 @@
 # Phyx
 
-**官方网站：<https://phyx-lang.com/>** · [文档](https://phyx-lang.com/docs/) · [架构图](https://phyx-lang.com/docs/architecture) · [在线演练场](https://phyx-lang.com/playground) · [下载](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
+**官方网站：<https://phyx-lang.com/>** · [文档](https://phyx-lang.com/docs/) · [架构图](https://phyx-lang.com/zh/docs/architecture) · [在线演练场](https://phyx-lang.com/playground) · [下载](https://phyx-lang.com/downloads/) · [English](README.md) · [简体中文](README.zh-CN.md)
 
 Phyx 是一门紧凑、内存安全的系统编程语言，兼顾人类与 AI 的使用需求。
 
@@ -13,6 +13,28 @@ Phyx 是一门紧凑、内存安全的系统编程语言，兼顾人类与 AI �
 - **内置可观测性。** 精准到行的陷阱与调用栈、基于指令计数的剖析器，以及会说明修复方法的诊断信息。
 
 Phyx 目前处于 pre-1.0，次要版本之间语法与语义仍可能变化。
+
+## 架构
+
+![Phyx 语言、编译器、标准库、运行时与保证体系的 C4 Container 图](lang/docs/diagrams/png/01-phyx-language-architecture-semantics-compilation-assurance.zh.png)
+
+Phyx 由四个交付容器——CLI 接口、自举编译器、标准库、运行时与目标平台——以及一个横跨各部分的规范与保证容器组成。宿主边界是显式的：CLI 使用 `sys/Sys`，Wasm driver 使用 `Host`，浏览器演练场通过 Wasm driver 进入同一个编译器 pipeline。
+
+[架构图](https://phyx-lang.com/zh/docs/architecture)覆盖系统、编译器、内存模型、运行时、原生目标、工具链、标准库、自举流水线、验证体系与 Agent Skill。下表是架构主题到详细文档的快速索引：
+
+| 架构主题 | 详细文档 | 图号 |
+| --- | --- | --- |
+| 安装与第一个程序 | [快速上手](https://phyx-lang.com/zh/docs/getting-started) | — |
+| 值、所有权、独占访问、纯函数与布局 | [内存模型](https://phyx-lang.com/zh/docs/memory-model) | 05–06 |
+| 编译器 pipeline、AST、检查器与 Wasm 运行时 | [编译器内部](https://phyx-lang.com/zh/docs/compiler-internals) | 02–04, 07 |
+| 工具链驱动与宿主边界 | [工具链](https://phyx-lang.com/zh/docs/toolchain) | 11 |
+| 原生目标、镜像容器与自举 seed | [目标平台与自举](https://phyx-lang.com/zh/docs/targets) | 08–09, 13 |
+| 标准库与可选模块 | [模块与标准库](https://phyx-lang.com/zh/docs/modules-and-stdlib) | 12 |
+| 诊断、trap 与性能剖析 | [可观测性](https://phyx-lang.com/zh/docs/observability) | 10 |
+| 测试、假设与保证体系 | [验证与测试](https://phyx-lang.com/zh/docs/verification) | 14 |
+| Agent Skill 结构与使用 | [Agent 技能](https://phyx-lang.com/zh/docs/skills) | 14 |
+
+全部 14 张图均有英文和中文版本，见[架构图索引](https://phyx-lang.com/zh/docs/architecture)。可编辑的 draw.io 源文件、SVG/PNG 导出与生成脚本位于 `lang/docs/diagrams/`。
 
 ## 仓库结构
 
@@ -61,7 +83,7 @@ phx check .
 phx run . --entry Main.main   # 输出 1160
 ```
 
-语言指南、参考文档、标准库与工具链说明见[文档](https://phyx-lang.com/)。视觉索引从[架构图](https://phyx-lang.com/docs/architecture)开始。
+语言指南、参考文档、标准库与工具链说明见[文档](https://phyx-lang.com/)。视觉索引从[架构图](https://phyx-lang.com/zh/docs/architecture)开始。
 
 ## 从源码构建
 

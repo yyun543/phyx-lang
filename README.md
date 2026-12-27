@@ -26,6 +26,38 @@ people and AI.
 
 Phyx is pre-1.0. Syntax and semantics may change between minor releases.
 
+## Architecture
+
+![C4 container diagram of Phyx: language, compiler, standard library, runtime, and assurance system](lang/docs/diagrams/png/01-phyx-language-architecture-semantics-compilation-assurance.en.png)
+
+Phyx is organized around four delivery containers — the CLI interface, the
+self-hosted compiler, the standard library, and the runtime/targets — plus a
+cross-cutting specification and assurance container. The Host boundary is
+explicit: the CLI uses `sys/Sys`, the Wasm driver uses `Host`, and the browser
+playground reaches the same compiler pipeline through the Wasm driver.
+
+The [architecture diagrams](https://phyx-lang.com/docs/architecture) cover the
+system, compiler, memory model, runtime, native targets, toolchain, standard
+library, bootstrap pipeline, verification system, and Agent Skill. This table
+is the quick index from architecture topic to detailed documentation:
+
+| Architecture area | Detailed documentation | Figures |
+| --- | --- | --- |
+| Install and first program | [Getting started](https://phyx-lang.com/docs/getting-started) | — |
+| Values, ownership, exclusivity, purity, layout | [Memory model](https://phyx-lang.com/docs/memory-model) | 05–06 |
+| Compiler pipeline, AST, checker, Wasm runtime | [Compiler internals](https://phyx-lang.com/docs/compiler-internals) | 02–04, 07 |
+| Toolchain driver and host boundary | [Toolchain](https://phyx-lang.com/docs/toolchain) | 11 |
+| Native targets, containers, bootstrap seed | [Targets and self-hosting](https://phyx-lang.com/docs/targets) | 08–09, 13 |
+| Standard library and optional modules | [Modules and standard library](https://phyx-lang.com/docs/modules-and-stdlib) | 12 |
+| Diagnostics, traps, profiling | [Observability](https://phyx-lang.com/docs/observability) | 10 |
+| Tests, assumptions, and assurance | [Verification and testing](https://phyx-lang.com/docs/verification) | 14 |
+| Agent Skill structure and use | [Agent skills](https://phyx-lang.com/docs/skills) | 14 |
+
+All 14 diagrams are available in English and Chinese from the
+[architecture index](https://phyx-lang.com/docs/architecture); the editable
+draw.io sources, exported SVG/PNG files, and generator scripts are under
+`lang/docs/diagrams/`.
+
 ## Repository layout
 
 | Path | Contents |
