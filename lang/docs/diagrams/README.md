@@ -8,7 +8,7 @@ zero edge crossings, no edges through vertices, no overlapping labels.
 ## Layout
 
 ```text
-docs/diagrams/
+lang/docs/diagrams/
   README.md       index and conventions
   src/            editable .drawio sources
   svg/            final vector exports
@@ -81,16 +81,16 @@ From the repository root, with draw.io CLI (unset `ELECTRON_RUN_AS_NODE` if it i
 set in the environment):
 
 ```sh
-python3 docs/diagrams/tools/build_02.py   # regenerates both .zh and .en sources
+python3 lang/docs/diagrams/tools/build_02.py   # regenerates both .zh and .en sources
 stem=02-phyx-compiler-dataflow-and-layered-dependencies
 
 for l in zh en; do
   env -u ELECTRON_RUN_AS_NODE "/Applications/draw.io.app/Contents/MacOS/draw.io" \
-    -x -f png --width 2000 -o "docs/diagrams/png/$stem.$l.png" \
-    "docs/diagrams/src/$stem.$l.drawio"
+    -x -f png --width 2000 -o "lang/docs/diagrams/png/$stem.$l.png" \
+    "lang/docs/diagrams/src/$stem.$l.drawio"
   env -u ELECTRON_RUN_AS_NODE "/Applications/draw.io.app/Contents/MacOS/draw.io" \
-    -x -f svg -e --embed-svg-images -o "docs/diagrams/svg/$stem.$l.svg" \
-    "docs/diagrams/src/$stem.$l.drawio"
+    -x -f svg -e --embed-svg-images -o "lang/docs/diagrams/svg/$stem.$l.svg" \
+    "lang/docs/diagrams/src/$stem.$l.drawio"
 done
 ```
 

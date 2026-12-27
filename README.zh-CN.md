@@ -22,7 +22,7 @@ Phyx 目前处于 pre-1.0，次要版本之间语法与语义仍可能变化。
 | `editors/vscode/` | Phyx 的 VS Code 扩展。 |
 | `skills/` | 官方 Agent Skill（`skills/phyx/`）：语言、工具链、编译器与测试指南，以及经过测试的示例。 |
 | `scripts/` | 引导、测试与发布工具（维护者脚本，不属于语言代码）。 |
-| `docs/diagrams/` | 架构图：可编辑的 draw.io 源文件、SVG/PNG 导出与生成脚本。 |
+| `lang/docs/diagrams/` | 架构图：可编辑的 draw.io 源文件、SVG/PNG 导出与生成脚本。 |
 
 官方网站与在线演练场在 <https://phyx-lang.com/> 单独维护，不属于本仓库的发布产物。
 

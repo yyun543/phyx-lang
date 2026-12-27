@@ -1,6 +1,6 @@
 # 架构图
 
-本页是 Phyx 的视觉索引。14 张图从系统边界一路展开到编译器、内存模型、运行时、原生后端、工具链、验证体系与 Agent Skill。每张图都有中文和英文版本，可编辑的源文件与导出文件位于 `docs/diagrams/`。
+本页是 Phyx 的视觉索引。14 张图从系统边界一路展开到编译器、内存模型、运行时、原生后端、工具链、验证体系与 Agent Skill。每张图都有中文和英文版本，可编辑的源文件与导出文件位于 `lang/docs/diagrams/`。
 
 建议先看 **图 01** 建立系统视图。参与编译器开发时，接着看 **图 02–04**；关注运行时与目标平台时，继续看 **图 05–09**。最后一组覆盖执行、工具链、标准库、交付和保证体系。
 
@@ -111,5 +111,5 @@
 ## 图表源文件
 
 可编辑的 draw.io 源文件与完整尺寸导出位于
-[`docs/diagrams/`](https://github.com/yyun543/phyx-lang/tree/main/docs/diagrams)。
-所有图都由 `docs/diagrams/tools/` 下的脚本生成，并可重新导出为 SVG 与 PNG。文档内嵌的是 `lang/docs/assets/diagrams/` 中的 SVG 版本。
+[`lang/docs/diagrams/`](https://github.com/yyun543/phyx-lang/tree/main/lang/docs/diagrams)。
+所有图都由 `lang/docs/diagrams/tools/` 下的脚本生成，并可重新导出为 SVG 与 PNG。文档内嵌的是 `lang/docs/assets/diagrams/` 中的 SVG 版本。

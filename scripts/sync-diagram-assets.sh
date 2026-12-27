@@ -6,7 +6,7 @@ set -eu
 
 . "$(dirname -- "$0")/lib.sh"
 
-src="$ROOT/docs/diagrams/svg"
+src="$ROOT/lang/docs/diagrams/svg"
 dst="$ROOT/lang/docs/assets/diagrams"
 
 [ -d "$src" ] || die "diagram export directory not found: $src"

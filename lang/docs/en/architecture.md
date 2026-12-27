@@ -3,7 +3,7 @@
 This page is the visual map of Phyx. The 14 diagrams move from the system
 boundary to the compiler, memory model, runtime, native backends, toolchain,
 verification system, and Agent Skill. Each diagram has an English and a Chinese
-version; the editable sources and exports live under `docs/diagrams/`.
+version; the editable sources and exports live under `lang/docs/diagrams/`.
 
 Start with **Figure 01** for the system view. If you are working on the
 compiler, read **Figures 02–04** next; for runtime and targets, continue with
@@ -144,7 +144,7 @@ Agent Skill. See [Verification and testing](verification.md) and
 ## Diagram sources
 
 The editable draw.io sources and the full-size exports are in
-[`docs/diagrams/`](https://github.com/yyun543/phyx-lang/tree/main/docs/diagrams).
-Every diagram is generated from a script under `docs/diagrams/tools/` and can be
+[`lang/docs/diagrams/`](https://github.com/yyun543/phyx-lang/tree/main/lang/docs/diagrams).
+Every diagram is generated from a script under `lang/docs/diagrams/tools/` and can be
 re-exported as SVG and PNG. The documentation embeds the SVG versions from
 `lang/docs/assets/diagrams/`.

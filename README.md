@@ -34,7 +34,7 @@ Phyx is pre-1.0. Syntax and semantics may change between minor releases.
 | `editors/vscode/` | The Phyx VS Code extension. |
 | `skills/` | Official Agent Skill (`skills/phyx/`) with language, toolchain, compiler, and testing guidance plus tested examples. |
 | `scripts/` | Bootstrap, test, and release tooling (operator scripts, not language code). |
-| `docs/diagrams/` | Architecture diagrams: editable draw.io sources, SVG/PNG exports, and generator scripts. |
+| `lang/docs/diagrams/` | Architecture diagrams: editable draw.io sources, SVG/PNG exports, and generator scripts. |
 
 The official website and playground are maintained separately at
 <https://phyx-lang.com/>. They are not part of this repository's release
